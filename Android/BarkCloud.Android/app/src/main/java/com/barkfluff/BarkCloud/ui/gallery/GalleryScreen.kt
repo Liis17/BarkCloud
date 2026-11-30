@@ -175,6 +175,7 @@ fun GalleryScreen(
     onOpenCleanup: () -> Unit,
     onSelectingChange: (Boolean) -> Unit = {},
     viewModel: GalleryViewModel = viewModel(factory = GalleryViewModel.factory()),
+    statusBarInsetConsumed: Boolean = false,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val deletionState by viewModel.deletionState.collectAsStateWithLifecycle()
@@ -184,6 +185,7 @@ fun GalleryScreen(
     val cloudVideos by videos.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
+    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val permissions = remember { requiredMediaPermissions() }
@@ -210,7 +212,7 @@ fun GalleryScreen(
     val sharer = rememberSelectionSharer()
 
     val timeline = remember(cloudPhotos.items, cloudVideos.items) {
-        (cloudPhotos.items + cloudVideos.items).map { PhotoTimelineItem.Cloud(it) }
+        (cloudPhotos.items + cloudVideos.items).distinctBy { it.id }.map { PhotoTimelineItem.Cloud(it) }
             .sortedByDescending { it.dateMillis }
     }
     val dateSections = remember(timeline) { mediaDateSections(timeline) { it.dateMillis } }
@@ -261,13 +263,15 @@ fun GalleryScreen(
         }
     }
 
-    val statusBarHeight = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val statusBarHeight = if (statusBarInsetConsumed) 0.dp
+        else androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val statusBarHeightPx = with(density) { statusBarHeight.toPx() }
     val headerHeight = statusBarHeight + 64.dp
     val headerHeightPx = with(density) { headerHeight.toPx() }
     val maxHeaderCollapsePx = headerHeightPx
     val pullThresholdPx = with(density) { PullToRefreshDefaults.PositionalThreshold.toPx() }
     var headerCollapsePx by rememberSaveable { mutableStateOf(0f) }
+    LaunchedEffect(maxHeaderCollapsePx) { headerCollapsePx = headerCollapsePx.coerceAtMost(maxHeaderCollapsePx) }
     val paginationSectionSizes by rememberUpdatedState(remember(dateSections) { dateSections.map { it.items.size } })
     var dateHeadingHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(gridState, photos, videos) {
@@ -356,7 +360,15 @@ fun GalleryScreen(
             }
         }
     }
-    LaunchedEffect(Unit) { photos.loadIfNeeded(); videos.loadIfNeeded() }
+    LaunchedEffect(isOnline) {
+        if (isOnline) {
+            photos.reload()
+            videos.reload()
+        } else {
+            photos.loadIfNeeded()
+            videos.loadIfNeeded()
+        }
+    }
     LaunchedEffect(cloudPhotos.snackbar) {
         cloudPhotos.snackbar?.let { snackbarHostState.showSnackbar(it); photos.snackbarShown() }
     }

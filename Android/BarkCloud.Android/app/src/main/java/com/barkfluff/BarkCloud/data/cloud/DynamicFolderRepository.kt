@@ -1,5 +1,11 @@
 package com.barkfluff.BarkCloud.data.cloud
 
+import barkcloud.files.FilesApiOuterClass.ListDynamicFoldersResponse
+import barkcloud.files.FilesApiOuterClass.ListDynamicFolderItemsResponse
+import com.barkfluff.BarkCloud.data.cache.CloudListingCache
+import com.barkfluff.BarkCloud.data.cache.readPage
+import java.util.concurrent.TimeUnit
+
 import barkcloud.files.FilesApiOuterClass.CreateDynamicFolderRequest
 import barkcloud.files.FilesApiOuterClass.DeleteDynamicFolderRequest
 import barkcloud.files.FilesApiOuterClass.DfCombinator
@@ -12,11 +18,14 @@ import com.barkfluff.BarkCloud.grpc.GrpcManager
 
 class DynamicFolderRepository(
     private val grpc: GrpcManager,
+    private val listings: CloudListingCache? = null,
 ) {
 
     suspend fun listFolders(): List<DynamicFolderCard> {
-        val resp = grpc.dynamicFolderStub()
-            .listDynamicFolders(ListDynamicFoldersRequest.getDefaultInstance())
+        val request = ListDynamicFoldersRequest.getDefaultInstance()
+        val resp = listings.readPage(request, ListDynamicFoldersResponse::parseFrom) {
+            grpc.dynamicFolderStub().withDeadlineAfter(10, TimeUnit.SECONDS).listDynamicFolders(request)
+        }
         return resp.foldersList.map(DynamicFolderCard::from)
     }
 
@@ -31,7 +40,10 @@ class DynamicFolderRepository(
             .setLimit(limit)
             .setCursorFileId(cursorFileId)
         if (cursorCreatedAtMillis != null) req.setCursorCreatedAt(cursorCreatedAtMillis.toTimestamp())
-        val resp = grpc.dynamicFolderStub().listDynamicFolderItems(req.build())
+        val request = req.build()
+        val resp = listings.readPage(request, ListDynamicFolderItemsResponse::parseFrom) {
+            grpc.dynamicFolderStub().withDeadlineAfter(10, TimeUnit.SECONDS).listDynamicFolderItems(request)
+        }
         return DynamicFolderItemsPage(
             items = resp.itemsList.map { MediaAsset.from(it.file) },
             nextCursorCreatedAtMillis = if (resp.hasNextCursorCreatedAt()) resp.nextCursorCreatedAt.toEpochMillis() else null,

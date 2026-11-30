@@ -11,7 +11,7 @@ class GlobalParam(context: Context) {
     @Volatile private var cachedUserId = store.read()?.userId?.takeIf { it.isNotBlank() }
     // Общий для процесса: воркеры создают свои GlobalParam, и очистка сессии в воркере
     // (недействительный refresh) должна сразу вывести UI на вход, а не оставлять его без токенов.
-    private val _sessionActive = sharedSessionActive.also { it.value = hasValidRefreshToken() }
+    private val _sessionActive = sharedSessionActive.also { it.value = hasStoredSession() }
     val sessionActive: StateFlow<Boolean> = _sessionActive.asStateFlow()
     var onCacheIdentityChanging: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
     var onCacheIdentityChanged: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
@@ -78,6 +78,8 @@ class GlobalParam(context: Context) {
         }
     }
 
+    fun hasStoredSession(): Boolean = refreshToken != null
+
     fun hasValidRefreshToken(): Boolean {
         val token = refreshToken ?: return false
         if (token.isBlank()) return false
@@ -106,7 +108,7 @@ class GlobalParam(context: Context) {
     }
 
     private fun publishSessionState() {
-        _sessionActive.value = hasValidRefreshToken()
+        _sessionActive.value = hasStoredSession()
     }
 
     private companion object {

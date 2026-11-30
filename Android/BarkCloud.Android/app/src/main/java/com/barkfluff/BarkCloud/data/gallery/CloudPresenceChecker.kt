@@ -5,6 +5,7 @@ import com.barkfluff.BarkCloud.data.cloud.CloudCopy
 import com.barkfluff.BarkCloud.data.cloud.HashPresence
 import com.barkfluff.BarkCloud.data.cloud.checkPresenceBatched
 import com.barkfluff.BarkCloud.data.persistence.MediaCloudStateDao
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -66,7 +67,14 @@ internal class CloudPresenceChecker(
             // Поколение строк снимается непосредственно перед запросом: ответ относится к этому состоянию.
             val generations = chunk.flatMap { hash -> mediaByHash.getValue(hash) }
                 .associate { media -> media.mediaKey to mediaDao.byKey(media.mediaKey)?.let { Generation(it.status, it.cloudFileId) } }
-            val answers = presence(chunk)
+            val answers = try {
+                presence(chunk)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Без ответа статус облачной копии неизвестен. Следующий запрос сможет повторить проверку.
+                return@withLock
+            }
             chunk.forEach { hash ->
                 val answer = answers[hash] ?: return@forEach // нет ответа — UNKNOWN, состояние не меняем
                 mediaByHash.getValue(hash).forEach { media -> record(media, hash, answer, generations[media.mediaKey]) }
