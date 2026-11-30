@@ -69,7 +69,14 @@ data class MediaAsset(
     }
 
     fun previewModel(preferredWidth: Int): CloudImageModel? = selectedPreview(preferredWidth)?.let { preview ->
-        CloudImageModel(url = preview.url, fileId = id, previewFileId = preview.previewFileId)
+        CloudImageModel(
+            url = preview.url,
+            fileId = id,
+            previewFileId = preview.previewFileId,
+            cachedAlternatives = previews.sortedByDescending { it.width }
+                .filterNot { it == preview }
+                .map { CloudImageModel(url = it.url, fileId = id, previewFileId = it.previewFileId) },
+        )
     }
 
     fun jpegViewModel(): CloudImageModel? = jpegViewUrl?.let { url ->

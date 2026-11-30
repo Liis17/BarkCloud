@@ -82,7 +82,7 @@ class MediaGridViewModel(
                 it.copy(
                     isLoading = false,
                     isRefreshing = false,
-                    items = page.items,
+                    items = page.items.distinctBy { asset -> asset.viewerId },
                     pagesCompleted = it.pagesCompleted + 1,
                     canLoadMore = page.hasMore,
                 )
@@ -113,7 +113,7 @@ class MediaGridViewModel(
                     _state.update {
                         it.copy(
                             isLoadingMore = false,
-                            items = it.items + page.items,
+                            items = (it.items + page.items).distinctBy { asset -> asset.viewerId },
                             pagesCompleted = it.pagesCompleted + 1,
                             canLoadMore = page.hasMore,
                         )

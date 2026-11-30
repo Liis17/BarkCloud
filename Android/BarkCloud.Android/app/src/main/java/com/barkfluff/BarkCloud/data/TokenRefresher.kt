@@ -1,8 +1,8 @@
 package com.barkfluff.BarkCloud.data
 
 import com.barkfluff.BarkCloud.grpc.errorCode
+import com.barkfluff.BarkCloud.grpc.grpcFailureOrNull
 import io.grpc.Status
-import io.grpc.StatusRuntimeException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -33,10 +33,11 @@ class TokenRefresher(
                 session.saveRefreshedAccessToken(refreshed.value, refreshed.expiresAtMillis)
                 lastRefreshAtMillis = System.currentTimeMillis()
                 refreshed.value
-            } catch (error: StatusRuntimeException) {
-                if (error.status.code == Status.Code.UNAUTHENTICATED ||
-                    error.status.code == Status.Code.PERMISSION_DENIED ||
-                    error.errorCode() == INVALID_REFRESH_TOKEN
+            } catch (error: Exception) {
+                val failure = error.grpcFailureOrNull()
+                if (failure?.status?.code == Status.Code.UNAUTHENTICATED ||
+                    failure?.status?.code == Status.Code.PERMISSION_DENIED ||
+                    failure?.errorCode() == INVALID_REFRESH_TOKEN
                 ) {
                     session.clearSession()
                 }

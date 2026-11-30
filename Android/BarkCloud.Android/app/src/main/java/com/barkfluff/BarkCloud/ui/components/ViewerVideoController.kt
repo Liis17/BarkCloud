@@ -18,6 +18,7 @@ internal data class VideoSize(val width: Int, val height: Int, val pixelRatio: F
 
 internal sealed interface VideoEngineEvent {
     data object Ready : VideoEngineEvent
+    data object FirstFrame : VideoEngineEvent
     data class Buffering(val active: Boolean) : VideoEngineEvent
     data class Playing(val active: Boolean) : VideoEngineEvent
     data object Ended : VideoEngineEvent
@@ -51,6 +52,8 @@ internal data class VideoPlaybackState(
     val ended: Boolean = false,
     val muted: Boolean = false,
     val videoSize: VideoSize? = null,
+    val itemId: String? = null,
+    val firstFrameRendered: Boolean = false,
 )
 
 /**
@@ -105,7 +108,7 @@ internal class ViewerVideoController(
         refreshedForActive = false
         lastPositionMs = 0L
         playbackIntent = playWhenReady
-        _state.value = VideoPlaybackState(status = VideoStatus.LOADING, muted = _state.value.muted)
+        _state.value = VideoPlaybackState(status = VideoStatus.LOADING, muted = _state.value.muted, itemId = id)
         job = scope.launch {
             val resolved = resolveOrFail(id) ?: return@launch
             if (activeId != id) {
@@ -191,14 +194,18 @@ internal class ViewerVideoController(
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
-        if (activeId == id) _state.update { it.copy(status = VideoStatus.ERROR, playing = false, buffering = false) }
+        if (activeId == id) {
+            _state.update { it.copy(status = VideoStatus.ERROR, playing = false, buffering = false, firstFrameRendered = false) }
+        }
         null
     }
 
     private fun onEngineEvent(event: VideoEngineEvent) {
+        if (activeId == null) return
         lastPositionMs = engine.positionMs
         when (event) {
             VideoEngineEvent.Ready -> _state.update { it.copy(status = VideoStatus.READY, buffering = false) }
+            VideoEngineEvent.FirstFrame -> _state.update { it.copy(firstFrameRendered = true) }
             is VideoEngineEvent.Buffering -> _state.update { it.copy(buffering = event.active) }
             is VideoEngineEvent.Playing -> _state.update { it.copy(playing = event.active, ended = false) }
             VideoEngineEvent.Ended -> {
@@ -217,7 +224,7 @@ internal class ViewerVideoController(
             refreshSource(id, positionMs = lastPositionMs)
             return
         }
-        _state.update { it.copy(status = VideoStatus.ERROR, playing = false, buffering = false) }
+        _state.update { it.copy(status = VideoStatus.ERROR, playing = false, buffering = false, firstFrameRendered = false) }
     }
 
     private fun refreshSource(id: String, positionMs: Long) {
@@ -231,6 +238,7 @@ internal class ViewerVideoController(
             val previous = activeResolved
             activeResolved = fresh
             if (previous != null) releaseScope.launch { previous.release() }
+            _state.update { it.copy(firstFrameRendered = false) }
             engine.load(fresh.source, startPositionMs = positionMs, playWhenReady = playbackIntent)
         }
     }

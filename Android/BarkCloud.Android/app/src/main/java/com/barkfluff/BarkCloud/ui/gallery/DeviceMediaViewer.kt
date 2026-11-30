@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -48,6 +49,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.PlaybackSource
@@ -58,6 +62,7 @@ import com.barkfluff.BarkCloud.ui.components.CloudMediaViewerLayer
 import com.barkfluff.BarkCloud.ui.components.ExoVideoPlaybackEngine
 import com.barkfluff.BarkCloud.ui.components.ViewerLifecycleObserver
 import com.barkfluff.BarkCloud.ui.components.viewerPlaybackGateFor
+import com.barkfluff.BarkCloud.ui.components.localPreviewModel
 import com.barkfluff.BarkCloud.ui.components.ViewerVideoController
 import com.barkfluff.BarkCloud.ui.components.ViewerVideoPlayer
 import com.barkfluff.BarkCloud.ui.components.ViewerVideoSession
@@ -185,12 +190,11 @@ private fun DeviceMediaPager(
         }
     }
 
-    val videoAutoplay = isOpen && currentMedia?.isVideo == true && !appLocked && !pagerState.isScrollInProgress
+    val autoplayMedia = currentMedia?.takeIf { isOpen && it.isVideo && !appLocked && !pagerState.isScrollInProgress }
     // lifecycleStarted — ключ: первый ON_START после создания в CREATED должен перепроверить автозапуск.
-    LaunchedEffect(videoAutoplay, currentMedia?.mediaKey, lifecycleStarted) {
-        val media = currentMedia ?: return@LaunchedEffect
-        if (videoAutoplay) {
-            videoSession.value.controller.open(media.mediaKey, playWhenReady = true)
+    LaunchedEffect(autoplayMedia?.mediaKey, lifecycleStarted) {
+        if (autoplayMedia != null) {
+            videoSession.value.controller.open(autoplayMedia.mediaKey, playWhenReady = true)
         } else if (videoSession.isInitialized()) {
             videoSession.value.controller.stop()
         }
@@ -205,7 +209,7 @@ private fun DeviceMediaPager(
         photoContent = { _, controlsVisible, onPhotoTap ->
             HorizontalPager(
                 state = pagerState,
-                key = { page -> items[page].mediaKey },
+                key = { page -> items.getOrNull(page)?.mediaKey ?: page },
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val media = items.getOrNull(page) ?: return@HorizontalPager
@@ -215,16 +219,35 @@ private fun DeviceMediaPager(
                     zoomStates[media.mediaKey] = zoomableImageState
                     if (isCurrentPage) activeZoomState.value = zoomableImageState
                 }
+                val preview = remember(media, context) {
+                    ImageRequest.Builder(context)
+                        .data(media.localPreviewModel(512))
+                        .crossfade(false)
+                        .build()
+                }
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    ZoomableAsyncImage(
-                        model = media.uri,
+                    AsyncImage(
+                        model = preview,
                         contentDescription = media.name,
-                        modifier = Modifier.fillMaxSize(),
-                        state = zoomableImageState,
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            alpha = if (!media.isVideo && zoomableImageState.isImageDisplayed) 0f else 1f
+                        },
                         contentScale = ContentScale.Fit,
-                        gestures = if (isZoomed && isCurrentPage) EnabledZoomGestures.ZoomAndPan else EnabledZoomGestures.ZoomOnly,
-                        onClick = { onPhotoTap() },
                     )
+                    if (!media.isVideo) {
+                        val original = remember(media.uri, context) {
+                            ImageRequest.Builder(context).data(media.uri).crossfade(false).build()
+                        }
+                        ZoomableAsyncImage(
+                            model = original,
+                            contentDescription = media.name,
+                            modifier = Modifier.fillMaxSize(),
+                            state = zoomableImageState,
+                            contentScale = ContentScale.Fit,
+                            gestures = if (isZoomed && isCurrentPage) EnabledZoomGestures.ZoomAndPan else EnabledZoomGestures.ZoomOnly,
+                            onClick = { onPhotoTap() },
+                        )
+                    }
                     if (isCurrentPage && media.isVideo) {
                         val session = videoSession.value
                         ViewerVideoPlayer(

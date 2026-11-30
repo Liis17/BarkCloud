@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.data.gallery
 
 import android.net.Uri
+import io.grpc.Status
 import io.mockk.mockk
 import com.barkfluff.BarkCloud.data.cloud.CHECK_HASHES_BATCH
 import com.barkfluff.BarkCloud.data.cloud.HashPresence
@@ -115,6 +116,26 @@ class CloudPresenceCheckerTest {
         val row = dao.rows.getValue(media.mediaKey)
         assertEquals(MediaCloudStatus.IN_CLOUD, row.status)
         assertEquals("new-id", row.cloudFileId)
+    }
+
+    @Test
+    fun offlinePresenceCheckKeepsActiveUploadAndCanTryAgain() = runTest {
+        val dao = FakeMediaCloudStateDao()
+        val media = media(9)
+        dao.rows[media.mediaKey] = cloudStateOf(media, hashA, MediaCloudStatus.UPLOADING)
+        var requests = 0
+        val checker = checker(this, dao, hashFile = { hashA }, presence = { chunk ->
+            if (++requests == 1) throw Status.UNAVAILABLE.asRuntimeException()
+            chunk.associateWith { HashPresence(true, listOf("file-9")) }
+        })
+
+        checker.request(media)
+        advanceUntilIdle()
+        assertEquals(MediaCloudStatus.UPLOADING, dao.rows.getValue(media.mediaKey).status)
+
+        checker.request(media)
+        advanceUntilIdle()
+        assertEquals(2, requests)
     }
 
     @Test

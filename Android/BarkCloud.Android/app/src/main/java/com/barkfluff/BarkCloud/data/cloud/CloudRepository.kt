@@ -1,5 +1,14 @@
 package com.barkfluff.BarkCloud.data.cloud
 
+import barkcloud.files.FilesApiOuterClass.ListUserMediaResponse
+import barkcloud.files.FilesApiOuterClass.DirectoryListingDetailed
+import barkcloud.files.FilesApiOuterClass.PathResponse
+import barkcloud.files.FilesApiOuterClass.ListTrashResponse
+import barkcloud.files.FilesApiOuterClass.ListFavoritesResponse
+import com.barkfluff.BarkCloud.data.cache.CloudListingCache
+import com.barkfluff.BarkCloud.data.cache.readPage
+import java.util.concurrent.TimeUnit
+
 import barkcloud.files.FilesApiOuterClass.AddFavoriteRequest
 import barkcloud.files.FilesApiOuterClass.FileMetadataInfo
 import barkcloud.files.FilesApiOuterClass.FileSearchMetadata
@@ -39,6 +48,7 @@ import com.barkfluff.BarkCloud.net.FileTransferService
 class CloudRepository(
     private val grpc: GrpcManager,
     val transfer: FileTransferService,
+    private val listings: CloudListingCache? = null,
 ) {
 
     suspend fun search(
@@ -91,7 +101,10 @@ class CloudRepository(
             .setLimit(limit)
             .setCursorFileId(cursorFileId)
         if (cursorCreatedAtMillis != null) req.setCursorCreatedAt(cursorCreatedAtMillis.toTimestamp())
-        val resp = grpc.cloudStub().listUserMedia(req.build())
+        val request = req.build()
+        val resp = listings.readPage(request, ListUserMediaResponse::parseFrom) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listUserMedia(request)
+        }
         return MediaPage(
             items = resp.itemsList.map { MediaAsset.from(it.file) },
             nextCursorCreatedAtMillis = if (resp.hasNextCursorCreatedAt()) resp.nextCursorCreatedAt.toEpochMillis() else null,
@@ -138,7 +151,10 @@ class CloudRepository(
             .setCursorEntryId(cursorEntryId)
         if (!cursorName.isNullOrEmpty()) req.setCursorName(cursorName)
 
-        val resp = grpc.cloudStub().listDirectoryDetailed(req.build())
+        val request = req.build()
+        val resp = listings.readPage(request, DirectoryListingDetailed::parseFrom) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listDirectoryDetailed(request)
+        }
         return CloudDirectoryPage(
             subdirs = resp.subdirsList.map { CloudDirectory.from(it) },
             files = resp.filesList.map { CloudFileEntry.from(it) },
@@ -172,9 +188,10 @@ class CloudRepository(
 
     /** Хлебные крошки до папки (от корня, не включая саму папку). */
     suspend fun path(directoryId: String): List<PathCrumb> {
-        val resp = grpc.cloudStub().getPath(
-            GetPathRequest.newBuilder().setDirectoryId(directoryId).build()
-        )
+        val request = GetPathRequest.newBuilder().setDirectoryId(directoryId).build()
+        val resp = listings.readPage(request, PathResponse::parseFrom) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).getPath(request)
+        }
         return resp.segmentsList.map { PathCrumb(it.id, it.name) }
     }
 
@@ -252,7 +269,10 @@ class CloudRepository(
     ): TrashPage {
         val req = ListTrashRequest.newBuilder().setLimit(limit).setCursorEntryId(cursorEntryId)
         if (cursorDeletedAtMillis != null) req.setCursorDeletedAt(cursorDeletedAtMillis.toTimestamp())
-        val resp = grpc.cloudStub().listTrash(req.build())
+        val request = req.build()
+        val resp = listings.readPage(request, ListTrashResponse::parseFrom) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listTrash(request)
+        }
         return TrashPage(
             items = resp.itemsList.map { TrashItem.from(it) },
             nextCursorDeletedAtMillis = if (resp.hasNextCursorDeletedAt()) resp.nextCursorDeletedAt.toEpochMillis() else null,
@@ -302,7 +322,10 @@ class CloudRepository(
     ): FavoritesPage {
         val req = ListFavoritesRequest.newBuilder().setLimit(limit).setCursorFileId(cursorFileId)
         if (cursorFavoritedAtMillis != null) req.setCursorFavoritedAt(cursorFavoritedAtMillis.toTimestamp())
-        val resp = grpc.cloudStub().listFavorites(req.build())
+        val request = req.build()
+        val resp = listings.readPage(request, ListFavoritesResponse::parseFrom) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listFavorites(request)
+        }
         return FavoritesPage(
             items = resp.itemsList.map { FavoriteItem.from(it) },
             nextCursorFavoritedAtMillis = if (resp.hasNextCursorFavoritedAt()) resp.nextCursorFavoritedAt.toEpochMillis() else null,

@@ -58,10 +58,10 @@ fun RootNavGraph(deepLink: DeepLinkEvent? = null) {
     val sessionActive = app.globalParam.sessionActive.collectAsStateWithLifecycle()
     val onboarding = remember(app) { OnboardingStore(app) }
     val startDestination = remember(app) {
-        val existing = ServerSettings.hasConfiguredServer || app.globalParam.hasValidRefreshToken()
+        val existing = ServerSettings.hasConfiguredServer || app.globalParam.hasStoredSession()
         if (existing) onboarding.complete()
         when {
-            app.globalParam.hasValidRefreshToken() -> ROUTE_MAIN
+            app.globalParam.hasStoredSession() -> ROUTE_MAIN
             app.authFlowRepository.pendingRegistration() != null -> ROUTE_REGISTER
             !onboarding.completed -> ROUTE_WELCOME
             ServerSettings.hasConfiguredServer -> ROUTE_LOGIN
