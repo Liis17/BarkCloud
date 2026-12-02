@@ -31,5 +31,6 @@ internal fun HideStatusBarInDialog() {
 
 /** Отступ под строку состояния даже когда она скрыта: элементы не заходят под вырез камеры. */
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
 internal fun Modifier.viewerStatusBarPadding(): Modifier =
     windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility)

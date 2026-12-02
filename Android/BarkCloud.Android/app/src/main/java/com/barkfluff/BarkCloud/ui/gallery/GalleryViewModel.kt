@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
+import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
+
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
