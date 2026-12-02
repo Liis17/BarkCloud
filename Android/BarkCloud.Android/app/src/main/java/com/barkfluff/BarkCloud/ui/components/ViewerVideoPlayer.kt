@@ -125,7 +125,11 @@ internal class ExoVideoPlaybackEngine(
             /* handleAudioFocus = */ true,
         )
         .build()
-        .also { it.addListener(listener) }
+        .also {
+            // Видео в просмотрщике играет по кругу.
+            it.repeatMode = Player.REPEAT_MODE_ONE
+            it.addListener(listener)
+        }
 
     override val positionMs: Long get() = if (released) 0L else player.currentPosition
     override val durationMs: Long get() = if (released) 0L else player.duration.takeIf { it > 0L } ?: 0L

@@ -99,13 +99,43 @@ class BackupQueueDiscoveryTest {
         assertEquals(1, scheduled)
     }
 
+    @Test
+    fun folderTargetIsPassedToQueue() = runTest {
+        val media = listOf("volume:memes", "volume:camera").mapIndexed { index, folder ->
+            DeviceMedia(
+                id = index + 1L,
+                uri = mockk<Uri>(),
+                isVideo = false,
+                name = "m$index.jpg",
+                dateTakenMillis = 1L,
+                dateModifiedSeconds = 1L,
+                sizeBytes = 10L,
+                folderKey = folder,
+                folderName = folder,
+                mimeType = "image/jpeg",
+            )
+        }
+        val queue = FakeBackupQueue()
+        val discovery = BackupQueueDiscovery(
+            queue,
+            isEnabled = { true },
+            includesFolder = { true },
+            targetDirectory = { key -> if (key == "volume:memes") "dir-memes" else null },
+        )
+
+        discovery.discover { it(media) }
+
+        assertEquals("dir-memes", queue.rows.values.first { it.media.folderKey == "volume:memes" }.directoryId)
+        assertNull(queue.rows.values.first { it.media.folderKey == "volume:camera" }.directoryId)
+    }
+
     private class FakeBackupQueue : BackupUploadQueue {
         val rows = linkedMapOf<String, FakeBackupRow>()
 
-        override suspend fun enqueueBackupIfAbsent(media: DeviceMedia): Boolean {
+        override suspend fun enqueueBackupIfAbsent(media: DeviceMedia, directoryId: String?): Boolean {
             val existing = rows[media.mediaKey]
             if (existing == null) {
-                rows[media.mediaKey] = FakeBackupRow(media)
+                rows[media.mediaKey] = FakeBackupRow(media, directoryId = directoryId)
                 return true
             }
             val unchanged = existing.media.dateModifiedSeconds == media.dateModifiedSeconds &&
@@ -130,6 +160,7 @@ class BackupQueueDiscoveryTest {
         var mediaHash: String? = null,
         var stagedFilePath: String? = null,
         var phase: BackupQueuePhase = BackupQueuePhase.QUEUED,
+        var directoryId: String? = null,
     )
 
     private enum class BackupQueuePhase { QUEUED, FAILED, UPLOADED }

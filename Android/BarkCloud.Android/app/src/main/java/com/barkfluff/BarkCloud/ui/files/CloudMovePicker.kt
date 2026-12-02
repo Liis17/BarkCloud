@@ -11,7 +11,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -47,6 +46,8 @@ fun CloudMovePicker(
     excludeId: String?,
     onPicked: (targetDirectoryId: String) -> Unit,
     onDismiss: () -> Unit,
+    allowRoot: Boolean = true,
+    onPickedNamed: ((targetDirectoryId: String, name: String) -> Unit)? = null,
 ) {
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     var stack by remember { mutableStateOf<List<CloudDirectory>>(emptyList()) }
@@ -84,7 +85,14 @@ fun CloudMovePicker(
                         TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                             Text(stringResource(R.string.common_cancel))
                         }
-                        Button(onClick = { onPicked(currentId) }, modifier = Modifier.weight(1f)) {
+                        Button(
+                            onClick = {
+                                onPicked(currentId)
+                                onPickedNamed?.invoke(currentId, stack.lastOrNull()?.name.orEmpty())
+                            },
+                            enabled = allowRoot || stack.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
                             Text(stringResource(R.string.files_pick_folder_confirm))
                         }
                     }
@@ -94,7 +102,7 @@ fun CloudMovePicker(
                     items(subdirs, key = { it.id }) { dir ->
                         ListItem(
                             headlineContent = { Text(dir.name) },
-                            leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null) },
+                            leadingContent = { com.barkfluff.BarkCloud.ui.components.FolderTile(dir.iconKey, dir.iconColor) },
                             modifier = Modifier.clickable { stack = stack + dir },
                         )
                     }

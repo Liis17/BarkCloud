@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.albums
 
+import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
+
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -148,8 +150,8 @@ class AlbumDetailViewModel(
     }
 
     /** Добавляет выбранные в другой альбом. */
-    fun addSelectedToAlbum(targetAlbumId: String) = runBatch {
-        albumRepository.addItems(targetAlbumId, _state.value.selected.toList())
+    fun addSelectedToAlbums(albumIds: List<String>) = runBatch {
+        albumRepository.addItemsToAlbums(albumIds, _state.value.selected.toList())
         _state.update { it.copy(selected = emptySet()) }
     }
 

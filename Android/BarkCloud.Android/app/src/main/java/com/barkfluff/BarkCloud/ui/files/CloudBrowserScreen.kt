@@ -1,5 +1,9 @@
 package com.barkfluff.BarkCloud.ui.files
 
+import kotlinx.coroutines.launch
+
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +19,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.automirrored.outlined.ViewList
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
+import android.content.Context
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,7 +43,6 @@ import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.UploadFile
@@ -69,6 +87,7 @@ import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.files.data.MimeIcon
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
+import com.barkfluff.BarkCloud.ui.components.FolderTile
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
@@ -77,7 +96,7 @@ import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
 
 private sealed interface CloudTarget {
     data class Dir(val id: String, val name: String) : CloudTarget
-    data class File(val entryId: String, val name: String) : CloudTarget
+    data class File(val entryId: String, val name: String, val fileId: String) : CloudTarget
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -104,6 +123,11 @@ fun CloudBrowserScreen(
         onPageNearEnd = { viewModel.loadMore() },
     )
     val listState = rememberLazyListState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
+    val gridState = rememberLazyGridState()
+    val context = LocalContext.current
+    var gridView by remember { mutableStateOf(cloudBrowserGridView(context)) }
 
     var fabMenu by remember { mutableStateOf(false) }
     var showCreate by remember { mutableStateOf(false) }
@@ -126,7 +150,8 @@ fun CloudBrowserScreen(
     }
     val shouldLoadMore by remember {
         derivedStateOf {
-            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val last = if (gridView) gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                else listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val itemCount = state.subdirs.size + state.files.size + if (state.crumbs.isNotEmpty()) 1 else 0
             (itemCount > 0 && last >= itemCount - 5) || (itemCount == 0 && state.canLoadMore)
         }
@@ -178,51 +203,112 @@ fun CloudBrowserScreen(
                                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
                             }
                         },
+                        actions = {
+                            IconButton(onClick = {
+                                gridView = !gridView
+                                setCloudBrowserGridView(context, gridView)
+                            }) {
+                                Icon(
+                                    if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
+                                    contentDescription = stringResource(if (gridView) R.string.cloud_view_list else R.string.cloud_view_grid),
+                                )
+                            }
+                        },
                     )
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                LazyColumn(Modifier.fillMaxSize(), state = listState) {
-                    if (state.crumbs.isNotEmpty()) {
-                        item { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
-                    }
-                    items(state.subdirs, key = { "d-${it.id}" }) { dir ->
-                        ListItem(
-                            headlineContent = { Text(dir.name) },
-                            leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null) },
-                            trailingContent = {
-                                ItemMenu(
-                                    onRename = { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                    onMove = { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                    onDelete = { deleteTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                )
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            modifier = Modifier.clickable { onOpenFolder(dir.id, dir.name) },
-                        )
-                    }
-                    items(state.files, key = { "f-${it.id}" }) { file ->
-                        FileRow(
-                            file = file,
-                            onOpen = {
-                                if (file.asset.kind == CloudMediaKind.PHOTO || file.asset.isVideo) {
-                                    viewerAsset = file.asset
-                                } else {
-                                    openRemote(file.fileId, file.name) { }
-                                }
-                            },
-                            onRename = { renameTarget = CloudTarget.File(file.id, file.name) },
-                            onMove = { moveTarget = CloudTarget.File(file.id, file.name) },
-                            onDelete = { deleteTarget = CloudTarget.File(file.id, file.name) },
-                        )
-                    }
-                    if (state.isLoadingMore) {
-                        item {
-                            Box(
-                                Modifier.fillMaxWidth().padding(16.dp),
-                                contentAlignment = Alignment.Center,
+                if (gridView) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(112.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        state = gridState,
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (state.crumbs.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
+                        }
+                        gridItems(state.subdirs, key = { "d-${it.id}" }) { dir ->
+                            GridCell(
+                                name = dir.name,
+                                onOpen = { onOpenFolder(dir.id, dir.name) },
+                                onRename = { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
+                                onMove = { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
+                                onDelete = { deleteTarget = CloudTarget.Dir(dir.id, dir.name) },
                             ) {
-                                CircularProgressIndicator(Modifier.size(24.dp))
+                                FolderTile(dir.iconKey, dir.iconColor, Modifier.fillMaxSize(), size = androidx.compose.ui.unit.Dp.Unspecified, glyphSize = 40.dp)
+                            }
+                        }
+                        gridItems(state.files, key = { "f-${it.id}" }) { file ->
+                            GridCell(
+                                name = file.name,
+                                onOpen = {
+                                    if (file.asset.kind == CloudMediaKind.PHOTO || file.asset.isVideo) {
+                                        viewerAsset = file.asset
+                                    } else {
+                                        openRemote(file.fileId, file.name) { }
+                                    }
+                                },
+                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                            ) {
+                                FileGridPreview(file)
+                            }
+                        }
+                        if (state.isLoadingMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(24.dp))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                        if (state.crumbs.isNotEmpty()) {
+                            item { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
+                        }
+                        items(state.subdirs, key = { "d-${it.id}" }) { dir ->
+                            ListItem(
+                                headlineContent = { Text(dir.name) },
+                                leadingContent = { FolderTile(dir.iconKey, dir.iconColor) },
+                                trailingContent = {
+                                    ItemMenu(
+                                        onRename = { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
+                                        onMove = { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
+                                        onDelete = { deleteTarget = CloudTarget.Dir(dir.id, dir.name) },
+                                    )
+                                },
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                modifier = Modifier.clickable { onOpenFolder(dir.id, dir.name) },
+                            )
+                        }
+                        items(state.files, key = { "f-${it.id}" }) { file ->
+                            FileRow(
+                                file = file,
+                                onOpen = {
+                                    if (file.asset.kind == CloudMediaKind.PHOTO || file.asset.isVideo) {
+                                        viewerAsset = file.asset
+                                    } else {
+                                        openRemote(file.fileId, file.name) { }
+                                    }
+                                },
+                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                            )
+                        }
+                        if (state.isLoadingMore) {
+                            item {
+                                Box(
+                                    Modifier.fillMaxWidth().padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(Modifier.size(24.dp))
+                                }
                             }
                         }
                     }
@@ -281,7 +367,9 @@ fun CloudBrowserScreen(
                     deleteTarget = null
                     when (target) {
                         is CloudTarget.Dir -> viewModel.deleteDirectory(target.id)
-                        is CloudTarget.File -> viewModel.deleteFile(target.entryId)
+                        is CloudTarget.File -> scope.launch {
+                            if (localCopies.deleteLocalCopiesFirst(listOf(target.fileId))) viewModel.deleteFile(target.entryId)
+                        }
                     }
                 }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
             },
@@ -382,6 +470,64 @@ private fun ItemMenu(
                 text = { Text(stringResource(R.string.files_action_delete)) },
                 leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
                 onClick = { open = false; onDelete() },
+            )
+        }
+    }
+}
+
+private const val CLOUD_BROWSER_PREFS = "barkcloud_cloud_browser"
+private const val KEY_GRID_VIEW = "grid_view"
+
+/** Вид облачных папок (сетка или список) — общий для всех папок и сохраняется между запусками. */
+private fun cloudBrowserGridView(context: Context): Boolean =
+    context.getSharedPreferences(CLOUD_BROWSER_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_GRID_VIEW, false)
+
+private fun setCloudBrowserGridView(context: Context, enabled: Boolean) =
+    context.getSharedPreferences(CLOUD_BROWSER_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_GRID_VIEW, enabled).apply()
+
+@Composable
+private fun GridCell(
+    name: String,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    preview: @Composable () -> Unit,
+) {
+    Column(Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onOpen)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.medium)) { preview() }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = 4.dp, top = 4.dp),
+            )
+            ItemMenu(onRename = onRename, onMove = onMove, onDelete = onDelete)
+        }
+    }
+}
+
+@Composable
+private fun FileGridPreview(file: CloudFileEntry) {
+    if (file.asset.previews.isNotEmpty()) {
+        MediaThumb(
+            model = file.asset.previewModel(256),
+            isVideo = file.asset.isVideo,
+            contentDescription = file.name,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Box(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                MimeIcon.iconFor(MimeIcon.mimeFor(file.name), file.name),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(40.dp),
             )
         }
     }

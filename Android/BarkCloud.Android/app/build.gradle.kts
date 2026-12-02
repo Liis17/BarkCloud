@@ -133,6 +133,7 @@ android {
 
     sourceSets.getByName("main") {
         proto { srcDir("src/main/proto-local") }
+        assets.srcDir(layout.buildDirectory.dir("generated/folderIconAssets"))
     }
 
     signingConfigs {
@@ -215,6 +216,15 @@ tasks.register("printReleaseCertificateFingerprint") {
 
 // Копируем общие proto-определения из Shared/BarkCloud.Proto в дефолтное место
 // (app/src/main/proto), которое protobuf-gradle-plugin сканирует автоматически.
+// Общий пак иконок папок (FolderIcons/svg) попадает в assets `folder-icons/`.
+val syncFolderIcons = tasks.register<Sync>("syncFolderIcons") {
+    from(project.file("../../../FolderIcons/svg")) {
+        include("*.svg")
+    }
+    into(layout.buildDirectory.dir("generated/folderIconAssets/folder-icons"))
+}
+tasks.named("preBuild") { dependsOn(syncFolderIcons) }
+
 val syncSharedProto = tasks.register<Sync>("syncSharedProto") {
     from(project.file("../../../Shared/BarkCloud.Proto")) {
         include("**/*.proto")

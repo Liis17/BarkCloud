@@ -171,7 +171,7 @@
     <string name="viewer_action_download_complete">Сохранено в галерею</string>
     <string name="viewer_action_failed">Не удалось выполнить действие</string>
     <string name="viewer_action_delete_title">Переместить файл в корзину?</string>
-    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину.</string>
+    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину и удалён с устройства, если там есть копия.</string>
     <string name="viewer_action_cancel">Отмена</string>
     <string name="gallery_auto_upload">Автозагрузка</string>
     <string name="gallery_free_device_space">Освободить место</string>
@@ -218,7 +218,7 @@
     <string name="gallery_delete_selected">Удалить (%1$d)</string>
     <string name="gallery_delete_selected_title">Удалить выбранные элементы?</string>
     <string name="gallery_delete_device_count">С устройства (%1$d)</string>
-    <string name="gallery_delete_cloud_count">Из облака (%1$d)</string>
+    <string name="gallery_delete_cloud_count">Из облака и с устройства (%1$d)</string>
     <string name="gallery_delete_both_count">Из обоих источников (%1$d)</string>
     <string name="gallery_delete_result">Удалено %1$d из %2$d</string>
     <string name="gallery_favorite_result">Добавлено в избранное %1$d из %2$d</string>
@@ -549,7 +549,7 @@
     <string name="viewer_favorite_added">Добавлено в избранное</string>
     <string name="album_remove_selected">Убрать из альбома (%1$d)</string>
     <string name="album_add_selected">В альбом (%1$d)</string>
-    <string name="album_delete_selected_message">Удалить %1$d файлов из облака? Они попадут в корзину.</string>
+    <string name="album_delete_selected_message">Удалить %1$d файлов из облака и с устройства? В облаке они попадут в корзину.</string>
     <string name="batch_failed_count">Не удалось обработать: %1$d</string>
     <string name="favorites_remove_selected">Убрать из избранного (%1$d)</string>
     <string name="vault_remove_selected">Убрать из vault (%1$d)</string>
@@ -563,8 +563,7 @@
     <string name="device_delete_result">С устройства удалено: %1$d, облачных копий удалено: %2$d, повтор очистки: %3$d</string>
     <string name="device_cleanup_done">Облачная очистка завершена</string>
     <string name="device_cleanup_pending">Облачная очистка не завершена для фото: %1$d</string>
-    <string name="device_keep_cloud_count">Удалить с устройства (%1$d)</string>
-    <string name="device_delete_everywhere_count">Удалить везде (%1$d)</string>
+    <string name="device_delete_count">Удалить (%1$d)</string>
     <string name="device_upload_selected_count">Загрузить (%1$d)</string>
     <string name="device_confirm_keep_cloud">Удалить %1$d фото с устройства? Облачные копии сохранятся.</string>
     <string name="device_confirm_everywhere">Удалить %1$d фото с устройства и %2$d облачных копий? Облачные копии уйдут в корзину.</string>
@@ -579,4 +578,22 @@
     <string name="device_op_title">Незавершённое удаление: %1$d фото</string>
     <string name="device_op_resume">Продолжить</string>
     <string name="device_op_discard">Отменить</string>
+    <string name="album_picker_hint">Нажмите на альбом, чтобы добавить. Удерживайте, чтобы выбрать несколько</string>
+    <string name="album_picker_selected">Выбрано альбомов: %1$d</string>
+    <string name="album_picker_add">Добавить (%1$d)</string>
+    <string name="album_picker_clear">Сбросить</string>
+    <string name="device_folder_settings">Настройки папки</string>
+    <string name="device_folder_default_target">Загружать в папки по умолчанию</string>
+    <string name="device_folder_default_target_hint">Фото и видео попадают в общие папки облака по типу медиа</string>
+    <string name="device_folder_cloud_target">Папка в облаке</string>
+    <string name="device_folder_change_target">Изменить</string>
+    <string name="device_confirm_device_only">Удалить %1$d фото и видео с устройства?</string>
+    <string name="device_delete_in_cloud">Удалить также в облаке</string>
+    <string name="device_delete_cloud_kept">Фото и видео останутся в облаке</string>
+    <string name="device_delete_not_in_cloud_warning">%1$d из них нет в облаке — они будут удалены безвозвратно</string>
+    <string name="cloud_view_grid">Показать сеткой</string>
+    <string name="cloud_view_list">Показать списком</string>
+    <string name="local_copy_delete_cancelled_title">Удаление отменено</string>
+    <string name="local_copy_delete_cancelled_message">Вы отменили удаление копий на устройстве, поэтому файлы не удалены ни в облаке, ни на устройстве.</string>
+    <string name="local_copy_delete_ack">Понятно</string>
 </resources>

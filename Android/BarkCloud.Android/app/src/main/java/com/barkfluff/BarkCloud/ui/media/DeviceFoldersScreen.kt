@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.MobileOff
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DriveFolderUpload
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.DeleteForever
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayCircle
@@ -56,7 +58,8 @@ import com.barkfluff.BarkCloud.data.NotificationPermissionRequests
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadSettings
-import com.barkfluff.BarkCloud.data.gallery.DeviceDeleteMode
+import com.barkfluff.BarkCloud.data.gallery.FolderUploadTarget
+import com.barkfluff.BarkCloud.ui.files.CloudMovePicker
 import com.barkfluff.BarkCloud.data.gallery.DeviceMedia
 import com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus
 import com.barkfluff.BarkCloud.files.ui.formatChildCount
@@ -105,6 +108,8 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
     var dragging by remember { mutableStateOf(false) }
     var actionBarHeightPx by remember { mutableIntStateOf(0) }
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
+    var folderMenuOpen by remember { mutableStateOf(false) }
+    var folderSettingsOpen by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val gridState = rememberLazyGridState()
     val permissions = remember {
@@ -203,6 +208,28 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.files_back))
                     }
                 },
+                actions = {
+                    // Настройки загрузки есть только у синхронизируемой папки.
+                    if (selected != null && syncEnabled(selected.key)) {
+                        Box {
+                            IconButton(onClick = { folderMenuOpen = true }, enabled = !state.busy) {
+                                Icon(Icons.Outlined.MoreVert, stringResource(R.string.files_action_more))
+                            }
+                            DropdownMenu(
+                                expanded = folderMenuOpen,
+                                onDismissRequest = { folderMenuOpen = false },
+                                shape = MaterialTheme.shapes.large,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.device_folder_settings)) },
+                                    leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                                    onClick = { folderMenuOpen = false; folderSettingsOpen = true },
+                                )
+                            }
+                        }
+                    }
+                },
             )
         },
     ) {
@@ -295,14 +322,11 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
                             add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.device_upload_selected_count, count), enabled = !state.busy) {
                                 viewModel.uploadSelected()
                             })
-                            add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
                                 scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
                             })
-                            add(SelectionAction(Icons.Outlined.MobileOff, stringResource(R.string.device_keep_cloud_count, count), enabled = !state.busy) {
-                                viewModel.prepareDelete(DeviceDeleteMode.KEEP_CLOUD)
-                            })
-                            add(SelectionAction(Icons.Outlined.DeleteForever, stringResource(R.string.device_delete_everywhere_count, count), enabled = !state.busy) {
-                                viewModel.prepareDelete(DeviceDeleteMode.EVERYWHERE)
+                            add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.device_delete_count, count), enabled = !state.busy) {
+                                viewModel.prepareDelete()
                             })
                             add(SelectionAction(Icons.Outlined.Close, stringResource(R.string.common_cancel), enabled = !state.busy) {
                                 viewModel.clearSelection()
@@ -360,12 +384,34 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (confirmation.mode == DeviceDeleteMode.KEEP_CLOUD) {
-                            stringResource(R.string.device_confirm_keep_cloud, plan.devicePhotos.size)
-                        } else {
+                        if (confirmation.deleteInCloud) {
                             stringResource(R.string.device_confirm_everywhere, plan.devicePhotos.size, plan.cloudCopyCount)
+                        } else {
+                            stringResource(R.string.device_confirm_device_only, plan.devicePhotos.size)
                         },
                     )
+                    Row(
+                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                            .clickable { viewModel.setDeleteInCloud(!confirmation.deleteInCloud) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = confirmation.deleteInCloud, onCheckedChange = viewModel::setDeleteInCloud)
+                        Text(stringResource(R.string.device_delete_in_cloud))
+                    }
+                    if (!confirmation.deleteInCloud) {
+                        Text(
+                            stringResource(R.string.device_delete_cloud_kept),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (plan.withoutCloudCopy.isNotEmpty()) {
+                            Text(
+                                stringResource(R.string.device_delete_not_in_cloud_warning, plan.withoutCloudCopy.size),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                     if (plan.skipped.isNotEmpty()) Text(stringResource(R.string.device_confirm_skipped, plan.skipped.size))
                 }
             },
@@ -381,11 +427,22 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
+        )
+    }
+    if (folderSettingsOpen && selected != null) {
+        DeviceFolderSettingsDialog(
+            folderName = selected.name,
+            target = remember(selected.key, backupRevision) { backup.folderTarget(selected.key) },
+            onTargetChange = { target ->
+                backup.setFolderTarget(selected.key, target)
+                backupRevision++
+            },
+            onDismiss = { folderSettingsOpen = false },
         )
     }
     SnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
@@ -454,5 +511,66 @@ private fun OperationBanner(
                 }
             }
         }
+    }
+}
+
+/**
+ * Настройки синхронизируемой папки устройства: по умолчанию фото и видео загружаются в системные
+ * папки по типу медиа; иначе — в выбранную облачную папку.
+ */
+@Composable
+private fun DeviceFolderSettingsDialog(
+    folderName: String,
+    target: FolderUploadTarget?,
+    onTargetChange: (FolderUploadTarget?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var picking by remember { mutableStateOf(false) }
+    val useDefault = target == null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(folderName) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.device_folder_default_target), style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            stringResource(R.string.device_folder_default_target_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    val label = stringResource(R.string.device_folder_default_target)
+                    Switch(
+                        checked = useDefault,
+                        onCheckedChange = { checked -> if (checked) onTargetChange(null) else picking = true },
+                        modifier = Modifier.semantics { contentDescription = label },
+                    )
+                }
+                if (!useDefault) {
+                    ListItem(
+                        headlineContent = { Text(target?.name?.ifEmpty { null } ?: stringResource(R.string.cloud_storage_title)) },
+                        overlineContent = { Text(stringResource(R.string.device_folder_cloud_target)) },
+                        leadingContent = { Icon(Icons.Outlined.DriveFolderUpload, contentDescription = null) },
+                        trailingContent = { TextButton(onClick = { picking = true }) { Text(stringResource(R.string.device_folder_change_target)) } },
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_done)) } },
+    )
+    if (picking) {
+        CloudMovePicker(
+            excludeId = null,
+            onPicked = {},
+            onPickedNamed = { id, name ->
+                picking = false
+                onTargetChange(FolderUploadTarget(id, name))
+            },
+            onDismiss = { picking = false },
+            allowRoot = false,
+        )
     }
 }

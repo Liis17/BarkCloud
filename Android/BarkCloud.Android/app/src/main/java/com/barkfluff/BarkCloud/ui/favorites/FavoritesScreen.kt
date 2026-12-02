@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.favorites
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
@@ -17,7 +19,7 @@ import androidx.compose.material.icons.outlined.HeartBroken
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -86,6 +88,7 @@ fun FavoritesScreen(
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
     var showDeleteSelected by remember { mutableStateOf(false) }
@@ -174,7 +177,7 @@ fun FavoritesScreen(
                             add(SelectionAction(Icons.Outlined.HeartBroken, stringResource(R.string.favorites_remove_selected, count), enabled = !state.busy) {
                                 viewModel.removeSelectedFavorites()
                             })
-                            add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
                                 scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
                             })
                             add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, count), enabled = !state.busy) {
@@ -202,9 +205,9 @@ fun FavoritesScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
         )
@@ -216,7 +219,11 @@ fun FavoritesScreen(
             title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
             text = { Text(stringResource(R.string.album_delete_selected_message, count)) },
             confirmButton = {
-                TextButton(onClick = { showDeleteSelected = false; viewModel.deleteSelected() }) {
+                TextButton(onClick = {
+                    showDeleteSelected = false
+                    val ids = state.selected.toList()
+                    scope.launch { if (localCopies.deleteLocalCopiesFirst(ids)) viewModel.deleteSelected() }
+                }) {
                     Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
