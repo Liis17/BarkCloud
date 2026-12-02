@@ -17,7 +17,7 @@ import androidx.compose.material.icons.outlined.HeartBroken
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -174,7 +174,7 @@ fun FavoritesScreen(
                             add(SelectionAction(Icons.Outlined.HeartBroken, stringResource(R.string.favorites_remove_selected, count), enabled = !state.busy) {
                                 viewModel.removeSelectedFavorites()
                             })
-                            add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
                                 scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
                             })
                             add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, count), enabled = !state.busy) {
@@ -202,9 +202,9 @@ fun FavoritesScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
         )

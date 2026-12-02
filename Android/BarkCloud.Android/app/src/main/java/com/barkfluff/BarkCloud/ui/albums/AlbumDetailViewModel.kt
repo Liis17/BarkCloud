@@ -148,8 +148,8 @@ class AlbumDetailViewModel(
     }
 
     /** Добавляет выбранные в другой альбом. */
-    fun addSelectedToAlbum(targetAlbumId: String) = runBatch {
-        albumRepository.addItems(targetAlbumId, _state.value.selected.toList())
+    fun addSelectedToAlbums(albumIds: List<String>) = runBatch {
+        albumRepository.addItemsToAlbums(albumIds, _state.value.selected.toList())
         _state.update { it.copy(selected = emptySet()) }
     }
 

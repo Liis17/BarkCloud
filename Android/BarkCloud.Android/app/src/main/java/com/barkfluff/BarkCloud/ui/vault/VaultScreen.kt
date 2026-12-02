@@ -19,7 +19,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Lock
@@ -208,7 +208,7 @@ fun VaultScreen(
                                     add(SelectionAction(Icons.Outlined.LockOpen, stringResource(R.string.vault_remove_selected, count), enabled = !state.busy) {
                                         viewModel.removeSelectedFromVault()
                                     })
-                                    add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
+                                    add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
                                         scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
                                     })
                                     add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, count), enabled = !state.busy) {
@@ -242,9 +242,9 @@ fun VaultScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
         )

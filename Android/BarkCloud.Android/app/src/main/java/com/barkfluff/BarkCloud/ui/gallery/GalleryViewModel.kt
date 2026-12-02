@@ -285,9 +285,9 @@ class GalleryViewModel(
     }
 
     /** Добавляет выбранные облачные элементы в альбом; возвращает число переданных. */
-    suspend fun addCloudSelectionToAlbum(albumId: String, fileIds: List<String>): Int {
+    suspend fun addCloudSelectionToAlbums(albumIds: List<String>, fileIds: List<String>): Int {
         if (deletionState.value.isBusy || fileIds.isEmpty()) return 0
-        (appContext as BarkCloudApplication).albumRepository.addItems(albumId, fileIds)
+        (appContext as BarkCloudApplication).albumRepository.addItemsToAlbums(albumIds, fileIds)
         _state.update { it.copy(selected = emptySet(), selecting = false) }
         return fileIds.size
     }

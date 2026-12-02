@@ -112,8 +112,8 @@ class SmartFolderDetailViewModel(
     }
 
     /** Добавляет выбранные в альбом одним запросом. */
-    fun addSelectedToAlbum(albumId: String) = runBatch {
-        albumRepository.addItems(albumId, _state.value.selected.toList())
+    fun addSelectedToAlbums(albumIds: List<String>) = runBatch {
+        albumRepository.addItemsToAlbums(albumIds, _state.value.selected.toList())
         _state.update { it.copy(selected = emptySet()) }
     }
 

@@ -46,7 +46,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -637,10 +637,10 @@ fun GalleryScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !deletionState.isBusy,
-            onPick = { album ->
+            onPick = { picked ->
                 albumPick = null
                 scope.launch {
-                    val added = viewModel.addCloudSelectionToAlbum(album.id, selectedCloudIds)
+                    val added = viewModel.addCloudSelectionToAlbums(picked.map { it.id }, selectedCloudIds)
                     if (added > 0) snackbarHostState.showSnackbar(context.getString(R.string.viewer_album_added))
                 }
             },
@@ -862,7 +862,7 @@ internal fun GallerySelectionToolbar(
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }
             if (actions.cloudCount > 0) {
-                add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, onClick = onAlbum))
+                add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, onClick = onAlbum))
             }
             if (actions.favoriteCount > 0) {
                 add(SelectionAction(Icons.Outlined.FavoriteBorder, stringResource(R.string.gallery_favorite_selected, actions.favoriteCount), enabled = !isBusy, onClick = onFavorite))

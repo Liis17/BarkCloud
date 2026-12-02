@@ -16,7 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
@@ -130,7 +130,7 @@ internal fun CloudMediaActions(
 
     val actionContent: @Composable () -> Unit = {
         if (!overflowOnly && actions.album) {
-            CloudMediaActionButton(Icons.Outlined.PhotoAlbum, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
+            CloudMediaActionButton(Icons.Outlined.LibraryAdd, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
                 runAction(CloudMediaAction.ALBUM) {
                     albums = loadAllAlbums(app.albumRepository)
                 }
@@ -239,9 +239,9 @@ internal fun CloudMediaActions(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = runningAction == null,
-            onPick = { album ->
+            onPick = { picked ->
                 runAction(CloudMediaAction.ALBUM, R.string.viewer_album_added) {
-                    app.albumRepository.addItems(album.id, listOf(asset.id))
+                    app.albumRepository.addItemsToAlbums(picked.map { it.id }, listOf(asset.id))
                     albums = null
                 }
             },
