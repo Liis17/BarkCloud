@@ -1,5 +1,9 @@
 package com.barkfluff.BarkCloud.ui.files
 
+import kotlinx.coroutines.launch
+
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -92,7 +96,7 @@ import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
 
 private sealed interface CloudTarget {
     data class Dir(val id: String, val name: String) : CloudTarget
-    data class File(val entryId: String, val name: String) : CloudTarget
+    data class File(val entryId: String, val name: String, val fileId: String) : CloudTarget
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -119,6 +123,8 @@ fun CloudBrowserScreen(
         onPageNearEnd = { viewModel.loadMore() },
     )
     val listState = rememberLazyListState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val gridState = rememberLazyGridState()
     val context = LocalContext.current
     var gridView by remember { mutableStateOf(cloudBrowserGridView(context)) }
@@ -245,9 +251,9 @@ fun CloudBrowserScreen(
                                         openRemote(file.fileId, file.name) { }
                                     }
                                 },
-                                onRename = { renameTarget = CloudTarget.File(file.id, file.name) },
-                                onMove = { moveTarget = CloudTarget.File(file.id, file.name) },
-                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name) },
+                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
                             ) {
                                 FileGridPreview(file)
                             }
@@ -290,9 +296,9 @@ fun CloudBrowserScreen(
                                         openRemote(file.fileId, file.name) { }
                                     }
                                 },
-                                onRename = { renameTarget = CloudTarget.File(file.id, file.name) },
-                                onMove = { moveTarget = CloudTarget.File(file.id, file.name) },
-                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name) },
+                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
                             )
                         }
                         if (state.isLoadingMore) {
@@ -361,7 +367,9 @@ fun CloudBrowserScreen(
                     deleteTarget = null
                     when (target) {
                         is CloudTarget.Dir -> viewModel.deleteDirectory(target.id)
-                        is CloudTarget.File -> viewModel.deleteFile(target.entryId)
+                        is CloudTarget.File -> scope.launch {
+                            if (localCopies.deleteLocalCopiesFirst(listOf(target.fileId))) viewModel.deleteFile(target.entryId)
+                        }
                     }
                 }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
             },

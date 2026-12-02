@@ -171,7 +171,7 @@
     <string name="viewer_action_download_complete">Сохранено в галерею</string>
     <string name="viewer_action_failed">Не удалось выполнить действие</string>
     <string name="viewer_action_delete_title">Переместить файл в корзину?</string>
-    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину.</string>
+    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину и удалён с устройства, если там есть копия.</string>
     <string name="viewer_action_cancel">Отмена</string>
     <string name="gallery_auto_upload">Автозагрузка</string>
     <string name="gallery_free_device_space">Освободить место</string>
@@ -218,7 +218,7 @@
     <string name="gallery_delete_selected">Удалить (%1$d)</string>
     <string name="gallery_delete_selected_title">Удалить выбранные элементы?</string>
     <string name="gallery_delete_device_count">С устройства (%1$d)</string>
-    <string name="gallery_delete_cloud_count">Из облака (%1$d)</string>
+    <string name="gallery_delete_cloud_count">Из облака и с устройства (%1$d)</string>
     <string name="gallery_delete_both_count">Из обоих источников (%1$d)</string>
     <string name="gallery_delete_result">Удалено %1$d из %2$d</string>
     <string name="gallery_favorite_result">Добавлено в избранное %1$d из %2$d</string>
@@ -549,7 +549,7 @@
     <string name="viewer_favorite_added">Добавлено в избранное</string>
     <string name="album_remove_selected">Убрать из альбома (%1$d)</string>
     <string name="album_add_selected">В альбом (%1$d)</string>
-    <string name="album_delete_selected_message">Удалить %1$d файлов из облака? Они попадут в корзину.</string>
+    <string name="album_delete_selected_message">Удалить %1$d файлов из облака и с устройства? В облаке они попадут в корзину.</string>
     <string name="batch_failed_count">Не удалось обработать: %1$d</string>
     <string name="favorites_remove_selected">Убрать из избранного (%1$d)</string>
     <string name="vault_remove_selected">Убрать из vault (%1$d)</string>
@@ -593,4 +593,7 @@
     <string name="device_delete_not_in_cloud_warning">%1$d из них нет в облаке — они будут удалены безвозвратно</string>
     <string name="cloud_view_grid">Показать сеткой</string>
     <string name="cloud_view_list">Показать списком</string>
+    <string name="local_copy_delete_cancelled_title">Удаление отменено</string>
+    <string name="local_copy_delete_cancelled_message">Вы отменили удаление копий на устройстве, поэтому файлы не удалены ни в облаке, ни на устройстве.</string>
+    <string name="local_copy_delete_ack">Понятно</string>
 </resources>

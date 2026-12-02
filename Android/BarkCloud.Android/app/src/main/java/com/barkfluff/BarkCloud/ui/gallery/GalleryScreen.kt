@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -439,8 +441,11 @@ fun GalleryScreen(
         }
     }
 
+    val localCopies = rememberLocalCopyDeleter()
+
+    /** Облачное удаление сначала удаляет копии на устройстве, иначе автозагрузка вернёт их в облако. */
     fun deleteCloudOnly(fileIds: List<String>) {
-        viewModel.deleteCloudOnly(fileIds)
+        scope.launch { if (localCopies.deleteLocalCopiesFirst(fileIds)) viewModel.deleteCloudOnly(fileIds) }
     }
 
     LaunchedEffect(Unit) {

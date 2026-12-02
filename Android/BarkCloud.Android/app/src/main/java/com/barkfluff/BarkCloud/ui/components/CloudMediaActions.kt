@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.components
 
+import com.barkfluff.BarkCloud.data.cloud.CloudMediaOrigin
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -96,6 +98,7 @@ internal fun CloudMediaActions(
     var menuOpen by remember(asset.id) { mutableStateOf(false) }
     var albums by remember(asset.id) { mutableStateOf<List<AlbumCard>?>(null) }
     var deleteConfirmation by remember(asset.id) { mutableStateOf(false) }
+    val localCopies = rememberLocalCopyDeleter()
 
     fun showToast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -274,6 +277,11 @@ internal fun CloudMediaActions(
                             runningAction = CloudMediaAction.DELETE
                             scope.launch {
                                 try {
+                                    // Копия на устройстве удаляется первой; отказ в системном диалоге отменяет удаление.
+                                    if (asset.origin == CloudMediaOrigin.OWN && !localCopies.deleteLocalCopiesFirst(listOf(asset.id))) {
+                                        deleteConfirmation = false
+                                        return@launch
+                                    }
                                     delete(asset)
                                     deleteConfirmation = false
                                 } catch (error: CancellationException) {

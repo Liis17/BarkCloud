@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.vault
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
@@ -93,6 +95,7 @@ fun VaultScreen(
     val activity = context as? FragmentActivity
     val app = context.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
     val unlockTitle = stringResource(R.string.vault_unlock_button)
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
@@ -256,7 +259,11 @@ fun VaultScreen(
             title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
             text = { Text(stringResource(R.string.album_delete_selected_message, count)) },
             confirmButton = {
-                TextButton(onClick = { showDeleteSelected = false; viewModel.deleteSelected() }) {
+                TextButton(onClick = {
+                    showDeleteSelected = false
+                    val ids = state.selected.toList()
+                    scope.launch { if (localCopies.deleteLocalCopiesFirst(ids)) viewModel.deleteSelected() }
+                }) {
                     Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },

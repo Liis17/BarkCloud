@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.albums
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -105,6 +107,7 @@ fun AlbumDetailScreen(
     var actionBarHeightPx by remember { mutableIntStateOf(0) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
     val selecting = state.selected.isNotEmpty()
     BackHandler(enabled = selecting || state.busy) { if (!state.busy) viewModel.clearSelection() }
@@ -258,7 +261,11 @@ fun AlbumDetailScreen(
             title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
             text = { Text(stringResource(R.string.album_delete_selected_message, count)) },
             confirmButton = {
-                TextButton(onClick = { showDeleteSelected = false; viewModel.deleteSelected() }) {
+                TextButton(onClick = {
+                    showDeleteSelected = false
+                    val ids = state.selected.toList()
+                    scope.launch { if (localCopies.deleteLocalCopiesFirst(ids)) viewModel.deleteSelected() }
+                }) {
                     Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
