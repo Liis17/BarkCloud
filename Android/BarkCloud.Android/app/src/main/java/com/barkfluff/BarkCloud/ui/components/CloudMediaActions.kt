@@ -12,6 +12,10 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.MoreVert
@@ -230,7 +234,14 @@ internal fun CloudMediaActions(
             IconButton(onClick = { menuOpen = true }) {
                 Icon(Icons.Outlined.MoreVert, stringResource(R.string.files_action_more), tint = androidx.compose.ui.graphics.Color.White)
             }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) { actionContent() }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                modifier = Modifier.widthIn(min = 200.dp),
+                shape = MaterialTheme.shapes.large,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 3.dp,
+            ) { actionContent() }
         }
     } else {
         HorizontalFloatingToolbar(expanded = true, modifier = modifier) { actionContent() }
@@ -305,7 +316,17 @@ private fun CloudMediaActionButton(
     onClick: () -> Unit,
 ) {
     if (menuItem) {
-        DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null) }, enabled = enabled, onClick = onClick)
+        DropdownMenuItem(
+            text = { Text(label, style = MaterialTheme.typography.labelLarge) },
+            leadingIcon = { Icon(icon, null) },
+            enabled = enabled,
+            onClick = onClick,
+            colors = MenuDefaults.itemColors(
+                textColor = MaterialTheme.colorScheme.onSurface,
+                leadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+        )
         return
     }
     IconButton(modifier = Modifier.width(64.dp).size(56.dp), onClick = onClick, enabled = enabled) {
