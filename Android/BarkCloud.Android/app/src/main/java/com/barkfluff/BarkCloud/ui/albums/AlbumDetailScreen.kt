@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.albums
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -20,7 +22,7 @@ import androidx.compose.material.icons.outlined.Wallpaper
 import androidx.compose.material.icons.outlined.RemoveCircleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
@@ -105,6 +107,7 @@ fun AlbumDetailScreen(
     var actionBarHeightPx by remember { mutableIntStateOf(0) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
     val selecting = state.selected.isNotEmpty()
     BackHandler(enabled = selecting || state.busy) { if (!state.busy) viewModel.clearSelection() }
@@ -204,7 +207,7 @@ fun AlbumDetailScreen(
                             add(SelectionAction(Icons.Outlined.RemoveCircleOutline, stringResource(R.string.album_remove_selected, count), enabled = !state.busy) {
                                 viewModel.removeSelectedFromAlbum()
                             })
-                            add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
                                 scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
                             })
                             if (count == 1) add(SelectionAction(Icons.Outlined.Wallpaper, stringResource(R.string.albums_set_cover), enabled = !state.busy) {
@@ -244,9 +247,9 @@ fun AlbumDetailScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
         )
@@ -258,7 +261,11 @@ fun AlbumDetailScreen(
             title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
             text = { Text(stringResource(R.string.album_delete_selected_message, count)) },
             confirmButton = {
-                TextButton(onClick = { showDeleteSelected = false; viewModel.deleteSelected() }) {
+                TextButton(onClick = {
+                    showDeleteSelected = false
+                    val ids = state.selected.toList()
+                    scope.launch { if (localCopies.deleteLocalCopiesFirst(ids)) viewModel.deleteSelected() }
+                }) {
                     Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },

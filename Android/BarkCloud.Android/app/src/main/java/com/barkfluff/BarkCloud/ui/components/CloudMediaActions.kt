@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.components
 
+import com.barkfluff.BarkCloud.data.cloud.CloudMediaOrigin
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -12,11 +14,15 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
@@ -92,6 +98,7 @@ internal fun CloudMediaActions(
     var menuOpen by remember(asset.id) { mutableStateOf(false) }
     var albums by remember(asset.id) { mutableStateOf<List<AlbumCard>?>(null) }
     var deleteConfirmation by remember(asset.id) { mutableStateOf(false) }
+    val localCopies = rememberLocalCopyDeleter()
 
     fun showToast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -130,7 +137,7 @@ internal fun CloudMediaActions(
 
     val actionContent: @Composable () -> Unit = {
         if (!overflowOnly && actions.album) {
-            CloudMediaActionButton(Icons.Outlined.PhotoAlbum, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
+            CloudMediaActionButton(Icons.Outlined.LibraryAdd, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
                 runAction(CloudMediaAction.ALBUM) {
                     albums = loadAllAlbums(app.albumRepository)
                 }
@@ -230,7 +237,14 @@ internal fun CloudMediaActions(
             IconButton(onClick = { menuOpen = true }) {
                 Icon(Icons.Outlined.MoreVert, stringResource(R.string.files_action_more), tint = androidx.compose.ui.graphics.Color.White)
             }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) { actionContent() }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                modifier = Modifier.widthIn(min = 200.dp),
+                shape = MaterialTheme.shapes.large,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 3.dp,
+            ) { actionContent() }
         }
     } else {
         HorizontalFloatingToolbar(expanded = true, modifier = modifier) { actionContent() }
@@ -239,9 +253,9 @@ internal fun CloudMediaActions(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = runningAction == null,
-            onPick = { album ->
+            onPick = { picked ->
                 runAction(CloudMediaAction.ALBUM, R.string.viewer_album_added) {
-                    app.albumRepository.addItems(album.id, listOf(asset.id))
+                    app.albumRepository.addItemsToAlbums(picked.map { it.id }, listOf(asset.id))
                     albums = null
                 }
             },
@@ -263,6 +277,11 @@ internal fun CloudMediaActions(
                             runningAction = CloudMediaAction.DELETE
                             scope.launch {
                                 try {
+                                    // Копия на устройстве удаляется первой; отказ в системном диалоге отменяет удаление.
+                                    if (asset.origin == CloudMediaOrigin.OWN && !localCopies.deleteLocalCopiesFirst(listOf(asset.id))) {
+                                        deleteConfirmation = false
+                                        return@launch
+                                    }
                                     delete(asset)
                                     deleteConfirmation = false
                                 } catch (error: CancellationException) {
@@ -305,7 +324,17 @@ private fun CloudMediaActionButton(
     onClick: () -> Unit,
 ) {
     if (menuItem) {
-        DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null) }, enabled = enabled, onClick = onClick)
+        DropdownMenuItem(
+            text = { Text(label, style = MaterialTheme.typography.labelLarge) },
+            leadingIcon = { Icon(icon, null) },
+            enabled = enabled,
+            onClick = onClick,
+            colors = MenuDefaults.itemColors(
+                textColor = MaterialTheme.colorScheme.onSurface,
+                leadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+        )
         return
     }
     IconButton(modifier = Modifier.width(64.dp).size(56.dp), onClick = onClick, enabled = enabled) {

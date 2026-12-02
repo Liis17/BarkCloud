@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -270,7 +269,7 @@ internal fun CloudMediaViewerLayer(
             }
 
             if (!isOnline) {
-                OfflineBadge(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp))
+                OfflineBadge(Modifier.align(Alignment.TopCenter).viewerStatusBarPadding().padding(top = 64.dp))
             }
 
             if (infoEnabled) {
@@ -347,6 +346,7 @@ fun CloudMediaViewer(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        HideStatusBarInDialog()
         AnimatedVisibility(
             visibleState = visibility,
             modifier = Modifier.fillMaxSize().zIndex(1f),
@@ -690,7 +690,7 @@ private fun CloudMediaViewerContent(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .fillMaxWidth()
-                                .statusBarsPadding()
+                                .viewerStatusBarPadding()
                                 .padding(start = 4.dp, top = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

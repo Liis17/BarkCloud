@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.smartfolders
 
+import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -112,8 +114,8 @@ class SmartFolderDetailViewModel(
     }
 
     /** Добавляет выбранные в альбом одним запросом. */
-    fun addSelectedToAlbum(albumId: String) = runBatch {
-        albumRepository.addItems(albumId, _state.value.selected.toList())
+    fun addSelectedToAlbums(albumIds: List<String>) = runBatch {
+        albumRepository.addItemsToAlbums(albumIds, _state.value.selected.toList())
         _state.update { it.copy(selected = emptySet()) }
     }
 

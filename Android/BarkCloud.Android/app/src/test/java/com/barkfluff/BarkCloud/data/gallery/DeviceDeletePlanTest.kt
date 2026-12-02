@@ -35,6 +35,16 @@ class DeviceDeletePlanTest {
     }
 
     @Test
+    fun deviceOnlyDeletesEveryPhotoAndFlagsThoseWithoutCloudCopy() {
+        val plan = planDeviceDelete(DeviceDeleteMode.DEVICE_ONLY, items)
+
+        assertEquals(listOf("image:1", "image:2", "image:3"), plan.devicePhotos)
+        assertEquals(emptyMap<String, List<String>>(), plan.cloudCopies)
+        assertEquals(emptyList<String>(), plan.skipped)
+        assertEquals(listOf("image:2", "image:3"), plan.withoutCloudCopy)
+    }
+
+    @Test
     fun unknownStateNeverDeletesAnything() {
         val plan = planDeviceDelete(DeviceDeleteMode.EVERYWHERE, listOf(DeviceDeleteItem("image:9", CloudCopy.Unknown)))
 
