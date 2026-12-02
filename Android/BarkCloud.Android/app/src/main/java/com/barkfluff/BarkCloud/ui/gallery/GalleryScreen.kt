@@ -462,20 +462,25 @@ fun GalleryScreen(
         Modifier.fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        GalleryHeader(
-            height = headerHeight,
-            avatarUrl = avatarUrl,
-            uploadActive = uploadState.isActive,
-            uploadProgress = uploadState.progress,
-            onAccount = { accountDialogOpen = true },
-            selecting = state.selecting,
-            selectedCount = state.selected.size,
-            onClearSelection = viewModel::clearSelection,
-            enabled = !deletionState.isBusy,
-            modifier = Modifier.align(Alignment.TopCenter).graphicsLayer {
-                translationY = if (state.selecting) 0f else -headerCollapsePx
-            },
-        )
+        // Шапка выбора рисуется поверх сетки: подложка не сдвигается при входе в выбор, иначе ряды
+        // уезжают из-под пальца и протягивание захватывает лишний ряд.
+        val header: @Composable () -> Unit = {
+            GalleryHeader(
+                height = headerHeight,
+                avatarUrl = avatarUrl,
+                uploadActive = uploadState.isActive,
+                uploadProgress = uploadState.progress,
+                onAccount = { accountDialogOpen = true },
+                selecting = state.selecting,
+                selectedCount = state.selected.size,
+                onClearSelection = viewModel::clearSelection,
+                enabled = !deletionState.isBusy,
+                modifier = Modifier.align(Alignment.TopCenter).graphicsLayer {
+                    translationY = if (state.selecting) 0f else -headerCollapsePx
+                },
+            )
+        }
+        if (!state.selecting) header()
 
         PullRefreshHaptics(pullToRefreshState, refreshing)
         PullToRefreshBox(
@@ -489,7 +494,7 @@ fun GalleryScreen(
                     isRefreshing = refreshing,
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = statusBarHeight),
                     gapHeightPx = {
-                        headerHeightPx - statusBarHeightPx - (if (state.selecting) 0f else headerCollapsePx) +
+                        headerHeightPx - statusBarHeightPx - headerCollapsePx +
                             pullThresholdPx * pullToRefreshState.distanceFraction
                     },
                 )
@@ -500,7 +505,7 @@ fun GalleryScreen(
                 topOffsetPx = {
                     contentSurfaceTopPx(
                         headerHeightPx = headerHeightPx,
-                        collapsedHeaderPx = if (state.selecting) 0f else headerCollapsePx,
+                        collapsedHeaderPx = headerCollapsePx,
                     )
                 },
                 pullOffsetPx = { pullThresholdPx * pullToRefreshState.distanceFraction },
@@ -565,6 +570,8 @@ fun GalleryScreen(
                 }
             }
         }
+
+        if (state.selecting) header()
 
         AnimatedVisibility(
             visible = state.selecting,
