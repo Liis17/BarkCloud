@@ -15,13 +15,13 @@ interface PropertiesModalProps {
 /** Свойства файла — отдельный запрос GetFileData (/api/files/info), пока грузит — данные из карточки. */
 export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalProps) {
   const [info, setInfo] = React.useState<FileInfo | null>(null);
-  const [activity, setActivity] = React.useState<FileActivity[]>([]);
+  const [activity, setActivity] = React.useState<FileActivity[] | null>(null);
   const [activityErr, setActivityErr] = React.useState<string | null>(null);
   const [err, setErr] = React.useState<string | null>(null);
   React.useEffect(() => {
     let alive = true;
     setInfo(null);
-    setActivity([]);
+    setActivity(null);
     setErr(null);
     setActivityErr(null);
     apiGet<FileInfo>('/api/files/info?id=' + encodeURIComponent(fileId))
@@ -43,6 +43,8 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
     };
   }, [fileId]);
 
+  // Пока полные данные грузятся, на месте поздних блоков стоят скелетоны того же размера — модалка не прыгает.
+  const loading = !info && !err;
   const f = (info || fallback || {}) as Partial<FileInfo>;
   const fb = (fallback || {}) as Partial<MediaItem>;
   const rows: Array<[string, React.ReactNode] | null> = [
@@ -51,6 +53,8 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
     f.width && f.height ? ['Разрешение', f.width + ' × ' + f.height + ' px'] : null,
     ['Создан', fmtFull(f.createdAt)],
     ['Дата загрузки', fmtFull(f.uploadedAt)],
+    loading ? ['Устройство загрузки', <Skeleton width="45%" />] : null,
+    loading ? ['ETag', <Skeleton width="85%" />] : null,
     info?.uploadDeviceName ? ['Устройство загрузки', info.uploadDeviceName] : null,
     info && info.etag ? ['ETag', info.etag] : null,
     fb.entryNames && fb.entryNames.length ? ['Имя в папке', fb.entryNames[0]] : null,
@@ -74,6 +78,7 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
         ))}
       </div>
 
+      {loading && <SearchMetadataSkeleton />}
       {info && (
         <SearchMetadataEditor
           key={fileId}
@@ -82,6 +87,16 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
           initialTags={info.tags || []}
           onSaved={(saved) => setInfo((current) => current ? { ...current, searchAlias: saved.alias, tags: saved.tags } : current)}
         />
+      )}
+
+      {loading && (
+        <>
+          <div className="prop-section">Метаданные</div>
+          <div className="prop-grid" aria-hidden="true">
+            <Skeleton width={96} /><Skeleton width="55%" />
+            <Skeleton width={80} /><Skeleton width="40%" />
+          </div>
+        </>
       )}
 
       {metaRows.length > 0 && (
@@ -107,8 +122,21 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
 
       <div className="prop-section">История</div>
       {activityErr && <div className="prop-err">История недоступна: {activityErr}</div>}
-      {!activityErr && activity.length === 0 && <div className="prop-empty">Событий пока нет</div>}
-      {activity.length > 0 && (
+      {!activityErr && activity === null && (
+        <div className="prop-activity" aria-hidden="true">
+          {[0, 1].map((i) => (
+            <div className="prop-activity-row" key={i}>
+              <div className="pa-dot" />
+              <div className="pa-main">
+                <Skeleton width="70%" />
+                <Skeleton width={130} height={12} style={{ marginTop: 4 }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {!activityErr && activity?.length === 0 && <div className="prop-empty">Событий пока нет</div>}
+      {activity && activity.length > 0 && (
         <div className="prop-activity">
           {activity.map((item) => (
             <div className="prop-activity-row" key={item.id}>
@@ -122,6 +150,24 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
         </div>
       )}
     </Modal>
+  );
+}
+
+/** Полоса-заглушка с переливом на месте ещё не загруженного текста или поля. */
+function Skeleton({ width, height = 16, style }: { width?: number | string; height?: number; style?: React.CSSProperties }) {
+  return <span className="skel" aria-hidden="true" style={{ width, height, ...style }} />;
+}
+
+/** Заглушка редактора поиска: поле алиаса, подсказка, теги и кнопка — в тех же размерах. */
+function SearchMetadataSkeleton() {
+  return (
+    <div className="prop-search-meta" role="status" aria-label="Загрузка свойств">
+      <Skeleton height={56} />
+      <Skeleton width="60%" height={12} style={{ margin: '8px 16px 0' }} />
+      <div className="prop-section">Теги</div>
+      <Skeleton width={40} height={32} style={{ marginTop: 12 }} />
+      <Skeleton width={124} height={40} style={{ marginTop: 20, borderRadius: 'var(--r-full)' }} />
+    </div>
   );
 }
 

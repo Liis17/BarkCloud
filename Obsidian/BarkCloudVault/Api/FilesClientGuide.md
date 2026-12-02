@@ -50,6 +50,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 - `ListUserImages` помечен deprecated.
 - Действие удаления из галереи — `DeleteUserMedia(file_id)`; API принимает ID блоба, а не ID записи папки.
 - `placeholder.colors` и `placeholder.aspect_ratio` можно передать карточке до декодирования превью — [[Backend/ImagePlaceholders]].
+- `UploadFileInfo.video_meta` (длительность, кодеки, битрейт, HDR) заполняется для видео в `ListUserMedia`, полном (не compact) `ListDirectoryDetailed`, `ListAlbumItems` и `ListDynamicFolderItems`, если метаданные уже извлечены; остальные листинги его не передают.
 
 ### Облачные папки и альбомы
 

@@ -19,6 +19,7 @@ public sealed class FilePlaceholderApiTests
     ];
     private readonly Mock<IUploadedFilesStorage> _files = new();
     private readonly Mock<ICloudHierarchyStorage> _hierarchy = new();
+    private readonly Mock<IFileMetadataStorage> _metadata = new();
 
     public FilePlaceholderApiTests()
     {
@@ -48,7 +49,7 @@ public sealed class FilePlaceholderApiTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(_page.Select(f => new DuplicateFileItem(f, "same-hash")).ToList());
         var handler = new ListDynamicFolderItemsCommandHandler(
-            folders.Object, _files.Object, _hierarchy.Object, UserContextFactory.Create(OwnerId),
+            folders.Object, _files.Object, _hierarchy.Object, _metadata.Object, UserContextFactory.Create(OwnerId),
             new RunSettings { Host = "http://localhost", Http1Port = 7026 }, TestConfiguration.Empty(),
             NullLogger<ListDynamicFolderItemsCommandHandler>.Instance);
 

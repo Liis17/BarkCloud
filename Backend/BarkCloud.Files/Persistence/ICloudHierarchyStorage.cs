@@ -40,6 +40,10 @@ public interface ICloudHierarchyStorage
     Task<List<CloudFileEntry>> GetFileEntriesInDirectories(long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default);
     Task<List<CloudFileEntry>> GetLiveEntriesForFile(long ownerId, Guid fileId, CancellationToken cancellationToken = default);
     Task<List<CloudFileEntry>> GetLiveEntriesForFiles(long ownerId, IReadOnlyCollection<Guid> fileIds, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Пути папок владельца от корня: "/" для корня, иначе "/A/B". Предки читаются пакетно по уровням дерева.
+    /// </summary>
+    Task<Dictionary<Guid, string>> GetDirectoryPaths(long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default);
     Task<List<CloudFileEntry>> GetEntriesForFiles(long ownerId, IReadOnlyCollection<Guid> fileIds, CancellationToken cancellationToken = default);
     void RemoveFileEntries(IEnumerable<CloudFileEntry> entries);
     Task<CloudFileEntry?> GetTrashedEntry(Guid id, CancellationToken cancellationToken = default);

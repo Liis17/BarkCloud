@@ -2,6 +2,7 @@ import React from 'react';
 import { Modal } from './Modal';
 import { Icon } from '../Icon';
 import { Loading } from './EmptyState';
+import { FolderIcon } from './FolderIcon';
 import { apiGet } from '../../lib/api';
 import type { DirInfo, Listing } from '../../lib/types';
 
@@ -16,8 +17,11 @@ export function MoveToFolderModal({
   onClose,
   progress,
   excludeDirs,
+  name,
 }: {
   count: number;
+  /** Имя единственной перемещаемой записи — для заголовка. */
+  name?: string;
   currentDir: string;
   onPick: (dirId: string) => void;
   onClose: () => void;
@@ -94,11 +98,12 @@ export function MoveToFolderModal({
   };
   const isCurrent = here === currentDir;
   const onlyDir = count === 1 && excludeDirs?.length === 1 ? excludeDirs[0] : null;
-  const percent = progress && progress.total ? Math.round((progress.done / progress.total) * 100) : 0;
+  const onlyName = count === 1 ? onlyDir?.name || name : undefined;
+  const hereLabel = onlyDir ? 'Папка уже здесь' : excludeDirs?.length ? 'Уже здесь' : count === 1 ? 'Файл уже здесь' : 'Файлы уже здесь';
 
   return (
     <Modal
-      title={onlyDir ? `Переместить «${onlyDir.name}»` : `Переместить (${count})`}
+      title={onlyName ? `Переместить «${onlyName}»` : `Переместить (${count})`}
       onClose={progress ? undefined : () => leave(onClose)}
       actions={
         <>
@@ -106,7 +111,7 @@ export function MoveToFolderModal({
             Отмена
           </button>
           <button className="btn primary" disabled={isCurrent || !!progress} onClick={() => leave(() => onPick(here))}>
-            {progress ? 'Перемещение…' : isCurrent ? (onlyDir ? 'Папка уже здесь' : excludeDirs?.length ? 'Уже здесь' : 'Файлы уже здесь') : 'Переместить сюда'}
+            {progress ? 'Перемещение…' : isCurrent ? hereLabel : 'Переместить сюда'}
           </button>
         </>
       }
@@ -149,7 +154,7 @@ export function MoveToFolderModal({
                     enter({ id: d.id, name: d.name });
                   }}
                 >
-                  <Icon.folder size={18} />
+                  <FolderIcon iconKey={d.iconKey} iconColor={d.iconColor} size={16} className="move-folder-icon" />
                   <span style={{ flex: 1, textAlign: 'left' }}>{d.name}</span>
                   {!excluded && <Icon.chev size={16} />}
                 </button>
@@ -159,23 +164,37 @@ export function MoveToFolderModal({
         </ul>
       )}
 
-      {progress && (
-        <div style={{ marginTop: 12 }}>
-          <div
-            className="bar"
-            role="progressbar"
-            aria-label="Перемещение файлов"
-            aria-valuemin={0}
-            aria-valuemax={progress.total}
-            aria-valuenow={progress.done}
-          >
-            <div className="bar-fill" style={{ width: percent + '%' }} />
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--md-on-surface-variant)', marginTop: 6 }}>
-            Перемещено {progress.done} из {progress.total}
-          </div>
-        </div>
-      )}
+      {progress && <MoveProgress progress={progress} />}
     </Modal>
+  );
+}
+
+/** Перемещение без выбора папки (перетаскивание мышью): только прогресс, закрыть до конца нельзя. */
+export function MoveProgressModal({ progress }: { progress: { done: number; total: number } }) {
+  return (
+    <Modal title={`Перемещение (${progress.total})`}>
+      <MoveProgress progress={progress} />
+    </Modal>
+  );
+}
+
+function MoveProgress({ progress }: { progress: { done: number; total: number } }) {
+  const percent = progress.total ? Math.round((progress.done / progress.total) * 100) : 0;
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div
+        className="bar"
+        role="progressbar"
+        aria-label="Перемещение файлов"
+        aria-valuemin={0}
+        aria-valuemax={progress.total}
+        aria-valuenow={progress.done}
+      >
+        <div className="bar-fill" style={{ width: percent + '%' }} />
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--md-on-surface-variant)', marginTop: 6 }}>
+        Перемещено {progress.done} из {progress.total}
+      </div>
+    </div>
   );
 }
