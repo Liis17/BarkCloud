@@ -23,6 +23,7 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
 
     private readonly ICloudHierarchyStorage _storage;
     private readonly IUploadedFilesStorage _uploadedFiles;
+    private readonly IFileMetadataStorage _metadataStorage;
     private readonly UserContext _userContext;
     private readonly RunSettings _runSettings;
     private readonly IConfiguration _configuration;
@@ -31,6 +32,7 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
     public ListDirectoryDetailedCommandHandler(
         ICloudHierarchyStorage storage,
         IUploadedFilesStorage uploadedFiles,
+        IFileMetadataStorage metadataStorage,
         UserContext userContext,
         RunSettings runSettings,
         IConfiguration configuration,
@@ -38,6 +40,7 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
     {
         _storage = storage;
         _uploadedFiles = uploadedFiles;
+        _metadataStorage = metadataStorage;
         _userContext = userContext;
         _runSettings = runSettings;
         _configuration = configuration;
@@ -87,6 +90,13 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
             ? new Dictionary<Guid, List<Domain.FilePreview>>()
             : await _uploadedFiles.GetPreviewsForFiles(filesById.Keys, cancellationToken);
         var baseUrl = request.Compact ? null : FileUrlHelper.GetPublicBaseUrl(_configuration, _runSettings);
+        // Длительность и кодеки видео — для плашек сетки файлов; компактному обходу дисковых клиентов не нужны.
+        var videoIds = request.Compact
+            ? []
+            : files.Where(f => f.MediaKind == Domain.MediaKind.Video).Select(f => f.Id).ToList();
+        var videoMetaByFileId = videoIds.Count > 0
+            ? await _metadataStorage.GetForFiles(videoIds, cancellationToken)
+            : null;
 
         var response = new DirectoryListingDetailed();
         foreach (var d in subdirs)
@@ -118,11 +128,13 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
             };
 
             previewsByOriginal.TryGetValue(file.Id, out var previews);
+            Domain.FileMetadata? videoMeta = null;
+            videoMetaByFileId?.TryGetValue(file.Id, out videoMeta);
 
             response.Files.Add(new FileEntryDetailed
             {
                 Entry = entryInfo,
-                File = file.ToGrpc(baseUrl, previews)
+                File = file.ToGrpc(baseUrl, previews, videoMeta)
             });
         }
 

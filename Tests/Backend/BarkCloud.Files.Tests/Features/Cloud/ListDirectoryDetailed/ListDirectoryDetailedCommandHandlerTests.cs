@@ -19,7 +19,7 @@ public class ListDirectoryDetailedCommandHandlerTests
     private readonly Mock<IUploadedFilesStorage> _files = new();
 
     private ListDirectoryDetailedCommandHandler CreateSut() => new(
-        _storage.Object, _files.Object,
+        _storage.Object, _files.Object, new Mock<IFileMetadataStorage>().Object,
         UserContextFactory.Create(OwnerId),
         new RunSettings { Host = "http://localhost", Http1Port = 7026 }, TestConfiguration.Empty(),
         NullLogger<ListDirectoryDetailedCommandHandler>.Instance);

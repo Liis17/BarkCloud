@@ -630,6 +630,7 @@ message UserImageItem {
   repeated string entry_names = 3;  // имена в папках, до 5 шт.
   repeated string entry_ids = 4;    // id записей каталога владельца (для rename/delete из галереи)
   string duplicate_group_key = 5;   // SHA256-группа для системных папок дубликатов; пусто для обычных листингов
+  repeated string entry_dir_paths = 6; // путь папки каждой записи из entry_ids ("/" — корень, "/A/B"); только в папках дубликатов
 }
 
 message ListUserImagesResponse {

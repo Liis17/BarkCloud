@@ -20,6 +20,7 @@ public class ListAlbumItemsCommandHandler : IRequestHandler<ListAlbumItemsComman
     private readonly IAlbumStorage _storage;
     private readonly IUploadedFilesStorage _filesStorage;
     private readonly ICloudHierarchyStorage _hierarchyStorage;
+    private readonly IFileMetadataStorage _metadataStorage;
     private readonly UserContext _userContext;
     private readonly RunSettings _runSettings;
     private readonly IConfiguration _configuration;
@@ -29,6 +30,7 @@ public class ListAlbumItemsCommandHandler : IRequestHandler<ListAlbumItemsComman
         IAlbumStorage storage,
         IUploadedFilesStorage filesStorage,
         ICloudHierarchyStorage hierarchyStorage,
+        IFileMetadataStorage metadataStorage,
         UserContext userContext,
         RunSettings runSettings,
         IConfiguration configuration,
@@ -37,6 +39,7 @@ public class ListAlbumItemsCommandHandler : IRequestHandler<ListAlbumItemsComman
         _storage = storage;
         _filesStorage = filesStorage;
         _hierarchyStorage = hierarchyStorage;
+        _metadataStorage = metadataStorage;
         _userContext = userContext;
         _runSettings = runSettings;
         _configuration = configuration;
@@ -70,6 +73,11 @@ public class ListAlbumItemsCommandHandler : IRequestHandler<ListAlbumItemsComman
         // Файлы, находящиеся в корзине, не показываем в альбоме.
         var trashedFileIds = await _hierarchyStorage.GetEffectivelyTrashedFileIds(ownerId, fileIds, cancellationToken);
         var baseUrl = FileUrlHelper.GetPublicBaseUrl(_configuration, _runSettings);
+        // Длительность и кодеки видео — для плашек на плитках альбома.
+        var videoIds = files.Values.Where(f => f.MediaKind == Domain.MediaKind.Video).Select(f => f.Id).ToList();
+        var videoMetaByFileId = videoIds.Count > 0
+            ? await _metadataStorage.GetForFiles(videoIds, cancellationToken)
+            : null;
 
         foreach (var item in page)
         {
@@ -86,9 +94,11 @@ public class ListAlbumItemsCommandHandler : IRequestHandler<ListAlbumItemsComman
                 continue;
 
             previewsByFile.TryGetValue(file.Id, out var previews);
+            Domain.FileMetadata? videoMeta = null;
+            videoMetaByFileId?.TryGetValue(file.Id, out videoMeta);
             response.Items.Add(new AlbumItemEntry
             {
-                File = file.ToGrpc(baseUrl, previews),
+                File = file.ToGrpc(baseUrl, previews, videoMeta),
                 AddedAt = Timestamp.FromDateTime(DateTime.SpecifyKind(item.AddedAt, DateTimeKind.Utc))
             });
         }

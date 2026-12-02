@@ -22,6 +22,7 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
     private readonly IDynamicFolderStorage _storage;
     private readonly IUploadedFilesStorage _filesStorage;
     private readonly ICloudHierarchyStorage _cloudHierarchy;
+    private readonly IFileMetadataStorage _metadataStorage;
     private readonly UserContext _userContext;
     private readonly RunSettings _runSettings;
     private readonly IConfiguration _configuration;
@@ -31,6 +32,7 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
         IDynamicFolderStorage storage,
         IUploadedFilesStorage filesStorage,
         ICloudHierarchyStorage cloudHierarchy,
+        IFileMetadataStorage metadataStorage,
         UserContext userContext,
         RunSettings runSettings,
         IConfiguration configuration,
@@ -39,6 +41,7 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
         _storage = storage;
         _filesStorage = filesStorage;
         _cloudHierarchy = cloudHierarchy;
+        _metadataStorage = metadataStorage;
         _userContext = userContext;
         _runSettings = runSettings;
         _configuration = configuration;
@@ -92,9 +95,18 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
         var previewsByFile = await _filesStorage.GetPreviewsForFiles(fileIds, cancellationToken);
         var placeholders = await _filesStorage.GetPlaceholdersForFiles(fileIds, cancellationToken);
         var baseUrl = FileUrlHelper.GetPublicBaseUrl(_configuration, _runSettings);
+        // Длительность и кодеки видео — для плашек на плитках.
+        var videoIds = page.Where(f => f.MediaKind == Domain.MediaKind.Video).Select(f => f.Id).ToList();
+        var videoMetaByFileId = videoIds.Count > 0
+            ? await _metadataStorage.GetForFiles(videoIds, cancellationToken)
+            : null;
 
         // Записи каталога владельца — нужны фронту для переименования/удаления/«показать в папке».
         var entries = await _cloudHierarchy.GetLiveEntriesForFiles(ownerId, fileIds, cancellationToken);
+        // В папках дубликатов показываем, где лежит каждая копия.
+        var dirPaths = duplicateSystemFolder && entries.Count > 0
+            ? await _cloudHierarchy.GetDirectoryPaths(ownerId, entries.Select(e => e.DirectoryId).Distinct().ToList(), cancellationToken)
+            : null;
         var entriesByFileId = entries
             .GroupBy(e => e.FileId)
             .ToDictionary(
@@ -103,7 +115,10 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
                 {
                     Count = g.Count(),
                     Names = g.OrderByDescending(x => x.CreatedAt).Take(MaxEntryNames).Select(x => x.Name).ToList(),
-                    Ids = g.OrderByDescending(x => x.CreatedAt).Select(x => x.Id.ToString()).ToList()
+                    Ids = g.OrderByDescending(x => x.CreatedAt).Select(x => x.Id.ToString()).ToList(),
+                    Paths = dirPaths is null
+                        ? new List<string>()
+                        : g.OrderByDescending(x => x.CreatedAt).Select(x => dirPaths.GetValueOrDefault(x.DirectoryId, "/")).ToList()
                 });
 
         foreach (var file in page)
@@ -113,7 +128,9 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
                 continue;
 
             previewsByFile.TryGetValue(file.Id, out var previews);
-            var item = new UserImageItem { File = file.ToGrpc(baseUrl, previews, placeholder: placeholders.GetValueOrDefault(file.Id)) };
+            Domain.FileMetadata? videoMeta = null;
+            videoMetaByFileId?.TryGetValue(file.Id, out videoMeta);
+            var item = new UserImageItem { File = file.ToGrpc(baseUrl, previews, videoMeta, placeholders.GetValueOrDefault(file.Id)) };
             if (duplicateGroupByFileId is not null && duplicateGroupByFileId.TryGetValue(file.Id, out var groupKey))
                 item.DuplicateGroupKey = groupKey;
             if (entriesByFileId.TryGetValue(file.Id, out var meta))
@@ -121,6 +138,7 @@ public class ListDynamicFolderItemsCommandHandler : IRequestHandler<ListDynamicF
                 item.EntriesCount = meta.Count;
                 item.EntryNames.AddRange(meta.Names);
                 item.EntryIds.AddRange(meta.Ids);
+                item.EntryDirPaths.AddRange(meta.Paths);
             }
 
             response.Items.Add(item);
