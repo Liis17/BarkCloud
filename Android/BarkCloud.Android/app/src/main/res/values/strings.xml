@@ -591,4 +591,6 @@
     <string name="device_delete_in_cloud">Удалить также в облаке</string>
     <string name="device_delete_cloud_kept">Фото и видео останутся в облаке</string>
     <string name="device_delete_not_in_cloud_warning">%1$d из них нет в облаке — они будут удалены безвозвратно</string>
+    <string name="cloud_view_grid">Показать сеткой</string>
+    <string name="cloud_view_list">Показать списком</string>
 </resources>
