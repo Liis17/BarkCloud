@@ -18,6 +18,23 @@ beforeEach(() => {
 afterEach(() => vi.resetAllMocks());
 
 describe('PropertiesModal', () => {
+  it('держит скелетоны на месте поздних блоков, пока данные грузятся', async () => {
+    let resolveInfo: (value: unknown) => void = () => {};
+    vi.mocked(apiGet).mockImplementation((path) => {
+      if (path.startsWith('/api/files/info')) return new Promise((resolve) => { resolveInfo = resolve; });
+      if (path === '/api/settings/tags') return Promise.resolve({ items: [] });
+      return Promise.resolve({ items: [] });
+    });
+    render(<PropertiesModal fileId="file-1" />);
+    expect(screen.getByRole('status', { name: 'Загрузка свойств' })).toBeTruthy();
+    expect(screen.queryByLabelText('Имя для поиска')).toBeNull();
+
+    resolveInfo(info);
+    expect(await screen.findByLabelText('Имя для поиска')).toBeTruthy();
+    expect(screen.queryByRole('status', { name: 'Загрузка свойств' })).toBeNull();
+    expect(document.querySelector('.skel')).toBeNull();
+  });
+
   it('показывает имя один раз, однострочное поле и цветные бейджи', async () => {
     render(<PropertiesModal fileId="file-1" />);
     expect(await screen.findByDisplayValue('отпуск')).toBeTruthy();

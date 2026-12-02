@@ -51,6 +51,8 @@ export interface MediaItem extends CardFile {
   entryNames: string[];
   entryIds: string[];
   duplicateGroupKey?: string;
+  /** Путь папки каждой записи из entryIds ("/" — корень, "/A/B"); только в папках дубликатов. */
+  entryPaths?: string[];
 }
 
 /** Полная статистика галереи по одному виду медиа. */

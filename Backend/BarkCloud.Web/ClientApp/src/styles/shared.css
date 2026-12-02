@@ -1466,6 +1466,14 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   font-weight: 500;
   display: inline-flex; align-items: center; gap: 4px;
 }
+.df-dup-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.df-entry-path {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  font-size: 12px; color: var(--md-on-surface-variant);
+}
+.df-entry-path svg { flex-shrink: 0; }
+.df-entry-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.df-entry-path .more { flex-shrink: 0; overflow: visible; }
 .df-dup-list {
   overflow: hidden;
   border-radius: var(--r-md);
@@ -1612,6 +1620,7 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
 .album-pick-row .cnt { color: var(--md-on-surface-variant); font-size: 12px; }
 /* Список папок в модалке перемещения: скруглены только верх первой и низ последней строки */
 .move-folder-list .album-pick-row { border-radius: 0; }
+.move-folder-list .move-folder-icon { width: 28px; height: 28px; border-radius: var(--r-sm); }
 .move-folder-list li:first-child .album-pick-row { border-radius: var(--r-md) var(--r-md) 0 0; }
 .move-folder-list li:last-child .album-pick-row { border-radius: 0 0 var(--r-md) var(--r-md); }
 .move-folder-list li:only-child .album-pick-row { border-radius: var(--r-md); }
@@ -1649,6 +1658,23 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   border-radius: var(--r-full); background: rgba(0,0,0,.55); color: #fff;
   font-size: 11px; font-weight: 500;
   display: flex; align-items: center; justify-content: center;
+}
+
+/* Скелетон в свойствах файла: блоки, которые появятся после загрузки */
+.skel {
+  display: block; position: relative; overflow: hidden;
+  max-width: 100%; border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--md-on-surface) 9%, transparent);
+}
+.skel::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--md-on-surface) 8%, transparent), transparent);
+  transform: translateX(-100%);
+  animation: df-skeleton-shimmer 1.4s ease-in-out infinite;
+}
+.prop-grid .skel { align-self: center; }
+@media (prefers-reduced-motion: reduce) {
+  .skel::after { animation: none; }
 }
 
 /* ───────── Карта в свойствах файла ───────── */

@@ -357,7 +357,7 @@ export function VideosPage() {
                       onMenu: actionsCtx.openMenu,
                     };
                     return layout === 'grid'
-                      ? <PhotoTile key={m.id} {...props} badge={m.video?.duration ? <><Icon.play size={10} /> {fmtDuration(m.video.duration)}</> : null} />
+                      ? <PhotoTile key={m.id} {...props} />
                       : <VideoCard key={m.id} {...props} />;
                   })}
                 </div>
