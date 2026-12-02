@@ -50,13 +50,23 @@ import java.io.IOException
 /** Прогресс постановки ручной загрузки в очередь; отмена останавливает только новые постановки. */
 internal data class StagingProgress(val done: Int, val total: Int, val cancelled: Boolean = false)
 
-/** Подтверждаемое удаление: режим, план (облачные ID подтверждены) и хеши фото. */
-internal data class DeleteConfirmation(val mode: DeviceDeleteMode, val plan: DeviceDeletePlan, val hashes: Map<String, String>)
+/**
+ * Подтверждаемое удаление: состояния облачных копий (проверены перед показом), хеши фото и выбор
+ * «удалить также в облаке». По умолчанию удаление только с устройства.
+ */
+internal data class DeleteConfirmation(
+    val items: List<DeviceDeleteItem>,
+    val hashes: Map<String, String>,
+    val deleteInCloud: Boolean = false,
+) {
+    val mode: DeviceDeleteMode get() = if (deleteInCloud) DeviceDeleteMode.EVERYWHERE else DeviceDeleteMode.DEVICE_ONLY
+    val plan: DeviceDeletePlan = planDeviceDelete(mode, items)
+}
 
 /** Действие, ожидающее разблокировки Vault. */
 internal sealed interface UnlockReason {
     data class ConfirmDelete(val confirmation: DeleteConfirmation) : UnlockReason
-    data class AddAlbum(val albumId: String) : UnlockReason
+    data class AddAlbums(val albumIds: List<String>) : UnlockReason
     data class ResumeOperation(val operationId: String) : UnlockReason
 }
 
@@ -102,6 +112,8 @@ internal class DeviceFoldersViewModel(
     private val vaultIds: () -> Set<String>,
     private val executor: DeviceDeleteExecutor,
     private val scopeProvider: () -> CacheScope?,
+    /** Облачная папка назначения для папки устройства; null — папки по умолчанию. */
+    private val targetDirectory: (String) -> String? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(DeviceFoldersUiState())
@@ -151,11 +163,13 @@ internal class DeviceFoldersViewModel(
             _state.update { it.copy(staging = StagingProgress(index, toUpload.size)) }
             try {
                 val hash = presence.hashOf(item)
+                val directoryId = targetDirectory(item.folderKey)
                 queue.enqueue(
                     uri = item.uri,
                     fileName = item.name,
                     source = UploadSource.MANUAL,
-                    destination = UploadDestination.SYSTEM_BY_MEDIA_KIND,
+                    destination = if (directoryId == null) UploadDestination.SYSTEM_BY_MEDIA_KIND else UploadDestination.DIRECTORY,
+                    directoryId = directoryId,
                     mediaKey = item.mediaKey,
                     mediaHash = hash,
                 )
@@ -183,22 +197,24 @@ internal class DeviceFoldersViewModel(
     fun cancelStaging() = _state.update { it.copy(staging = it.staging?.copy(cancelled = true)) }
 
     /**
-     * Добавление в альбом. Живая задача получает альбом; иначе существующая копия добавляется по
-     * детерминированному ID; без копии ставится загрузка с альбомом. Скрытые копии требуют разблокировки.
+     * Добавление в альбомы (по очереди). Живая задача получает альбом; иначе существующая копия
+     * добавляется по детерминированному ID; без копии ставится загрузка с альбомом. У задачи загрузки
+     * один ожидающий альбом, поэтому для следующих альбомов такой файл считается ожидающим загрузки.
+     * Скрытые копии требуют разблокировки.
      */
-    fun addSelectedToAlbum(albumId: String) = runOperation {
+    fun addSelectedToAlbums(albumIds: List<String>) = runOperation {
         val targets = selectedMedia()
         val cloudByKey = resolveCloud(targets)
         val hidden = cloudByKey.values.flatMap { (it as? CloudCopy.Present)?.fileIds.orEmpty() }.any { it in vaultIds() }
         if (hidden && !HiddenDeviceSession.unlocked) {
-            _state.update { it.copy(unlockFor = UnlockReason.AddAlbum(albumId)) }
+            _state.update { it.copy(unlockFor = UnlockReason.AddAlbums(albumIds)) }
             return@runOperation
         }
         var added = 0
         var queued = 0
         var busy = 0
         var failed = 0
-        for (item in targets) {
+        for (albumId in albumIds) for (item in targets) {
             try {
                 when (queue.requestAlbumForLive(item.mediaKey, albumId)) {
                     LiveAlbumRequest.Attached -> {
@@ -218,11 +234,13 @@ internal class DeviceFoldersViewModel(
                     }
                     CloudCopy.Absent -> {
                         val hash = presence.hashOf(item)
+                        val directoryId = targetDirectory(item.folderKey)
                         queue.enqueue(
                             uri = item.uri,
                             fileName = item.name,
                             source = UploadSource.ALBUM,
-                            destination = UploadDestination.SYSTEM_BY_MEDIA_KIND,
+                            destination = if (directoryId == null) UploadDestination.SYSTEM_BY_MEDIA_KIND else UploadDestination.DIRECTORY,
+                            directoryId = directoryId,
                             albumId = albumId,
                             mediaKey = item.mediaKey,
                             mediaHash = hash,
@@ -248,30 +266,32 @@ internal class DeviceFoldersViewModel(
     }
 
     /**
-     * Подготовка удаления: состояния облака перепроверяются сейчас, подтверждение показывает число копий.
-     * Если среди подтверждаемых копий есть скрытые, сначала нужна разблокировка.
+     * Подготовка удаления: состояния облака перепроверяются сейчас, подтверждение показывает число копий
+     * и предлагает удалить их также в облаке (по умолчанию — только с устройства).
      */
-    fun prepareDelete(mode: DeviceDeleteMode) = runOperation {
+    fun prepareDelete() = runOperation {
         val targets = selectedMedia()
         val cloudByKey = resolveCloud(targets)
-        val plan = planDeviceDelete(mode, targets.map { DeviceDeleteItem(it.mediaKey, cloudByKey[it.mediaKey] ?: CloudCopy.Unknown) })
+        val items = targets.map { DeviceDeleteItem(it.mediaKey, cloudByKey[it.mediaKey] ?: CloudCopy.Unknown) }
         val hashes = targets.mapNotNull { item -> presence.hashOf(item)?.let { item.mediaKey to it } }.toMap()
-        val confirmation = DeleteConfirmation(mode, plan, hashes)
-        if (plan.hiddenCopyIds(vaultIds()).isNotEmpty() && !HiddenDeviceSession.unlocked) {
-            _state.update { it.copy(unlockFor = UnlockReason.ConfirmDelete(confirmation)) }
-            return@runOperation
-        }
-        _state.update { it.copy(confirmation = confirmation) }
+        _state.update { it.copy(confirmation = DeleteConfirmation(items, hashes)) }
     }
+
+    fun setDeleteInCloud(enabled: Boolean) =
+        _state.update { it.copy(confirmation = it.confirmation?.copy(deleteInCloud = enabled)) }
 
     fun cancelDelete() = _state.update { it.copy(confirmation = null) }
 
     /**
      * Подтверждение пользователем: операция сохраняется ДО системного диалога. Без входа в аккаунт
-     * операция не создаётся.
+     * операция не создаётся. Удаление скрытых (Vault) облачных копий сначала требует разблокировки.
      */
     fun confirmDelete() {
         val confirmation = _state.value.confirmation ?: return
+        if (confirmation.plan.hiddenCopyIds(vaultIds()).isNotEmpty() && !HiddenDeviceSession.unlocked) {
+            _state.update { it.copy(confirmation = null, unlockFor = UnlockReason.ConfirmDelete(confirmation)) }
+            return
+        }
         val scope = scopeProvider()
         if (scope == null) {
             _state.update { it.copy(confirmation = null, snackbar = appContext.getString(R.string.device_op_login)) }
@@ -366,8 +386,11 @@ internal class DeviceFoldersViewModel(
         if (!granted || reason == null) return
         HiddenDeviceSession.unlocked = true
         when (reason) {
-            is UnlockReason.ConfirmDelete -> _state.update { it.copy(confirmation = reason.confirmation) }
-            is UnlockReason.AddAlbum -> addSelectedToAlbum(reason.albumId)
+            is UnlockReason.ConfirmDelete -> {
+                _state.update { it.copy(confirmation = reason.confirmation) }
+                confirmDelete()
+            }
+            is UnlockReason.AddAlbums -> addSelectedToAlbums(reason.albumIds)
             is UnlockReason.ResumeOperation -> runOperation { runCloudOperation(reason.operationId) }
         }
     }
@@ -478,6 +501,7 @@ internal class DeviceFoldersViewModel(
                     vaultIds = { app.vaultStore.items().map { it.fileId }.toSet() },
                     executor = app.deviceDeleteExecutor,
                     scopeProvider = app::currentOperationScope,
+                    targetDirectory = com.barkfluff.BarkCloud.data.gallery.AutoUploadSettings(app)::targetDirectoryFor,
                 ) as T
             }
         }

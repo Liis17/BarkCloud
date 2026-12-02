@@ -32,6 +32,29 @@ class AutoUploadSettings(context: Context) {
         if (enabled && !this.enabled) policy = AutoUploadNetworkPolicy.WIFI_ONLY
     }
 
+    /**
+     * Облачная папка назначения для папки устройства; null — загрузка в папки по умолчанию
+     * (системные папки по типу медиа).
+     */
+    fun folderTarget(key: String): FolderUploadTarget? {
+        val id = prefs.getString(KEY_TARGET_ID_PREFIX + key, null)?.takeIf { it.isNotEmpty() } ?: return null
+        return FolderUploadTarget(id, prefs.getString(KEY_TARGET_NAME_PREFIX + key, null).orEmpty())
+    }
+
+    fun setFolderTarget(key: String, target: FolderUploadTarget?) {
+        val edit = prefs.edit()
+        if (target == null) {
+            edit.remove(KEY_TARGET_ID_PREFIX + key).remove(KEY_TARGET_NAME_PREFIX + key)
+        } else {
+            edit.putString(KEY_TARGET_ID_PREFIX + key, target.directoryId).putString(KEY_TARGET_NAME_PREFIX + key, target.name)
+        }
+        edit.apply()
+    }
+
+    /** Папка назначения только для синхронизируемой папки устройства. */
+    fun targetDirectoryFor(key: String): String? =
+        if (enabled && includesFolder(key)) folderTarget(key)?.directoryId else null
+
     var lastUploadedCount: Int
         get() = prefs.getInt(KEY_LAST_UPLOADED, 0)
         set(value) = prefs.edit().putInt(KEY_LAST_UPLOADED, value).apply()
@@ -57,7 +80,12 @@ class AutoUploadSettings(context: Context) {
         private const val KEY_LAST_UPLOADED = "last_uploaded_count"
         private const val KEY_LAST_RUN = "last_run_at_millis"
         private const val KEY_LAST_APPLIED_POLICY = "last_applied_network_policy"
+        private const val KEY_TARGET_ID_PREFIX = "folder_target_id:"
+        private const val KEY_TARGET_NAME_PREFIX = "folder_target_name:"
     }
 }
+
+/** Облачная папка, куда загружаются фото и видео папки устройства. */
+data class FolderUploadTarget(val directoryId: String, val name: String)
 
 enum class AutoUploadNetworkPolicy { WIFI_ONLY, ANY_NETWORK, OFF }

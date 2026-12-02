@@ -102,7 +102,7 @@ class BackupQueueDiscoveryTest {
     private class FakeBackupQueue : BackupUploadQueue {
         val rows = linkedMapOf<String, FakeBackupRow>()
 
-        override suspend fun enqueueBackupIfAbsent(media: DeviceMedia): Boolean {
+        override suspend fun enqueueBackupIfAbsent(media: DeviceMedia, directoryId: String?): Boolean {
             val existing = rows[media.mediaKey]
             if (existing == null) {
                 rows[media.mediaKey] = FakeBackupRow(media)

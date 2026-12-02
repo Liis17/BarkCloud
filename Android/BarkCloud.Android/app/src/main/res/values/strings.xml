@@ -563,8 +563,7 @@
     <string name="device_delete_result">С устройства удалено: %1$d, облачных копий удалено: %2$d, повтор очистки: %3$d</string>
     <string name="device_cleanup_done">Облачная очистка завершена</string>
     <string name="device_cleanup_pending">Облачная очистка не завершена для фото: %1$d</string>
-    <string name="device_keep_cloud_count">Удалить с устройства (%1$d)</string>
-    <string name="device_delete_everywhere_count">Удалить везде (%1$d)</string>
+    <string name="device_delete_count">Удалить (%1$d)</string>
     <string name="device_upload_selected_count">Загрузить (%1$d)</string>
     <string name="device_confirm_keep_cloud">Удалить %1$d фото с устройства? Облачные копии сохранятся.</string>
     <string name="device_confirm_everywhere">Удалить %1$d фото с устройства и %2$d облачных копий? Облачные копии уйдут в корзину.</string>
@@ -579,4 +578,17 @@
     <string name="device_op_title">Незавершённое удаление: %1$d фото</string>
     <string name="device_op_resume">Продолжить</string>
     <string name="device_op_discard">Отменить</string>
+    <string name="album_picker_hint">Нажмите на альбом, чтобы добавить. Удерживайте, чтобы выбрать несколько</string>
+    <string name="album_picker_selected">Выбрано альбомов: %1$d</string>
+    <string name="album_picker_add">Добавить (%1$d)</string>
+    <string name="album_picker_clear">Сбросить</string>
+    <string name="device_folder_settings">Настройки папки</string>
+    <string name="device_folder_default_target">Загружать в папки по умолчанию</string>
+    <string name="device_folder_default_target_hint">Фото и видео попадают в общие папки облака по типу медиа</string>
+    <string name="device_folder_cloud_target">Папка в облаке</string>
+    <string name="device_folder_change_target">Изменить</string>
+    <string name="device_confirm_device_only">Удалить %1$d фото и видео с устройства?</string>
+    <string name="device_delete_in_cloud">Удалить также в облаке</string>
+    <string name="device_delete_cloud_kept">Фото и видео останутся в облаке</string>
+    <string name="device_delete_not_in_cloud_warning">%1$d из них нет в облаке — они будут удалены безвозвратно</string>
 </resources>

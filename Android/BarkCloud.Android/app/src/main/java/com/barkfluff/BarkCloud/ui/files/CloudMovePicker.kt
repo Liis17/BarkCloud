@@ -47,6 +47,8 @@ fun CloudMovePicker(
     excludeId: String?,
     onPicked: (targetDirectoryId: String) -> Unit,
     onDismiss: () -> Unit,
+    allowRoot: Boolean = true,
+    onPickedNamed: ((targetDirectoryId: String, name: String) -> Unit)? = null,
 ) {
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     var stack by remember { mutableStateOf<List<CloudDirectory>>(emptyList()) }
@@ -84,7 +86,14 @@ fun CloudMovePicker(
                         TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                             Text(stringResource(R.string.common_cancel))
                         }
-                        Button(onClick = { onPicked(currentId) }, modifier = Modifier.weight(1f)) {
+                        Button(
+                            onClick = {
+                                onPicked(currentId)
+                                onPickedNamed?.invoke(currentId, stack.lastOrNull()?.name.orEmpty())
+                            },
+                            enabled = allowRoot || stack.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
                             Text(stringResource(R.string.files_pick_folder_confirm))
                         }
                     }
