@@ -5,8 +5,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class GlobalParam(context: Context) {
-    private val store = TokenStore(context)
+class GlobalParam private constructor(private val store: TokenStoreAccess) {
+    constructor(context: Context) : this(TokenStore(context))
+
     private val identityLock = Any()
     @Volatile private var cachedUserId = store.read()?.userId?.takeIf { it.isNotBlank() }
     // Общий для процесса: воркеры создают свои GlobalParam, и очистка сессии в воркере
@@ -80,6 +81,9 @@ class GlobalParam(context: Context) {
 
     fun hasStoredSession(): Boolean = refreshToken != null
 
+    /** Reads identity from shared token storage instead of this instance's possibly stale cache. */
+    internal fun persistedUserId(): String? = store.read()?.userId?.takeIf(String::isNotBlank)
+
     fun hasValidRefreshToken(): Boolean {
         val token = refreshToken ?: return false
         if (token.isBlank()) return false
@@ -111,7 +115,9 @@ class GlobalParam(context: Context) {
         _sessionActive.value = hasStoredSession()
     }
 
-    private companion object {
-        val sharedSessionActive = MutableStateFlow(false)
+    companion object {
+        internal fun withTokenStore(store: TokenStoreAccess) = GlobalParam(store)
+
+        private val sharedSessionActive = MutableStateFlow(false)
     }
 }

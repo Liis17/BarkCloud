@@ -7,6 +7,7 @@
     <cloud-backup>
         <exclude domain="sharedpref" path="barkcloud_pending_registration.xml"/>
         <exclude domain="sharedpref" path="barkcloud_android_updates.xml"/>
+        <exclude domain="sharedpref" path="barkcloud_search_history.xml"/>
         <exclude domain="external" path="updates/"/>
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
@@ -16,6 +17,7 @@
     <device-transfer>
         <exclude domain="sharedpref" path="barkcloud_pending_registration.xml"/>
         <exclude domain="sharedpref" path="barkcloud_android_updates.xml"/>
+        <exclude domain="sharedpref" path="barkcloud_search_history.xml"/>
         <exclude domain="external" path="updates/"/>
     </device-transfer>
     <!--

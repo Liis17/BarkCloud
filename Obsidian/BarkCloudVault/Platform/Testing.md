@@ -5,7 +5,7 @@ Parent: [[Architecture]] · See also: [[Platform/CI]] · [[Web/WebApp]] · [[Bac
 ## Назначение
 
 Автоматические проверки сгруппированы по backend-сервисам, общим библиотекам и Windows Drive; часть проверок использует настоящие PostgreSQL или RabbitMQ. GitHub Actions выбирает наборы по изменённым путям PR в `dev`; сборка и публикация описаны в [[Platform/CI]].
-Android unit-тесты запускаются из `Android/BarkCloud.Android` задачей `:app:testDebugUnitTest`; `:app:assembleDebugAndroidTest` компилирует instrumentation suite. `:app:connectedDebugAndroidTest` запускает проверки Room-миграций и UI только на доступном Android-устройстве или эмуляторе.
+Android unit-тесты запускаются из `Android/BarkCloud.Android` задачей `:app:testDebugUnitTest`; среди них проверки `SearchViewModel` и scoped/logout-поведения `SearchHistoryStore`. `:app:assembleDebugAndroidTest` компилирует Room migration suites и Compose `SearchScreenUiTest`. `:app:connectedDebugAndroidTest` запускает migration и UI проверки только на доступном Android-устройстве или эмуляторе.
 
 ## Источники
 

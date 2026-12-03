@@ -1,17 +1,38 @@
 package com.barkfluff.BarkCloud.ui.search
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Album
+import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -27,21 +48,28 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import barkcloud.files.FilesApiOuterClass.SearchHit
 import barkcloud.files.FilesApiOuterClass.SearchHitKind
 import barkcloud.files.FilesApiOuterClass.SearchSection
+import barkcloud.files.FilesApiOuterClass.SearchSectionResult
+import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.cloud.MediaPreview
 import com.barkfluff.BarkCloud.data.cloud.toEpochMillis
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
+import com.barkfluff.BarkCloud.ui.components.RemoteImage
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
-import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
 import kotlinx.coroutines.launch
 
@@ -55,28 +83,29 @@ fun SearchScreen(
     viewModel: SearchViewModel = viewModel(factory = SearchViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val initialErrorRes = state.initialErrorRes
     val openRemote = rememberRemoteOpener()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var viewerSection by remember { mutableStateOf<SearchSection?>(null) }
     var viewerAsset by remember { mutableStateOf<MediaAsset?>(null) }
+    val viewerSectionResult = state.sections.firstOrNull { it.section == viewerSection }
     val viewerAssets = remember(state.sections, viewerSection) {
         state.sections.firstOrNull { it.section == viewerSection }?.hitsList.orEmpty()
             .filter(SearchHit::isViewerMediaHit)
             .map(SearchHit::toViewerAsset)
     }
-    val viewerSectionResult = state.sections.firstOrNull { it.section == viewerSection }
     CloudMediaViewer(
         assets = viewerAssets,
         selectedAsset = viewerAsset,
         onDismiss = { viewerAsset = null },
         pagination = ViewerPagination(
             hasMore = viewerSectionResult?.hasMore == true,
-            isLoading = state.isLoading,
+            isLoading = state.isInitialLoading || viewerSection in state.loadingMore,
             pagesCompleted = viewerSection?.let { state.pagesCompleted[it] } ?: 0,
         ),
         onPageNearEnd = {
-            state.sections.firstOrNull { it.section == viewerSection }?.let { viewModel.loadMore(it) }
+            viewerSectionResult?.let(viewModel::loadMore)
         },
     )
     Scaffold(
@@ -94,27 +123,91 @@ fun SearchScreen(
                 onValueChange = viewModel::setQuery,
                 label = { Text(stringResource(R.string.search_hint)) },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            if (state.isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            LazyColumn(Modifier.fillMaxSize()) {
-                if (state.query.trim().length < 2) {
-                    item { Text(stringResource(R.string.search_prompt), Modifier.padding(24.dp)) }
-                } else if (!state.isLoading && state.error == null && state.sections.all { it.hitsCount == 0 }) {
-                    item { Text(stringResource(R.string.search_empty), Modifier.padding(24.dp)) }
-                }
-                state.error?.let { error ->
-                    item {
-                        Text(error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = { viewModel.setQuery(state.query) }) {
-                            Text(stringResource(R.string.common_refresh))
+                trailingIcon = if (state.query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { viewModel.setQuery("") }) {
+                            Icon(Icons.Outlined.Clear, contentDescription = stringResource(R.string.search_clear_query))
                         }
                     }
+                } else null,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().testTag("search-filters"),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(SearchType.choices, key = { it.name }) { type ->
+                    FilterChip(
+                        selected = state.type == type,
+                        onClick = { viewModel.setType(type) },
+                        label = { Text(stringResource(type.labelRes)) },
+                        modifier = Modifier.testTag("search-filter-${type.name}"),
+                    )
                 }
+            }
+            if (state.isInitialLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (state.query.isBlank()) {
+                    item {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(stringResource(R.string.search_history_title), style = MaterialTheme.typography.titleMedium)
+                            if (state.history.isNotEmpty()) {
+                                TextButton(
+                                    onClick = viewModel::clearHistory,
+                                    modifier = Modifier.testTag("search-history-clear"),
+                                ) { Text(stringResource(R.string.search_history_clear)) }
+                            }
+                        }
+                    }
+                    if (state.history.isEmpty()) {
+                        item { Text(stringResource(R.string.search_history_empty), Modifier.padding(24.dp)) }
+                    } else {
+                        items(state.history, key = { it }) { query ->
+                            ListItem(
+                                headlineContent = { Text(query) },
+                                leadingContent = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                                trailingContent = {
+                                    IconButton(
+                                        onClick = { viewModel.removeHistory(query) },
+                                        modifier = Modifier.testTag("search-history-remove-${query.hashCode()}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Clear,
+                                            contentDescription = stringResource(R.string.search_history_remove, query),
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .clickable { viewModel.selectHistory(query) }
+                                    .testTag("search-history-item-${query.hashCode()}"),
+                            )
+                        }
+                    }
+                } else if (state.query.trim().length < MIN_QUERY_LENGTH) {
+                    item { Text(stringResource(R.string.search_prompt), Modifier.padding(24.dp)) }
+                } else if (initialErrorRes != null) {
+                    item {
+                        CloudRetryMessage(
+                            messageRes = initialErrorRes,
+                            onRetry = viewModel::retryInitial,
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        )
+                    }
+                } else if (!state.isInitialLoading && state.sections.all { it.hitsCount == 0 }) {
+                    item { Text(stringResource(R.string.search_empty), Modifier.padding(24.dp)) }
+                }
+
                 state.sections.forEach { section ->
                     if (section.hitsCount > 0) {
-                        item {
+                        item(key = "heading-${section.section}") {
                             Text(
                                 stringResource(sectionLabel(section.section)),
                                 Modifier.padding(start = 16.dp, top = 20.dp, bottom = 4.dp),
@@ -122,31 +215,58 @@ fun SearchScreen(
                             )
                         }
                         items(section.hitsList, key = { "${section.section}:${it.kind}:${it.id}" }) { hit ->
-                            ListItem(
-                                headlineContent = { Text(hit.title) },
-                                supportingContent = {
-                                    Text(listOf(hit.subtitle, hit.matchValue).filter { it.isNotBlank() }.distinct().joinToString(" · "))
-                                },
-                                modifier = Modifier.clickable {
+                            SearchResultRow(
+                                hit = hit,
+                                onClick = {
                                     when (hit.kind) {
-                                        SearchHitKind.SEARCH_HIT_KIND_ALBUM -> onOpenAlbum(hit.id, hit.title)
-                                        SearchHitKind.SEARCH_HIT_KIND_DYNAMIC_FOLDER -> onOpenSmartFolder(hit.id, hit.title)
-                                        SearchHitKind.SEARCH_HIT_KIND_FOLDER -> onOpenFolder(hit.id, hit.title)
+                                        SearchHitKind.SEARCH_HIT_KIND_ALBUM -> {
+                                            viewModel.recordCurrentQuery()
+                                            onOpenAlbum(hit.id, hit.title)
+                                        }
+                                        SearchHitKind.SEARCH_HIT_KIND_DYNAMIC_FOLDER -> {
+                                            viewModel.recordCurrentQuery()
+                                            onOpenSmartFolder(hit.id, hit.title)
+                                        }
+                                        SearchHitKind.SEARCH_HIT_KIND_FOLDER -> {
+                                            viewModel.recordCurrentQuery()
+                                            onOpenFolder(hit.id, hit.title)
+                                        }
                                         else -> if (hit.isViewerMediaHit) {
+                                            viewModel.recordCurrentQuery()
                                             viewerSection = section.section
                                             viewerAsset = hit.toViewerAsset()
-                                        } else if (hit.fileId.isNotBlank()) openRemote(hit.fileId, hit.title) {
-                                            scope.launch { snackbar.showSnackbar(it) }
+                                        } else if (hit.fileId.isNotBlank()) {
+                                            viewModel.recordCurrentQuery()
+                                            openRemote(hit.fileId, hit.title) {
+                                                scope.launch { snackbar.showSnackbar(it) }
+                                            }
                                         }
                                     }
                                 },
                             )
                         }
                     }
+                    val appendError = state.appendErrors[section.section]
+                    if (appendError != null) {
+                        item(key = "retry-${section.section}") {
+                            CloudRetryMessage(
+                                messageRes = appendError,
+                                onRetry = { viewModel.retryMore(section.section) },
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
                     if (section.hasMore) {
-                        item {
-                            TextButton(onClick = { viewModel.loadMore(section) }, enabled = !state.isLoading) {
-                                Text(stringResource(R.string.common_load_more))
+                        item(key = "load-more-${section.section}") {
+                            if (section.section in state.loadingMore) {
+                                CircularProgressIndicator(
+                                    Modifier.padding(16.dp).size(24.dp).testTag("search-loading-${section.section}"),
+                                )
+                            } else {
+                                TextButton(
+                                    onClick = { viewModel.loadMore(section) },
+                                    modifier = Modifier.testTag("search-load-more-${section.section}"),
+                                ) { Text(stringResource(R.string.common_load_more)) }
                             }
                         }
                     }
@@ -156,29 +276,79 @@ fun SearchScreen(
     }
 }
 
+@Composable
+private fun SearchResultRow(hit: SearchHit, onClick: () -> Unit) {
+    val mediaHit = hit.isViewerMediaHit
+    val hasPreview = hit.previewUrl.isNotBlank()
+    ListItem(
+        headlineContent = { Text(hit.title) },
+        supportingContent = {
+            Text(listOf(hit.subtitle, hit.matchValue).filter(String::isNotBlank).distinct().joinToString(" · "))
+        },
+        leadingContent = {
+            Box(
+                Modifier.width(56.dp).aspectRatio(1f).clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    hit.placeholderIcon(),
+                    contentDescription = null,
+                    modifier = if (hasPreview) Modifier else Modifier.testTag("search-placeholder-${hit.id}"),
+                )
+                if (hasPreview) {
+                    RemoteImage(
+                        url = hit.previewUrl,
+                        fileId = hit.fileId.takeIf(String::isNotBlank),
+                        contentDescription = hit.title,
+                        modifier = Modifier.fillMaxSize().testTag("search-thumbnail-${hit.id}"),
+                    )
+                }
+                if (hit.kind == SearchHitKind.SEARCH_HIT_KIND_VIDEO) {
+                    Icon(
+                        Icons.Outlined.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(2.dp)
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(50)),
+                    )
+                }
+            }
+        },
+        modifier = Modifier.clickable(onClick = onClick),
+    )
+}
+
+@Composable
+private fun SearchHit.placeholderIcon() = when (kind) {
+    SearchHitKind.SEARCH_HIT_KIND_PHOTO -> Icons.Outlined.Image
+    SearchHitKind.SEARCH_HIT_KIND_VIDEO -> Icons.Outlined.VideoLibrary
+    SearchHitKind.SEARCH_HIT_KIND_ALBUM -> Icons.Outlined.Album
+    SearchHitKind.SEARCH_HIT_KIND_FOLDER, SearchHitKind.SEARCH_HIT_KIND_DYNAMIC_FOLDER -> Icons.Outlined.Folder
+    else -> Icons.Outlined.Description
+}
+
 private fun sectionLabel(section: SearchSection): Int = when (section) {
     SearchSection.SEARCH_SECTION_PHOTOS -> R.string.media_segment_photos
-    SearchSection.SEARCH_SECTION_VIDEOS -> R.string.media_segment_videos
+    SearchSection.SEARCH_SECTION_VIDEOS -> R.string.search_type_videos
     SearchSection.SEARCH_SECTION_ALBUMS -> R.string.search_albums
     SearchSection.SEARCH_SECTION_FOLDERS -> R.string.search_folders
     else -> R.string.tab_files
 }
 
-private const val SEARCH_PREVIEW_WIDTH_PX = 512
-
-/** Фото и видео результатов открываются в просмотрщике; остальные результаты открываются как раньше. */
 private val SearchHit.isViewerMediaHit: Boolean
     get() = kind == SearchHitKind.SEARCH_HIT_KIND_PHOTO || kind == SearchHitKind.SEARCH_HIT_KIND_VIDEO
 
-/** Собственный файл поиска: `file_id` хита — идентификатор блоба, как в `openRemote`. */
 private fun SearchHit.toViewerAsset(): MediaAsset = MediaAsset(
     id = fileId,
     fileName = title,
     fileSize = size,
     kind = if (kind == SearchHitKind.SEARCH_HIT_KIND_VIDEO) CloudMediaKind.VIDEO else CloudMediaKind.PHOTO,
-    previews = previewUrl.takeIf { it.isNotEmpty() }
+    previews = previewUrl.takeIf(String::isNotEmpty)
         ?.let { listOf(MediaPreview(it, width = SEARCH_PREVIEW_WIDTH_PX)) }
         .orEmpty(),
     createdAtMillis = if (hasCreatedAt()) createdAt.toEpochMillis() else 0L,
     jpegViewUrl = jpegViewUrl.ifEmpty { null },
 )
+
+private const val MIN_QUERY_LENGTH = 2
+private const val SEARCH_PREVIEW_WIDTH_PX = 512
