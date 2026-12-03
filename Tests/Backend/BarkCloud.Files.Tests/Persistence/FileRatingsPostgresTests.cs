@@ -108,6 +108,8 @@ public sealed class FileRatingsPostgresTests
             Entry(files[4].Id, Owner, now, directoryId: hiddenDirectory.Id),
             Entry(files[5].Id, Owner, now, deleted: true),
         };
+        foreach (var entry in entries)
+            entry.Name = files.Single(file => file.Id == entry.FileId).Filename;
         var assignments = new[]
         {
             Assignment(Owner, files[0].Id, personal), Assignment(Owner, files[0].Id, work),

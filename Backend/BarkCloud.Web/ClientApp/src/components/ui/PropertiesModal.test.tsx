@@ -116,6 +116,7 @@ describe('PropertiesModal', () => {
     create.focus();
     fireEvent.click(create);
     const tagDialog = screen.getByRole('dialog', { name: 'Создать тег' });
+    fireEvent.pointerDown(within(tagDialog).getByLabelText('Название тега'));
     const close = within(tagDialog).getByRole('button', { name: 'Закрыть' });
     const save = within(tagDialog).getByRole('button', { name: 'Сохранить' });
     fireEvent.change(within(tagDialog).getByLabelText('Название тега'), { target: { value: 'Черновик' } });

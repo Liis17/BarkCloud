@@ -53,13 +53,13 @@ export function SearchMetadataEditor({ fileId, initialAlias, initialTags, initia
   }, []);
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open || creatingTag) return;
     const outside = (event: PointerEvent) => {
       if (!picker.current?.contains(event.target as Node)) setOpen(false);
     };
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
-  }, [open]);
+  }, [open, creatingTag]);
 
   const available = catalog.filter((item) => !tags.some((name) => tagKey(name) === tagKey(item.name))
     && tagKey(item.name).includes(tagKey(query)));
