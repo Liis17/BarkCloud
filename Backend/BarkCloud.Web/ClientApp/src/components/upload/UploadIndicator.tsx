@@ -2,7 +2,13 @@ import React from 'react';
 import { Icon } from '../Icon';
 import { Modal } from '../ui/Modal';
 import { uploadTaskOrdering, useUploadState } from '../../hooks/useUploadManager';
-import type { UploadTask, TaskStatus } from '../../hooks/useUploadManager';
+import type { UploadTask, TaskStatus, UploadStorageWarning } from '../../hooks/useUploadManager';
+
+const storageWarningText: Record<UploadStorageWarning, string> = {
+  restore: 'Не удалось восстановить очередь; после перезагрузки список сохранённых задач может быть неполным.',
+  save: 'Изменения очереди не сохранены. После перезагрузки очередь может быть старее или неполной.',
+  delete: 'Удаление не сохранено. После перезагрузки старые задачи могут появиться снова.',
+};
 
 function fmtSize(bytes: number): string {
   if (!bytes) return '';
@@ -121,25 +127,30 @@ function TaskRow({ task, onRetry, onReselect, onDismiss, onCancel }: { task: Upl
 }
 
 export function UploadIndicator() {
-  const { tasks, summary, hasActive, isPaused, dupPrompt, retry, reselect, dismiss, clearCompleted, pauseAll, resumeAll, clearAll, cancel, answerDuplicate } = useUploadState();
+  const { tasks, summary, hasActive, isPaused, dupPrompt, storageWarnings, retry, reselect, dismiss, clearCompleted, pauseAll, resumeAll, clearAll, cancel, answerDuplicate } = useUploadState();
   const [open, setOpen] = React.useState(false);
   const orderedTasks = [...tasks].sort(uploadTaskOrdering);
+  const hasStorageWarning = storageWarnings.length > 0;
   const canPause = tasks.some(t => t.status === 'hashing' || t.status === 'checking' || t.status === 'uploading');
   const canClearCompleted = tasks.some(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped');
   const pauseLabel = isPaused ? 'Продолжить все загрузки' : 'Приостановить все загрузки';
 
-  if (tasks.length === 0) return null;
+  if (tasks.length === 0 && !hasStorageWarning) return null;
 
   return (
     <>
       <button
         className={'icon-btn upload-indicator' + (hasActive && !isPaused ? ' active' : '')}
-        title={isPaused ? 'Загрузки на паузе' : hasActive ? `Загрузка ${summary.active} файл(ов)` : 'Загрузки'}
+        title={hasStorageWarning ? 'Загрузки — предупреждение о хранилище' : isPaused ? 'Загрузки на паузе' : hasActive ? `Загрузка ${summary.active} файл(ов)` : 'Загрузки'}
+        aria-label={hasStorageWarning ? 'Загрузки — предупреждение о хранилище' : 'Загрузки'}
         onClick={() => setOpen(v => !v)}
       >
         {isPaused ? <Icon.pause size={20} /> : <Icon.upload size={20} />}
-        {hasActive && <span className="upload-ind-badge">{summary.active}</span>}
-        {!hasActive && summary.error > 0 && <span className="upload-ind-badge err">{summary.error}</span>}
+        {hasStorageWarning
+          ? <span className="upload-ind-badge err" aria-hidden="true">!</span>
+          : hasActive
+            ? <span className="upload-ind-badge">{summary.active}</span>
+            : summary.error > 0 && <span className="upload-ind-badge err">{summary.error}</span>}
       </button>
 
       {open && (
@@ -150,6 +161,13 @@ export function UploadIndicator() {
               <Icon.x size={16} />
             </button>
           </div>
+          {hasStorageWarning && (
+            <div className="upload-storage-warning" role="alert" aria-atomic="true">
+              <ul>
+                {storageWarnings.map((warning) => <li key={warning}>{storageWarningText[warning]}</li>)}
+              </ul>
+            </div>
+          )}
           {hasActive && (
             <div className="upload-popup-progress">
               <div className="upload-popup-bar">
@@ -162,9 +180,11 @@ export function UploadIndicator() {
             </div>
           )}
           <div className="upload-popup-list">
-            {orderedTasks.map(t => (
-              <TaskRow key={t.id} task={t} onRetry={retry} onReselect={reselect} onDismiss={dismiss} onCancel={cancel} />
-            ))}
+            {orderedTasks.length === 0
+              ? <div className="upload-popup-empty">Очередь пуста</div>
+              : orderedTasks.map(t => (
+                <TaskRow key={t.id} task={t} onRetry={retry} onReselect={reselect} onDismiss={dismiss} onCancel={cancel} />
+              ))}
           </div>
           <div className="upload-popup-foot">
             <button className="icon-btn" title="Очистить завершённые" aria-label="Очистить завершённые" disabled={!canClearCompleted} onClick={() => { clearCompleted(); if (tasks.every(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')) setOpen(false); }}>
