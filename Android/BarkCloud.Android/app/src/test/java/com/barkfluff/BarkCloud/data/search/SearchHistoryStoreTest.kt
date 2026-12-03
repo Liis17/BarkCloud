@@ -3,8 +3,11 @@ package com.barkfluff.BarkCloud.data.search
 import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.TokenBundle
 import com.barkfluff.BarkCloud.data.TokenStoreAccess
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -35,6 +38,41 @@ class SearchHistoryStoreTest {
         assertFalse(store.entries().contains("query-24"))
         store.clearCurrent()
         assertTrue(store.entries().isEmpty())
+    }
+
+    @Test
+    fun `clear current invalidates a record queued before its disk write`() = runTest {
+        val global = activeGlobal(MemoryTokenStore(), "user-a")
+        val persistence = MemorySearchHistoryPersistence()
+        val ioDispatcher = QueuedDispatcher()
+        val store = SearchHistoryStore(global, { "server-a" }, persistence, backgroundScope, ioDispatcher)
+
+        val oldRecord = launch { store.record("old query") }
+        runCurrent()
+        val clear = launch { store.clearCurrent() }
+        runCurrent()
+        assertEquals(2, ioDispatcher.pendingCount)
+
+        ioDispatcher.runAt(1)
+        runCurrent()
+        clear.join()
+        ioDispatcher.runAt(0)
+        runCurrent()
+        oldRecord.join()
+
+        assertTrue(persistence.values.isEmpty())
+
+        val newRecord = launch { store.record("new query") }
+        runCurrent()
+        ioDispatcher.runAt(0)
+        runCurrent()
+        newRecord.join()
+
+        val entries = async { store.entries() }
+        runCurrent()
+        ioDispatcher.runAt(0)
+        runCurrent()
+        assertEquals(listOf("new query"), entries.await())
     }
 
     @Test
@@ -174,4 +212,17 @@ private class MemorySearchHistoryPersistence : SearchHistoryPersistence {
 
     override suspend fun remove(key: String) { values.remove(key) }
     override suspend fun clear() { values.clear() }
+}
+
+private class QueuedDispatcher : CoroutineDispatcher() {
+    private val pending = mutableListOf<Runnable>()
+    val pendingCount: Int get() = pending.size
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        pending += block
+    }
+
+    fun runAt(index: Int) {
+        pending.removeAt(index).run()
+    }
 }

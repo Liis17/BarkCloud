@@ -139,7 +139,7 @@ class SearchHistoryStore internal constructor(
     override suspend fun clearCurrent() {
         val scope = scopeOrClearOnLogout() ?: return
         val key = storageKey(scope)
-        val startedAt = generation.get()
+        val startedAt = generation.incrementAndGet()
         withContext(ioDispatcher) {
             mutex.withLock {
                 if (!isCurrent(scope, startedAt)) {
