@@ -136,6 +136,8 @@ android {
         assets.srcDir(layout.buildDirectory.dir("generated/folderIconAssets"))
     }
 
+    sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
+
     signingConfigs {
         if (releaseSigningConfigured) {
             create("release") {
@@ -173,6 +175,12 @@ android {
 
     kotlinOptions {
         jvmTarget = "11"
+    }
+}
+
+kapt {
+    arguments {
+        arg("room.schemaLocation", "$projectDir/schemas")
     }
 }
 
