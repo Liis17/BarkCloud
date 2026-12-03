@@ -50,6 +50,7 @@ public class UserDeletedConsumer(
         var favorites = await context.FavoriteFiles.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var aliases = await context.FileSearchAliases.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var tags = await context.FileTags.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
+        var ratings = await context.FileRatings.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         await context.UserTags.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var shares = await context.ShareLinks.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var folderShares = await context.FolderShareLinks.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
@@ -60,7 +61,7 @@ public class UserDeletedConsumer(
         metrics.Increment("accounts_cleaned_files");
 
         logger.LogInformation(
-            "Данные Files для пользователя {UserId} очищены: блобов откреплено {Files}, записей {Entries}, папок {Dirs}, альбомов {Albums} (элементов {AlbumItems}), избранного {Favorites}, алиасов {Aliases}, тегов {Tags}, ссылок {Shares}, публичных папок {FolderShares}, грантов файлов {Grants}, грантов папок {DirGrants}",
-            userId, files, entries, dirs, albums + musicPlaylists, albumItems + musicItems, favorites, aliases, tags, shares + musicShares, folderShares, grants + musicGrants, dirGrants);
+            "Данные Files для пользователя {UserId} очищены: блобов откреплено {Files}, записей {Entries}, папок {Dirs}, альбомов {Albums} (элементов {AlbumItems}), избранного {Favorites}, алиасов {Aliases}, тегов {Tags}, оценок {Ratings}, ссылок {Shares}, публичных папок {FolderShares}, грантов файлов {Grants}, грантов папок {DirGrants}",
+            userId, files, entries, dirs, albums + musicPlaylists, albumItems + musicItems, favorites, aliases, tags, ratings, shares + musicShares, folderShares, grants + musicGrants, dirGrants);
     }
 }
