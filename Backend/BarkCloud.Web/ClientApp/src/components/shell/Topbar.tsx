@@ -151,7 +151,7 @@ export function Topbar({ kicker, title, actions }: PageHeader) {
           }}
           onKeyDown={onKeyDown}
         />
-        <span className="kbd">⌘ K</span>
+        <span className="kbd">/</span>
         {showMenu && (
           <div className="search-suggest" id={LISTBOX_ID} role="listbox" aria-label="Результаты поиска">
             {loading && <div className="search-suggest-state">Ищем…</div>}
@@ -198,10 +198,6 @@ export function Topbar({ kicker, title, actions }: PageHeader) {
       <div className="tb-actions">
         {actions}
         <UploadIndicator />
-        <button className="icon-btn" title="Уведомления">
-          <Icon.bell size={22} />
-          <span className="dot-badge" />
-        </button>
       </div>
       {textViewer}
     </header>

@@ -9,6 +9,7 @@ import { MemoriesStrip } from '../components/memories/MemoriesStrip';
 import { MediaSearchResults } from '../components/search/MediaSearchResults';
 import { useToast } from '../hooks/useToast';
 import { useInfiniteMedia } from '../hooks/useInfiniteMedia';
+import { useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
 import { useMediaStats } from '../hooks/useMediaStats';
 import { useMediaActions } from '../hooks/useMediaActions';
 import { useFileDrop } from '../hooks/useFileDrop';
@@ -19,6 +20,8 @@ import { apiGet, pickFiles } from '../lib/api';
 import { plural, groupByDate } from '../lib/format';
 import { searchHitToCardFile, type SearchHit } from '../lib/search';
 import type { Album, MediaItem } from '../lib/types';
+
+let lastPhotoAttachVersion: number | null = null;
 
 export function PhotosPage() {
   const location = useLocation();
@@ -34,8 +37,13 @@ export function PhotosPage() {
   const [toastNode, toast] = useToast();
   const { enqueue, attachVersion } = useUploadActions();
 
-  const { items: photos, loading, sentinelRef, removeItem, updateItem, prependItems } = useInfiniteMedia('photo', toast);
+  const { items: photos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('photo');
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('photo', attachVersion, toast);
+  const preserveVisibleItem = useMediaGalleryScroll('photo', !searchQuery && !openFileId, photos);
+  const attachVersionRef = React.useRef(attachVersion);
+  const galleryActiveRef = React.useRef(!searchQuery && !openFileId);
+  attachVersionRef.current = attachVersion;
+  galleryActiveRef.current = !searchQuery && !openFileId;
 
   React.useEffect(() => {
     if (!openFileId || resolvedOpenId.current === openFileId) return;
@@ -96,16 +104,20 @@ export function PhotosPage() {
     onReloadAlbums: loadAlbums,
   });
 
-  const prependRef = React.useRef(prependItems);
-  prependRef.current = prependItems;
-
   const groups = React.useMemo(() => groupByDate(photos), [photos]);
 
   React.useEffect(() => {
-    apiGet<{ items: MediaItem[] }>('/api/cloud/media?kind=photo&limit=60')
-      .then((d) => prependRef.current(d.items || []))
-      .catch(() => {});
-  }, [attachVersion]);
+    if (lastPhotoAttachVersion === null) {
+      lastPhotoAttachVersion = attachVersion;
+      return;
+    }
+    if (lastPhotoAttachVersion === attachVersion || searchQuery || openFileId) return;
+    const refreshVersion = attachVersion;
+    const isCurrent = () => attachVersionRef.current === refreshVersion && galleryActiveRef.current;
+    void refreshHead(preserveVisibleItem, isCurrent).then((applied) => {
+      if (applied && isCurrent()) lastPhotoAttachVersion = refreshVersion;
+    });
+  }, [attachVersion, searchQuery, openFileId, refreshHead, preserveVisibleItem]);
 
   usePageHeader(
     () => ({
@@ -159,8 +171,18 @@ export function PhotosPage() {
 
       <MemoriesStrip refreshKey={memKey} actions={actionsCtx.api} />
 
-      {(loading && photos.length === 0 ? (
+      {(error && !hasLoadedPage ? (
+          <div className="sys-banner err" role="alert">
+            {error.message}
+            <button className="btn text" onClick={retry}>Повторить</button>
+          </div>
+        ) : loading && photos.length === 0 ? (
           <Loading />
+        ) : error && photos.length === 0 ? (
+          <div className="sys-banner err" role="alert">
+            {error.message}
+            <button className="btn text" onClick={retry}>Повторить</button>
+          </div>
         ) : photos.length === 0 ? (
           <EmptyState
             icon="photo"
@@ -199,6 +221,7 @@ export function PhotosPage() {
                 </div>
               </div>
             ))}
+            {error && <div className="sys-banner err" role="alert">{error.message}<button className="btn text" onClick={retry}>Повторить</button></div>}
             <div ref={sentinelRef} className="infinite-sentinel">
               {loading && photos.length > 0 && <Loading label="Загрузка…" />}
             </div>
