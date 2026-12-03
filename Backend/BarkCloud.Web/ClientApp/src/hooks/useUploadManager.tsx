@@ -79,6 +79,8 @@ export interface UploadSummary {
   eta: number | null;
 }
 
+export type UploadStorageWarning = 'restore' | 'save' | 'delete';
+
 interface DupPromptReq {
   batchId: string;
   fileName: string;
@@ -98,6 +100,7 @@ interface StateValue {
   hasActive: boolean;
   isPaused: boolean;
   dupPrompt: DupPromptReq | null;
+  storageWarnings: UploadStorageWarning[];
   retry: (id: string) => void;
   reselect: (id: string) => void;
   dismiss: (id: string) => void;
@@ -114,11 +117,14 @@ const StateCtx = React.createContext<StateValue | null>(null);
 
 export function UploadManagerProvider({ children }: { children: React.ReactNode }) {
   const tasksRef = React.useRef<UploadTask[]>([]);
+  const providerMountedRef = React.useRef(true);
   const runningIdsRef = React.useRef(new Set<string>());
   const pausedRef = React.useRef(false);
   const restoreGenerationRef = React.useRef(0);
   const [rev, setRev] = React.useState(0);
   const [attachVersion, setAttachVersion] = React.useState(0);
+  const [storageWarnings, setStorageWarnings] = React.useState<UploadStorageWarning[]>([]);
+  const storageWarningsRef = React.useRef(new Set<UploadStorageWarning>());
   const [dupPrompt, setDupPrompt] = React.useState<DupPromptReq | null>(null);
   const dupPromptRef = React.useRef<DupPromptReq | null>(null);
   const dupQueueRef = React.useRef<DupPromptReq[]>([]);
@@ -126,12 +132,17 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
   const tryStartMoreRef = React.useRef<() => void>(() => undefined);
 
   const bump = React.useCallback(() => setRev((value) => value + 1), []);
+  const reportStorageWarning = React.useCallback((warning: UploadStorageWarning) => {
+    if (storageWarningsRef.current.has(warning)) return;
+    storageWarningsRef.current.add(warning);
+    setStorageWarnings((current) => [...current, warning]);
+  }, []);
   const touch = React.useCallback((task: UploadTask, persist = true) => {
     if (!tasksRef.current.includes(task)) return;
     task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
     bump();
-    if (persist) void saveUploadTask(toPersisted(task)).catch(() => undefined);
-  }, [bump]);
+    if (persist) void saveUploadTask(toPersisted(task)).catch(() => reportStorageWarning('save'));
+  }, [bump, reportStorageWarning]);
   const touchRef = React.useRef(touch);
   touchRef.current = touch;
 
@@ -421,13 +432,16 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
 
   React.useEffect(() => {
     let disposed = false;
+    providerMountedRef.current = true;
     const generation = restoreGenerationRef.current;
     void loadUploadTasks().then((stored) => {
       if (disposed) return;
       const existing = new Set(tasksRef.current.map((task) => task.id));
       if (generation !== restoreGenerationRef.current) {
         for (const task of stored) {
-          if (!existing.has(task.id)) void deleteUploadTask(task.id).catch(() => undefined);
+          if (!existing.has(task.id)) void deleteUploadTask(task.id).catch(() => {
+            if (!disposed && providerMountedRef.current) reportStorageWarning('delete');
+          });
         }
         return;
       }
@@ -437,9 +451,14 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
         bump();
         window.setTimeout(() => tryStartMoreRef.current(), 0);
       }
-    }).catch(() => undefined);
-    return () => { disposed = true; };
-  }, [bump]);
+    }).catch(() => {
+      if (!disposed && providerMountedRef.current) reportStorageWarning('restore');
+    });
+    return () => {
+      disposed = true;
+      providerMountedRef.current = false;
+    };
+  }, [bump, reportStorageWarning]);
 
   const enqueue = React.useCallback((files: File[], attachOptions: AttachOptions, dirs?: string[]) => {
     const now = Date.now();
@@ -468,10 +487,10 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
       hashValidated: false,
     }));
     tasksRef.current = [...tasksRef.current, ...newTasks];
-    for (const task of newTasks) void saveUploadTask(toPersisted(task)).catch(() => undefined);
+    for (const task of newTasks) void saveUploadTask(toPersisted(task)).catch(() => reportStorageWarning('save'));
     bump();
     window.setTimeout(() => tryStartMoreRef.current(), 0);
-  }, [bump]);
+  }, [bump, reportStorageWarning]);
 
   const retry = React.useCallback((id: string) => {
     const task = tasksRef.current.find((item) => item.id === id);
@@ -518,18 +537,18 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
 
   const dismiss = React.useCallback((id: string) => {
     tasksRef.current = tasksRef.current.filter((task) => task.id !== id);
-    void deleteUploadTask(id).catch(() => undefined);
+    void deleteUploadTask(id).catch(() => reportStorageWarning('delete'));
     bump();
-  }, [bump]);
+  }, [bump, reportStorageWarning]);
 
   const clearCompleted = React.useCallback(() => {
     const removable = tasksRef.current
       .filter((task) => task.status === 'done' || task.status === 'failed' || task.status === 'skipped')
       .map((task) => task.id);
     tasksRef.current = tasksRef.current.filter((task) => !removable.includes(task.id));
-    for (const id of removable) void deleteUploadTask(id).catch(() => undefined);
+    for (const id of removable) void deleteUploadTask(id).catch(() => reportStorageWarning('delete'));
     bump();
-  }, [bump]);
+  }, [bump, reportStorageWarning]);
 
   const cancel = React.useCallback((id: string) => {
     const task = tasksRef.current.find((item) => item.id === id);
@@ -579,12 +598,12 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
       if (task.sessionId && (task.status === 'hashing' || task.status === 'checking'
           || task.status === 'uploading' || task.status === 'paused' || task.status === 'needs_file' || task.status === 'failed'))
         void cancelUploadSession(task.sessionId).catch(() => undefined);
-      void deleteUploadTask(task.id).catch(() => undefined);
+      void deleteUploadTask(task.id).catch(() => reportStorageWarning('delete'));
     }
     clearDuplicatePrompts();
     batchDecisionsRef.current.clear();
     bump();
-  }, [bump, clearDuplicatePrompts]);
+  }, [bump, clearDuplicatePrompts, reportStorageWarning]);
 
   React.useEffect(() => {
     const transferring = tasksRef.current.some((task) =>
@@ -606,6 +625,7 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
     hasActive,
     isPaused: pausedRef.current,
     dupPrompt,
+    storageWarnings,
     retry,
     reselect,
     dismiss,
@@ -617,7 +637,7 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
     answerDuplicate,
     // tasksRef intentionally publishes through rev.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [rev, dupPrompt]);
+  }), [rev, dupPrompt, storageWarnings]);
 
   return (
     <ActionsCtx.Provider value={actionsValue}>

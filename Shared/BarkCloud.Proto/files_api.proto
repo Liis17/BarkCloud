@@ -195,6 +195,7 @@ service SearchApi {
   rpc GetFileSearchMetadata     (GetFileSearchMetadataRequest)     returns (FileSearchMetadata);
   rpc ReplaceFileSearchMetadata (ReplaceFileSearchMetadataRequest) returns (FileSearchMetadata);
   rpc ListUserTags (google.protobuf.Empty) returns (UserTagList);
+  rpc GetSearchFilterOptions (google.protobuf.Empty) returns (SearchFilterOptions);
   rpc SaveUserTag (SaveUserTagRequest) returns (UserTagData);
   rpc DeleteUserTag (DeleteUserTagRequest) returns (google.protobuf.Empty);
 }
@@ -1277,10 +1278,13 @@ message SearchSectionPage {
 message SearchRequest {
   string query = 1;
   repeated SearchSectionPage pages = 2;
+  repeated string tag_ids = 3;
+  optional int32 rating = 4;
 }
 
 message SearchResponse {
   repeated SearchSectionResult sections = 1;
+  bool filters_applied = 2;
 }
 
 message SearchSectionResult {
@@ -1323,6 +1327,13 @@ message UserTagData {
   string color = 3;
 }
 message UserTagList { repeated UserTagData items = 1; }
+message SearchFilterTag {
+  string id = 1;
+  string name = 2;
+  string color = 3;
+  int64 file_count = 4;
+}
+message SearchFilterOptions { repeated SearchFilterTag tags = 1; }
 message SaveUserTagRequest {
   string id = 1; // Пустой id создаёт тег.
   string name = 2;
@@ -1338,11 +1349,13 @@ message ReplaceFileSearchMetadataRequest {
   string file_id = 1;
   string alias = 2; // пусто = удалить алиас
   repeated string tags = 3;
+  optional int32 rating = 4; // absent = не менять; 0 = сбросить
 }
 
 message FileSearchMetadata {
   string alias = 1;
   repeated string tags = 2;
+  int32 rating = 3; // 0 = нет оценки
 }
 
 // ============ Публичные ссылки ============

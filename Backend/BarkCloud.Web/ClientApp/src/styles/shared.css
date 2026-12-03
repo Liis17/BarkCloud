@@ -1135,6 +1135,22 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   font-weight: 500;
   color: var(--md-on-surface);
 }
+.upload-storage-warning {
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.upload-storage-warning ul { margin: 0; padding-left: 18px; }
+.upload-popup-empty {
+  padding: 20px 16px;
+  color: var(--md-on-surface-variant);
+  font-size: 13px;
+  text-align: center;
+}
 .icon-btn.sm {
   width: 32px; height: 32px;
 }

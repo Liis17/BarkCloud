@@ -1,4 +1,5 @@
 import type { NavigateFunction } from 'react-router-dom';
+import type { UserTag } from './tags';
 import type { CardFile, FilePlaceholder, MediaItem, MediaKind, MusicTrack } from './types';
 
 export type SearchSectionKey = 'photos' | 'videos' | 'files' | 'tracks' | 'albums' | 'playlists' | 'folders' | 'shared' | 'trash' | 'torrents';
@@ -36,6 +37,14 @@ export interface SearchSection {
 export interface SearchResponse {
   query: string;
   sections: SearchSection[];
+}
+
+export interface SearchFilterTag extends UserTag {
+  fileCount: number;
+}
+
+export interface SearchFilterOptions {
+  tags: SearchFilterTag[];
 }
 
 export const SECTION_LABEL: Record<SearchSectionKey, string> = {

@@ -61,7 +61,7 @@ describe('TagsTab', () => {
     const hex = screen.getByRole('textbox', { name: 'HEX цвета тега' });
     fireEvent.change(hex, { target: { value: '#12' } });
     expect((screen.getByRole('button', { name: 'Сохранить' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.submit(document.getElementById('tag-editor-form')!);
+    fireEvent.submit(document.querySelector('form.tag-editor')!);
     expect(apiPost).not.toHaveBeenCalled();
     expect(await screen.findByText('Введите цвет в формате #RRGGBB.')).toBeTruthy();
     expect((hex as HTMLInputElement).value).toBe('#12');
