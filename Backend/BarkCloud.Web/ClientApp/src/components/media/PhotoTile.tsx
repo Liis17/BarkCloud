@@ -17,6 +17,7 @@ export function PhotoTile({ m, selecting, checked, onToggle, onOpen, onMenu }: {
   return (
     <div
       className={'photo' + (checked ? ' checked' : '')}
+      data-media-id={m.id}
       onClick={(e) => (e.shiftKey ? onToggle(true) : selecting ? onToggle(false) : onOpen(m))}
       onContextMenu={(e) => onMenu(e, m)}
     >

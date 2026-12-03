@@ -9,6 +9,7 @@ import { FileDropOverlay } from '../components/ui/FileDropOverlay';
 import { MediaSearchResults } from '../components/search/MediaSearchResults';
 import { useToast } from '../hooks/useToast';
 import { useInfiniteMedia } from '../hooks/useInfiniteMedia';
+import { useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
 import { useMediaStats } from '../hooks/useMediaStats';
 import { useMediaActions } from '../hooks/useMediaActions';
 import { useFileDrop } from '../hooks/useFileDrop';
@@ -20,6 +21,8 @@ import { plural, dateLabel, groupByDate } from '../lib/format';
 import { searchHitToCardFile, type SearchHit } from '../lib/search';
 import { useStoredChoice, VIDEO_LAYOUT_KEY, VIDEO_LAYOUTS } from '../lib/viewPrefs';
 import type { Album, MediaItem, VideoMeta } from '../lib/types';
+
+let lastVideoAttachVersion: number | null = null;
 
 function fmtSize(bytes: number): string {
   if (!bytes) return '0 Б';
@@ -93,6 +96,7 @@ function VideoCard({ m, selecting, checked, onToggle, onOpen, onMenu }: {
   return (
     <div
       className={'vcard' + (checked ? ' checked' : '')}
+      data-media-id={m.id}
       onClick={(e) => (e.shiftKey ? onToggle(true) : selecting ? onToggle(false) : onOpen(m))}
       onContextMenu={(e) => onMenu(e, m)}
     >
@@ -149,8 +153,9 @@ export function VideosPage() {
   const [toastNode, toast] = useToast();
   const { enqueue, attachVersion } = useUploadActions();
 
-  const { items: videos, loading, sentinelRef, removeItem, updateItem, prependItems } = useInfiniteMedia('video', toast);
+  const { items: videos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('video');
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('video', attachVersion, toast);
+  const preserveVisibleItem = useMediaGalleryScroll('video', !searchQuery && !openFileId, videos);
 
   React.useEffect(() => {
     if (!openFileId || resolvedOpenId.current === openFileId) return;
@@ -207,17 +212,18 @@ export function VideosPage() {
     onReloadAlbums: loadAlbums,
   });
 
-  const prependRef = React.useRef(prependItems);
-  prependRef.current = prependItems;
-
   const featured = videos.length ? videos[0] : null;
   const groups = React.useMemo(() => groupByDate(videos), [videos]);
 
   React.useEffect(() => {
-    apiGet<{ items: MediaItem[] }>('/api/cloud/media?kind=video&limit=60')
-      .then((d) => prependRef.current(d.items || []))
-      .catch(() => {});
-  }, [attachVersion]);
+    if (lastVideoAttachVersion === null) {
+      lastVideoAttachVersion = attachVersion;
+      return;
+    }
+    if (lastVideoAttachVersion === attachVersion || searchQuery || openFileId) return;
+    lastVideoAttachVersion = attachVersion;
+    void refreshHead(preserveVisibleItem);
+  }, [attachVersion, searchQuery, openFileId, refreshHead, preserveVisibleItem]);
   const stats = [
     { k: 'Всего видео', v: mediaStats ? String(mediaStats.totalCount) : '—' },
     { k: 'Занято видео', v: mediaStats ? fmtSize(mediaStats.totalSizeBytes) : '—' },
@@ -289,8 +295,18 @@ export function VideosPage() {
         </div>
       </div>
 
-      {(loading && videos.length === 0 ? (
+      {(error && !hasLoadedPage ? (
+          <div className="sys-banner err" role="alert">
+            {error.message}
+            <button className="btn text" onClick={retry}>Повторить</button>
+          </div>
+        ) : loading && videos.length === 0 ? (
           <Loading />
+        ) : error && videos.length === 0 ? (
+          <div className="sys-banner err" role="alert">
+            {error.message}
+            <button className="btn text" onClick={retry}>Повторить</button>
+          </div>
         ) : videos.length === 0 ? (
           <EmptyState
             icon="video"
@@ -363,6 +379,7 @@ export function VideosPage() {
                 </div>
               </div>
             ))}
+            {error && <div className="sys-banner err" role="alert">{error.message}<button className="btn text" onClick={retry}>Повторить</button></div>}
             <div ref={sentinelRef} className="infinite-sentinel">
               {loading && videos.length > 0 && <Loading label="Загрузка…" />}
             </div>
