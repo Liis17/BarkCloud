@@ -75,4 +75,47 @@ class AlbumsViewModelTest {
         assertEquals(null, vm.state.value.listErrorRes)
         assertFalse(vm.state.value.isLoading)
     }
+
+    @Test fun `refresh clears cancelled append state and next page uses refreshed cursor`() = runTest {
+        val first = mockk<AlbumCard>()
+        val refreshed = mockk<AlbumCard>()
+        val next = mockk<AlbumCard>()
+        val cancelledAppend = CompletableDeferred<AlbumPage>()
+        val cursors = mutableListOf<Pair<Long?, String>>()
+        var rootPages = 0
+        coEvery { repository.listAlbums(any(), any(), any()) } coAnswers {
+            val cursorUpdatedAt = secondArg<Long?>()
+            val cursorAlbumId = thirdArg<String>()
+            cursors += cursorUpdatedAt to cursorAlbumId
+            when {
+                cursorUpdatedAt == null -> {
+                    rootPages++
+                    if (rootPages == 1) AlbumPage(listOf(first), 100L, "first")
+                    else AlbumPage(listOf(refreshed), 300L, "refreshed")
+                }
+                cursorUpdatedAt == 100L -> cancelledAppend.await()
+                cursorUpdatedAt == 300L -> AlbumPage(listOf(next), null, "")
+                else -> error("Unexpected album cursor: $cursorUpdatedAt")
+            }
+        }
+        val vm = AlbumsViewModel(repository)
+
+        vm.reloadAndWait()
+        vm.loadMore()
+        runCurrent()
+        assertTrue(vm.state.value.isLoadingMore)
+
+        vm.reloadAndWait()
+
+        assertFalse(vm.state.value.isLoadingMore)
+        assertEquals(listOf(refreshed), vm.state.value.albums)
+        assertTrue(vm.state.value.canLoadMore)
+
+        vm.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null to "", 100L to "first", null to "", 300L to "refreshed"), cursors)
+        assertEquals(listOf(refreshed, next), vm.state.value.albums)
+        assertFalse(vm.state.value.isLoadingMore)
+    }
 }

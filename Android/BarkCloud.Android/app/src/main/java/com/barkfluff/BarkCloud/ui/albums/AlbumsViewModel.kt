@@ -53,7 +53,15 @@ class AlbumsViewModel(
         listJob?.cancel()
         reloadJob = viewModelScope.launch {
             listJob = coroutineContext[Job]
-            _state.update { it.copy(isRefreshing = it.albums.isNotEmpty(), isLoading = it.albums.isEmpty(), listErrorRes = null, appendFailed = false) }
+            _state.update {
+                it.copy(
+                    isRefreshing = it.albums.isNotEmpty(),
+                    isLoading = it.albums.isEmpty(),
+                    isLoadingMore = false,
+                    listErrorRes = null,
+                    appendFailed = false,
+                )
+            }
             try {
                 val page = albumRepository.listAlbums(limit = 50)
                 cursorUpdatedAt = page.nextCursorUpdatedAtMillis
