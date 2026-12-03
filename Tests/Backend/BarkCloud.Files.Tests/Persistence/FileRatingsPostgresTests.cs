@@ -230,7 +230,7 @@ public sealed class FileRatingsPostgresTests
         var files = new[]
         {
             ReadyFile(Guid.NewGuid(), Owner), // без записи каталога — учитывается по наличию владения оригиналом
-            ReadyFile(Guid.NewGuid(), Owner), // несколько живых записей не увеличивают число файлов
+            ReadyFile(Guid.NewGuid(), Owner), // живая запись и запись в корзине учитываются как один оригинал
             ReadyFile(Guid.NewGuid(), Owner), // скрыт из поиска
             ReadyFile(Guid.NewGuid(), Owner), // только корзина
             ReadyFile(Guid.NewGuid(), OtherOwner),
@@ -246,7 +246,7 @@ public sealed class FileRatingsPostgresTests
         var entries = new[]
         {
             Entry(files[1].Id, Owner, now, directoryId: Guid.NewGuid()),
-            Entry(files[1].Id, Owner, now, directoryId: Guid.NewGuid()),
+            Entry(files[1].Id, Owner, now, deleted: true),
             Entry(files[2].Id, Owner, now, directoryId: hiddenDirectoryId),
             Entry(files[3].Id, Owner, now, deleted: true),
         };
