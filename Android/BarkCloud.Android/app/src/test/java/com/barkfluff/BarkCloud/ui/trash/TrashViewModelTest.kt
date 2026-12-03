@@ -106,6 +106,44 @@ class TrashViewModelTest {
     }
 
     @Test
+    fun `visible list cannot append the old cursor while refresh is pending`() = runTest {
+        val refreshing = CompletableDeferred<TrashPage>()
+        val requestedCursors = mutableListOf<Long?>()
+        val requestedEntryIds = mutableListOf<String>()
+        var rootRequests = 0
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            requestedCursors += arg<Long?>(1)
+            requestedEntryIds += arg<String>(2)
+            if (arg<Long?>(1) == null) {
+                if (rootRequests++ == 0) page(item("old"), nextDeletedAt = 10, nextEntryId = "old-cursor")
+                else refreshing.await()
+            } else page(item("new-page"))
+        }
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null), requestedCursors)
+        assertEquals(listOf("", ""), requestedEntryIds)
+        assertEquals(listOf("old"), viewModel.state.value.items.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(item("fresh"), nextDeletedAt = 20, nextEntryId = "fresh-cursor"))
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null, 20L), requestedCursors)
+        assertEquals(listOf("", "", "fresh-cursor"), requestedEntryIds)
+        assertEquals(listOf("fresh", "new-page"), viewModel.state.value.items.map { it.id })
+    }
+
+    @Test
     fun `empty trash clears pagination and a late refresh cannot restore removed records`() = runTest {
         val initial = page(item("initial"), nextDeletedAt = 1, nextEntryId = "cursor")
         val oldAppend = CompletableDeferred<TrashPage>()

@@ -107,6 +107,44 @@ class CloudBrowserViewModelTest {
     }
 
     @Test
+    fun `visible folder cannot append the old cursor while refresh is pending`() = runTest {
+        val refreshing = CompletableDeferred<CloudDirectoryPage>()
+        val requestedCursors = mutableListOf<String?>()
+        val requestedEntryIds = mutableListOf<String>()
+        var rootRequests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            requestedCursors += arg<String?>(2)
+            requestedEntryIds += arg<String>(3)
+            if (arg<String?>(2) == null) {
+                if (rootRequests++ == 0) page(file("old"), nextName = "old-next", nextEntryId = "old-cursor")
+                else refreshing.await()
+            } else page(file("new-page"))
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null), requestedCursors)
+        assertEquals(listOf("", ""), requestedEntryIds)
+        assertEquals(listOf("old"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(file("fresh"), nextName = "fresh-next", nextEntryId = "fresh-cursor"))
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null, "fresh-next"), requestedCursors)
+        assertEquals(listOf("", "", "fresh-cursor"), requestedEntryIds)
+        assertEquals(listOf("fresh", "new-page"), viewModel.state.value.files.map { it.id })
+    }
+
+    @Test
     fun `append failure keeps the cursor and retry deduplicates by entry id`() = runTest {
         val initial = page(file("entry-1", "blob"), nextName = "first", nextEntryId = "cursor-1")
         val retryPage = page(file("entry-1", "blob"), file("entry-2", "blob"))
