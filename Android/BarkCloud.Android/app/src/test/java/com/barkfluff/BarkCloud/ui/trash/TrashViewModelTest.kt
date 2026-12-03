@@ -1,0 +1,176 @@
+package com.barkfluff.BarkCloud.ui.trash
+
+import android.content.Context
+import com.barkfluff.BarkCloud.data.cloud.CloudRepository
+import com.barkfluff.BarkCloud.data.cloud.TrashItem
+import com.barkfluff.BarkCloud.data.cloud.TrashPage
+import com.barkfluff.BarkCloud.support.MainDispatcherRule
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TrashViewModelTest {
+    @get:Rule val main = MainDispatcherRule()
+
+    private val repository = mockk<CloudRepository>()
+    private val context = mockk<Context>(relaxed = true)
+
+    @Test
+    fun `refresh discards a late page from the previous cursor`() = runTest {
+        val initial = page(item("initial"), nextDeletedAt = 1, nextEntryId = "initial-cursor")
+        val refreshed = page(item("fresh"))
+        val oldAppend = CompletableDeferred<TrashPage>()
+        var rootRequests = 0
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() }
+            else if (rootRequests++ == 0) initial else refreshed
+        }
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+
+        oldAppend.complete(page(item("stale")))
+        runCurrent()
+
+        assertEquals(listOf("fresh"), viewModel.state.value.items.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+        assertFalse(viewModel.state.value.canLoadMore)
+    }
+
+    @Test
+    fun `overlapping refreshes share one request`() = runTest {
+        val response = CompletableDeferred<TrashPage>()
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers { response.await() }
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.listTrash(50, null, "") }
+        response.complete(page(item("current")))
+        runCurrent()
+
+        assertEquals(listOf("current"), viewModel.state.value.items.map { it.id })
+        assertFalse(viewModel.state.value.isLoading)
+        assertFalse(viewModel.state.value.isRefreshing)
+    }
+
+    @Test
+    fun `empty trash clears pagination and a late refresh cannot restore removed records`() = runTest {
+        val initial = page(item("initial"), nextDeletedAt = 1, nextEntryId = "cursor")
+        val oldAppend = CompletableDeferred<TrashPage>()
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
+        }
+        coEvery { repository.emptyTrash() } returns Unit
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        viewModel.emptyTrash()
+        runCurrent()
+        oldAppend.complete(page(item("stale"), nextDeletedAt = 2, nextEntryId = "next"))
+        runCurrent()
+
+        assertTrue(viewModel.state.value.items.isEmpty())
+        assertFalse(viewModel.state.value.canLoadMore)
+        assertFalse(viewModel.state.value.isLoadingMore)
+    }
+
+    @Test
+    fun `restore fences an older append while keeping the current page`() = runTest {
+        val restored = item("restored")
+        val kept = item("kept")
+        val initial = page(restored, kept, nextDeletedAt = 1, nextEntryId = "cursor")
+        val oldAppend = CompletableDeferred<TrashPage>()
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
+        }
+        coEvery { repository.restoreFromTrash(any()) } returns Unit
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        viewModel.restore("restored")
+        runCurrent()
+        oldAppend.complete(page(item("stale"), nextDeletedAt = 2, nextEntryId = "next"))
+        runCurrent()
+
+        assertEquals(listOf("kept"), viewModel.state.value.items.map { it.id })
+        assertTrue(viewModel.state.value.canLoadMore)
+        assertFalse(viewModel.state.value.isLoadingMore)
+    }
+
+    @Test
+    fun `append failure keeps cursor and retry deduplicates trash entry ids`() = runTest {
+        val initial = page(item("first"), nextDeletedAt = 1, nextEntryId = "cursor")
+        val retryPage = page(item("first"), item("second"))
+        val requestedCursors = mutableListOf<String?>()
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            val cursor = arg<Long?>(1)
+            if (cursor == null) initial else {
+                requestedCursors += arg<String>(2)
+                if (requestedCursors.size == 1) throw IllegalStateException("temporary") else retryPage
+            }
+        }
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        assertTrue(viewModel.state.value.canLoadMore)
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf("cursor", "cursor"), requestedCursors)
+        assertEquals(listOf("first", "second"), viewModel.state.value.items.map { it.id })
+    }
+
+    @Test
+    fun `cancelled initial load clears loading without an error`() = runTest {
+        coEvery { repository.listTrash(any(), any(), any()) } throws CancellationException("cancel")
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+
+        assertFalse(viewModel.state.value.isLoading)
+        assertFalse(viewModel.state.value.isRefreshing)
+        assertEquals(null, viewModel.state.value.snackbar)
+    }
+
+    private fun page(vararg items: TrashItem, nextDeletedAt: Long? = null, nextEntryId: String = "") =
+        TrashPage(items.toList(), nextDeletedAt, nextEntryId)
+
+    private fun item(id: String): TrashItem = mockk {
+        every { this@mockk.id } returns id
+    }
+}

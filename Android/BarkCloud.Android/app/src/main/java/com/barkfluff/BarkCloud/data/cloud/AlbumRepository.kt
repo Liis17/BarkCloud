@@ -81,6 +81,7 @@ class AlbumRepository(
         val resp = grpc.albumStub().createAlbum(
             CreateAlbumRequest.newBuilder().setName(name).setDescription(description).build()
         )
+        listings?.invalidate()
         return AlbumCard.from(resp)
     }
 
@@ -94,22 +95,27 @@ class AlbumRepository(
         if (name != null) req.setName(name)
         if (description != null) req.setDescription(description)
         if (coverFileId != null) req.setCoverFileId(coverFileId)
-        return AlbumCard.from(grpc.albumStub().updateAlbum(req.build()))
+        val album = AlbumCard.from(grpc.albumStub().updateAlbum(req.build()))
+        listings?.invalidate()
+        return album
     }
 
     suspend fun deleteAlbum(albumId: String) {
         grpc.albumStub().deleteAlbum(DeleteAlbumRequest.newBuilder().setAlbumId(albumId).build())
+        listings?.invalidate()
     }
 
     suspend fun addItems(albumId: String, fileIds: List<String>) {
         grpc.albumStub().addItemsToAlbum(
             AddItemsToAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun removeItems(albumId: String, fileIds: List<String>) {
         grpc.albumStub().removeItemsFromAlbum(
             RemoveItemsFromAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
         )
+        listings?.invalidate()
     }
 }

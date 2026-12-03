@@ -65,6 +65,7 @@ class DynamicFolderRepository(
                 .setViewMode(viewMode)
                 .build()
         )
+        listings?.invalidate()
         return DynamicFolderCard.from(resp)
     }
 
@@ -84,6 +85,7 @@ class DynamicFolderRepository(
                 .setViewMode(viewMode)
                 .build()
         )
+        listings?.invalidate()
         return DynamicFolderCard.from(resp)
     }
 
@@ -91,5 +93,6 @@ class DynamicFolderRepository(
         grpc.dynamicFolderStub().deleteDynamicFolder(
             DeleteDynamicFolderRequest.newBuilder().setFolderId(folderId).build()
         )
+        listings?.invalidate()
     }
 }

@@ -116,6 +116,7 @@ class CloudRepository(
         grpc.cloudStub().deleteUserMedia(
             DeleteUserMediaRequest.newBuilder().setFileId(fileId).build(),
         )
+        listings?.invalidate()
         CloudLibraryChanges.publish(CloudLibraryChange.FileDeleted(fileId))
     }
 
@@ -199,6 +200,7 @@ class CloudRepository(
         val resp = grpc.cloudStub().createDirectory(
             CreateDirectoryRequest.newBuilder().setParentId(parentId).setName(name).build()
         )
+        listings?.invalidate()
         return CloudDirectory.from(resp)
     }
 
@@ -206,18 +208,21 @@ class CloudRepository(
         grpc.cloudStub().renameDirectory(
             RenameDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewName(newName).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun moveDirectory(directoryId: String, newParentId: String) {
         grpc.cloudStub().moveDirectory(
             MoveDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewParentId(newParentId).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun deleteDirectory(directoryId: String) {
         grpc.cloudStub().deleteDirectory(
             DeleteDirectoryRequest.newBuilder().setDirectoryId(directoryId).build()
         )
+        listings?.invalidate()
     }
 
     // MARK: Записи о файлах
@@ -240,24 +245,28 @@ class CloudRepository(
                 .setIsUploadRetry(isUploadRetry)
                 .build(),
         )
+        listings?.invalidate()
     }
 
     suspend fun renameFileEntry(entryId: String, newName: String) {
         grpc.cloudStub().renameFileEntry(
             RenameFileEntryRequest.newBuilder().setEntryId(entryId).setNewName(newName).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun moveFileEntry(entryId: String, newDirectoryId: String) {
         grpc.cloudStub().moveFileEntry(
             MoveFileEntryRequest.newBuilder().setEntryId(entryId).setNewDirectoryId(newDirectoryId).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun deleteFileEntry(entryId: String) {
         grpc.cloudStub().deleteFileEntry(
             DeleteFileEntryRequest.newBuilder().setEntryId(entryId).build()
         )
+        listings?.invalidate()
     }
 
     // MARK: Корзина
@@ -293,26 +302,31 @@ class CloudRepository(
         grpc.cloudStub().restoreFromTrash(
             RestoreFromTrashRequest.newBuilder().setEntryId(entryId).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun deleteFromTrash(entryId: String) {
         grpc.cloudStub().deleteFromTrash(
             DeleteFromTrashRequest.newBuilder().setEntryId(entryId).build()
         )
+        listings?.invalidate()
     }
 
     suspend fun emptyTrash() {
         grpc.cloudStub().emptyTrash(EmptyTrashRequest.getDefaultInstance())
+        listings?.invalidate()
     }
 
     // MARK: Избранное
 
     suspend fun addFavorite(fileId: String) {
         grpc.cloudStub().addFavorite(AddFavoriteRequest.newBuilder().setFileId(fileId).build())
+        listings?.invalidate()
     }
 
     suspend fun removeFavorite(fileId: String) {
         grpc.cloudStub().removeFavorite(RemoveFavoriteRequest.newBuilder().setFileId(fileId).build())
+        listings?.invalidate()
     }
 
     suspend fun listFavorites(

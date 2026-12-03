@@ -16,6 +16,7 @@ import com.barkfluff.BarkCloud.data.upload.UploadDestination
 import com.barkfluff.BarkCloud.data.upload.UploadPhase
 import com.barkfluff.BarkCloud.net.queryFileName
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,8 @@ class CloudBrowserViewModel(
     private var cursorName: String? = null
     private var cursorEntryId = ""
     private var reloadJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var requestGeneration = 0L
     private val observedCompleted = mutableSetOf<String>()
 
     init {
@@ -75,35 +78,54 @@ class CloudBrowserViewModel(
     }
 
     fun reload() {
-        cursorName = null
-        cursorEntryId = ""
+        startReload(force = false)
+    }
+
+    private fun startReload(force: Boolean) {
+        if (!force && reloadJob?.isActive == true) return
+        val generation = ++requestGeneration
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        if (force) {
+            reloadJob?.cancel()
+            reloadJob = null
+        }
+        _state.update {
+            it.copy(
+                isLoading = it.subdirs.isEmpty() && it.files.isEmpty(),
+                isLoadingMore = false,
+                snackbar = null,
+            )
+        }
         reloadJob = viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    isLoading = it.subdirs.isEmpty() && it.files.isEmpty(),
-                    isLoadingMore = false,
-                    canLoadMore = false,
-                )
-            }
             try {
                 val listing = cloudRepository.listDirectoryPage(directoryId, limit = DIRECTORY_PAGE_SIZE)
-                cursorName = listing.nextCursorName
-                cursorEntryId = listing.nextCursorEntryId
                 val crumbs = if (directoryId.isEmpty()) emptyList()
                 else runCatching { cloudRepository.path(directoryId) }.getOrDefault(emptyList())
+                if (generation != requestGeneration) return@launch
+                cursorName = listing.nextCursorName
+                cursorEntryId = listing.nextCursorEntryId
                 _state.update {
-                    it.copy(
+                    if (generation != requestGeneration) it else it.copy(
                         isLoading = false,
                         isLoadingMore = false,
-                        pagesCompleted = it.pagesCompleted + 1,
+                        pagesCompleted = 1,
                         canLoadMore = listing.hasMore,
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoading = false, snackbar = e.message) }
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoading = false, isLoadingMore = false, snackbar = e.message) }
+                }
+            } finally {
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoading = false, isLoadingMore = false) }
+                }
             }
         }
     }
@@ -117,27 +139,39 @@ class CloudBrowserViewModel(
         val current = _state.value
         if (!current.canLoadMore || current.isLoading || current.isLoadingMore) return
 
+        val generation = requestGeneration
+        val requestedCursorName = cursorName
+        val requestedCursorEntryId = cursorEntryId
         _state.update { it.copy(isLoadingMore = true) }
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             try {
                 val page = cloudRepository.listDirectoryPage(
                     directoryId = directoryId,
                     limit = DIRECTORY_PAGE_SIZE,
-                    cursorName = cursorName,
-                    cursorEntryId = cursorEntryId,
+                    cursorName = requestedCursorName,
+                    cursorEntryId = requestedCursorEntryId,
                 )
+                if (generation != requestGeneration) return@launch
                 cursorName = page.nextCursorName
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
+                    if (generation != requestGeneration) return@update it
+                    val existingIds = it.files.mapTo(mutableSetOf()) { file -> file.id }
                     it.copy(
                         isLoadingMore = false,
-                        files = it.files + page.files,
+                        files = it.files + page.files.filter { file -> existingIds.add(file.id) },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                }
+            } finally {
+                if (generation == requestGeneration) _state.update { it.copy(isLoadingMore = false) }
             }
         }
     }
@@ -176,7 +210,9 @@ class CloudBrowserViewModel(
         viewModelScope.launch {
             try {
                 action()
-                reload()
+                startReload(force = true)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(snackbar = e.message) }
             }

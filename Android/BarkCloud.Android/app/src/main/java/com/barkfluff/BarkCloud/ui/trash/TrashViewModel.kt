@@ -23,7 +23,7 @@ data class TrashUiState(
     val isLoading: Boolean = true,
     val items: List<TrashItem> = emptyList(),
     val isLoadingMore: Boolean = false,
-    val canLoadMore: Boolean = true,
+    val canLoadMore: Boolean = false,
     val isRefreshing: Boolean = false,
     val isProcessing: Boolean = false,
     val selected: Set<String> = emptySet(),
@@ -43,6 +43,8 @@ class TrashViewModel(
     private var cursorDeletedAt: Long? = null
     private var cursorEntryId: String = ""
     private var reloadJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var requestGeneration = 0L
 
     fun loadIfNeeded() {
         if (_state.value.items.isEmpty() && _state.value.isLoading) reload()
@@ -54,19 +56,51 @@ class TrashViewModel(
     }
 
     fun reload() {
-        cursorDeletedAt = null
-        cursorEntryId = ""
+        startReload(force = false)
+    }
+
+    private fun startReload(force: Boolean) {
+        if (!force && reloadJob?.isActive == true) return
+        val generation = ++requestGeneration
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        if (force) {
+            reloadJob?.cancel()
+            reloadJob = null
+        }
+        _state.update {
+            it.copy(
+                isRefreshing = it.items.isNotEmpty(),
+                isLoading = it.items.isEmpty(),
+                isLoadingMore = false,
+                snackbar = null,
+            )
+        }
         reloadJob = viewModelScope.launch {
-            _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty()) }
             try {
                 val page = cloudRepository.listTrash(limit = 50)
+                if (generation != requestGeneration) return@launch
                 cursorDeletedAt = page.nextCursorDeletedAtMillis
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
-                    it.copy(isLoading = false, isRefreshing = false, items = page.items, canLoadMore = page.hasMore)
+                    if (generation != requestGeneration) it else it.copy(
+                        isLoading = false,
+                        isRefreshing = false,
+                        isLoadingMore = false,
+                        items = page.items,
+                        canLoadMore = page.hasMore,
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoading = false, isRefreshing = false, snackbar = e.message) }
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoading = false, isRefreshing = false, isLoadingMore = false, snackbar = e.message) }
+                }
+            } finally {
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoading = false, isRefreshing = false, isLoadingMore = false) }
+                }
             }
         }
     }
@@ -74,21 +108,37 @@ class TrashViewModel(
     fun loadMore() {
         val s = _state.value
         if (!s.canLoadMore || s.isLoadingMore || s.isLoading) return
+        val generation = requestGeneration
+        val requestedCursorDeletedAt = cursorDeletedAt
+        val requestedCursorEntryId = cursorEntryId
         _state.update { it.copy(isLoadingMore = true) }
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             try {
                 val page = cloudRepository.listTrash(
                     limit = 50,
-                    cursorDeletedAtMillis = cursorDeletedAt,
-                    cursorEntryId = cursorEntryId,
+                    cursorDeletedAtMillis = requestedCursorDeletedAt,
+                    cursorEntryId = requestedCursorEntryId,
                 )
+                if (generation != requestGeneration) return@launch
                 cursorDeletedAt = page.nextCursorDeletedAtMillis
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
-                    it.copy(isLoadingMore = false, items = it.items + page.items, canLoadMore = page.hasMore)
+                    if (generation != requestGeneration) return@update it
+                    val existingIds = it.items.mapTo(mutableSetOf()) { item -> item.id }
+                    it.copy(
+                        isLoadingMore = false,
+                        items = it.items + page.items.filter { item -> existingIds.add(item.id) },
+                        canLoadMore = page.hasMore,
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                if (generation == requestGeneration) {
+                    _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                }
+            } finally {
+                if (generation == requestGeneration) _state.update { it.copy(isLoadingMore = false) }
             }
         }
     }
@@ -100,7 +150,15 @@ class TrashViewModel(
         viewModelScope.launch {
             try {
                 action()
-                _state.update { it.copy(items = it.items.filterNot { item -> item.id == entryId }) }
+                invalidateListingReads()
+                _state.update {
+                    it.copy(
+                        items = it.items.filterNot { item -> item.id == entryId },
+                        selected = it.selected - entryId,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(snackbar = e.message) }
             }
@@ -108,14 +166,40 @@ class TrashViewModel(
     }
 
     fun emptyTrash() {
+        if (_state.value.isProcessing) return
         _state.update { it.copy(isProcessing = true) }
         viewModelScope.launch {
             try {
                 cloudRepository.emptyTrash()
-                _state.update { it.copy(isProcessing = false, items = emptyList()) }
+                invalidateListingReads()
+                cursorDeletedAt = null
+                cursorEntryId = ""
+                _state.update {
+                    it.copy(
+                        isProcessing = false,
+                        items = emptyList(),
+                        selected = emptySet(),
+                        canLoadMore = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(isProcessing = false, snackbar = e.message) }
+            } finally {
+                _state.update { it.copy(isProcessing = false) }
             }
+        }
+    }
+
+    private fun invalidateListingReads() {
+        requestGeneration++
+        reloadJob?.cancel()
+        reloadJob = null
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        _state.update {
+            it.copy(isLoading = false, isRefreshing = false, isLoadingMore = false)
         }
     }
 
@@ -137,6 +221,7 @@ class TrashViewModel(
     }
 
     private fun applyOutcome(outcome: BatchOutcome) {
+        if (outcome.succeeded.isNotEmpty()) invalidateListingReads()
         _state.update {
             it.copy(
                 items = it.items.filterNot { item -> item.id in outcome.succeeded },
