@@ -41,7 +41,7 @@ class SearchScreenUiTest {
         }
         compose.onNodeWithText("saved query").assertIsDisplayed()
         compose.onNodeWithTag("search-filter-VIDEOS").assertIsDisplayed().performClick().assertIsSelected()
-        compose.onNodeWithTag("search-filter-FOLDERS").performClick().assertIsSelected()
+        compose.onNodeWithTag("search-filter-FOLDERS").performScrollTo().performClick().assertIsSelected()
         compose.onNodeWithTag("search-history-clear").assertIsDisplayed().performClick()
         compose.waitUntil(timeoutMillis = 5_000) {
             history.values.isEmpty() && compose.onAllNodesWithText("История поиска пуста").fetchSemanticsNodes().isNotEmpty()
