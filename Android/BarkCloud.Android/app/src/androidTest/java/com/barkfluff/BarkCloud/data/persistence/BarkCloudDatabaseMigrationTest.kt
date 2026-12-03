@@ -248,11 +248,11 @@ class BarkCloudDatabaseMigrationTest {
 
     private fun seedV2(database: SQLiteDatabase) {
         insert(database,
-            "INSERT INTO upload_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO upload_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             arrayOf("v2-session", "MANUAL", "/staged/v2", "media-v2", "hash-v2", "retry.bin", "application/octet-stream", "DIRECTORY", "dir-v2", "album-v2", "UPLOADED_NOT_ATTACHED", "idempotency-v2", "session-v2", 4096L, "prepared-v2", 90L, 8L, "retry me", System.currentTimeMillis(), null),
         )
         insert(database,
-            "INSERT INTO upload_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO upload_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             arrayOf("v2-history", "MANUAL", null, null, null, "done.bin", null, "SYSTEM_BY_MEDIA_KIND", null, null, "COMPLETED", null, null, 0L, null, 1L, 1L, null, System.currentTimeMillis(), System.currentTimeMillis()),
         )
         insert(database,
