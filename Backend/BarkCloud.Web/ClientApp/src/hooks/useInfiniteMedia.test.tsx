@@ -13,16 +13,18 @@ vi.mock('../lib/api', async (importOriginal) => ({
 const observers: MockIntersectionObserver[] = [];
 class MockIntersectionObserver {
   callback: IntersectionObserverCallback;
-  disconnect = vi.fn();
+  active = false;
+  disconnect = vi.fn(() => { this.active = false; });
 
   constructor(callback: IntersectionObserverCallback) {
     this.callback = callback;
     observers.push(this);
   }
 
-  observe() {}
+  observe = vi.fn(() => { this.active = true; });
   unobserve() {}
   trigger(isIntersecting = true) {
+    if (!this.active) return;
     this.callback([{ isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
   }
 }
@@ -156,6 +158,25 @@ describe('useInfiniteMedia', () => {
     render(<Harness kind="video" />);
     await waitFor(() => expect(screen.getAllByTestId('ids')[screen.getAllByTestId('ids').length - 1].textContent).toContain('video-1'));
     expect(mocks.apiGet.mock.calls.some(([url]) => String(url).includes('kind=video'))).toBe(true);
+  });
+
+  it('reconnects the cached gallery sentinel after StrictMode effect replay', async () => {
+    mocks.apiGet
+      .mockResolvedValueOnce(page([item('cached-photo')], 'cached-cursor', 'cached-photo'))
+      .mockResolvedValueOnce(page([item('next-photo')]));
+    const firstView = render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('cached-photo'));
+    firstView.unmount();
+    const callCount = mocks.apiGet.mock.calls.length;
+
+    render(<React.StrictMode><Harness /></React.StrictMode>);
+    const activeObserver = [...observers].reverse().find((observer) => observer.active);
+    expect(activeObserver).toBeTruthy();
+    act(() => activeObserver!.trigger());
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(callCount + 1));
+    expect(mocks.apiGet.mock.calls[callCount][0]).toContain('cursorAt=cached-cursor');
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('cached-photo,next-photo'));
   });
 
   it('ignores an old kind response after switching galleries', async () => {

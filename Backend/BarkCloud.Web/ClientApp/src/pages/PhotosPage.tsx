@@ -40,6 +40,10 @@ export function PhotosPage() {
   const { items: photos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('photo');
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('photo', attachVersion, toast);
   const preserveVisibleItem = useMediaGalleryScroll('photo', !searchQuery && !openFileId, photos);
+  const attachVersionRef = React.useRef(attachVersion);
+  const galleryActiveRef = React.useRef(!searchQuery && !openFileId);
+  attachVersionRef.current = attachVersion;
+  galleryActiveRef.current = !searchQuery && !openFileId;
 
   React.useEffect(() => {
     if (!openFileId || resolvedOpenId.current === openFileId) return;
@@ -108,8 +112,11 @@ export function PhotosPage() {
       return;
     }
     if (lastPhotoAttachVersion === attachVersion || searchQuery || openFileId) return;
-    lastPhotoAttachVersion = attachVersion;
-    void refreshHead(preserveVisibleItem);
+    const refreshVersion = attachVersion;
+    const isCurrent = () => attachVersionRef.current === refreshVersion && galleryActiveRef.current;
+    void refreshHead(preserveVisibleItem, isCurrent).then((applied) => {
+      if (applied && isCurrent()) lastPhotoAttachVersion = refreshVersion;
+    });
   }, [attachVersion, searchQuery, openFileId, refreshHead, preserveVisibleItem]);
 
   usePageHeader(

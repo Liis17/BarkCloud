@@ -58,6 +58,7 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
   const requestControllerRef = React.useRef<AbortController | null>(null);
   const headControllerRef = React.useRef<AbortController | null>(null);
   const observerRef = React.useRef<IntersectionObserver | null>(null);
+  const sentinelNodeRef = React.useRef<HTMLDivElement | null>(null);
 
   const loadMore = React.useCallback(async (force = false, generation = generationRef.current) => {
     if (currentKindRef.current !== kind || busyRef.current || doneRef.current || (errorRef.current && !force)) return;
@@ -183,8 +184,8 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     setState((previous) => previous.kind === kind ? { ...previous, items: nextItems } : previous);
   }, [kind]);
 
-  const refreshHead = React.useCallback(async (beforeApply?: () => void) => {
-    if (currentKindRef.current !== kind) return;
+  const refreshHead = React.useCallback(async (beforeApply?: () => void, isCurrent?: () => boolean): Promise<boolean> => {
+    if (currentKindRef.current !== kind) return false;
     const generation = generationRef.current;
     headControllerRef.current?.abort();
     const controller = new AbortController();
@@ -194,13 +195,15 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
         '/api/cloud/media?kind=' + encodeURIComponent(kind) + '&limit=60',
         { signal: controller.signal },
       );
-      if (generation !== generationRef.current || kind !== currentKindRef.current || controller.signal.aborted) return;
+      if (generation !== generationRef.current || kind !== currentKindRef.current || controller.signal.aborted || isCurrent?.() === false) return false;
       const fresh = data.items || [];
-      if (fresh.length === 0) return;
+      if (fresh.length === 0) return true;
       beforeApply?.();
       prependItems(fresh);
+      return true;
     } catch {
       // A head refresh is opportunistic; page loading and its retry state are independent.
+      return false;
     } finally {
       if (headControllerRef.current === controller) headControllerRef.current = null;
     }
@@ -209,9 +212,10 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
   const loadMoreRef = React.useRef(loadMore);
   loadMoreRef.current = loadMore;
 
-  const sentinelRef = React.useCallback((node: HTMLDivElement | null) => {
+  const observeSentinel = React.useCallback(() => {
     observerRef.current?.disconnect();
     observerRef.current = null;
+    const node = sentinelNodeRef.current;
     if (!node) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries[0]?.isIntersecting) loadMoreRef.current();
@@ -220,7 +224,15 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     observerRef.current = observer;
   }, []);
 
-  React.useEffect(() => () => observerRef.current?.disconnect(), []);
+  const sentinelRef = React.useCallback((node: HTMLDivElement | null) => {
+    sentinelNodeRef.current = node;
+    observeSentinel();
+  }, [observeSentinel]);
+
+  React.useEffect(() => {
+    observeSentinel();
+    return () => observerRef.current?.disconnect();
+  }, [observeSentinel]);
 
   const updateItems = React.useCallback((update: (items: MediaItem[]) => MediaItem[]) => {
     if (currentKindRef.current !== kind) return;

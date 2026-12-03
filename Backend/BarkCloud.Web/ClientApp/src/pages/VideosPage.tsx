@@ -156,6 +156,10 @@ export function VideosPage() {
   const { items: videos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('video');
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('video', attachVersion, toast);
   const preserveVisibleItem = useMediaGalleryScroll('video', !searchQuery && !openFileId, videos);
+  const attachVersionRef = React.useRef(attachVersion);
+  const galleryActiveRef = React.useRef(!searchQuery && !openFileId);
+  attachVersionRef.current = attachVersion;
+  galleryActiveRef.current = !searchQuery && !openFileId;
 
   React.useEffect(() => {
     if (!openFileId || resolvedOpenId.current === openFileId) return;
@@ -221,8 +225,11 @@ export function VideosPage() {
       return;
     }
     if (lastVideoAttachVersion === attachVersion || searchQuery || openFileId) return;
-    lastVideoAttachVersion = attachVersion;
-    void refreshHead(preserveVisibleItem);
+    const refreshVersion = attachVersion;
+    const isCurrent = () => attachVersionRef.current === refreshVersion && galleryActiveRef.current;
+    void refreshHead(preserveVisibleItem, isCurrent).then((applied) => {
+      if (applied && isCurrent()) lastVideoAttachVersion = refreshVersion;
+    });
   }, [attachVersion, searchQuery, openFileId, refreshHead, preserveVisibleItem]);
   const stats = [
     { k: 'Всего видео', v: mediaStats ? String(mediaStats.totalCount) : '—' },
