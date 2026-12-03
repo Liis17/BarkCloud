@@ -10,6 +10,12 @@ const hit = (id: string, previewUrl = '') => ({
 });
 const jsonResponse = (body: unknown) => ({ ok: true, text: async () => JSON.stringify(body) });
 vi.mock('../text/TextSource', () => ({ default: ({ text }: { text: string }) => <pre aria-label="Содержимое файла">{text}</pre> }));
+vi.mock('../../lib/uploadQueueStore', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/uploadQueueStore')>()),
+  loadUploadTasks: vi.fn().mockResolvedValue([]),
+  saveUploadTask: vi.fn().mockResolvedValue(undefined),
+  deleteUploadTask: vi.fn().mockResolvedValue(undefined),
+}));
 
 function Location() {
   const location = useLocation();
@@ -109,6 +115,14 @@ describe('Topbar global search', () => {
 });
 
 describe('Topbar search hotkey', () => {
+  it('shows the slash shortcut and no placeholder notification control', () => {
+    const { container } = renderTopbar();
+
+    expect(container.querySelector('.kbd')?.textContent).toBe('/');
+    expect(container.querySelector('button[title="Уведомления"]')).toBeNull();
+    expect(container.querySelector('.dot-badge')).toBeNull();
+  });
+
   it('«/» переводит фокус в поиск, но не перехватывается в полях ввода', () => {
     renderTopbar();
     const input = screen.getByRole('combobox');
@@ -121,5 +135,25 @@ describe('Topbar search hotkey', () => {
     fireEvent.keyDown(document.body, { key: '.', code: 'Slash' });
     expect(document.activeElement).toBe(input);
     other.remove();
+  });
+
+  it('не перехватывает Slash под модальным слоем и не добавляет Ctrl+K', () => {
+    renderTopbar();
+    const input = screen.getByRole('combobox');
+    const previousFocus = document.body.appendChild(document.createElement('button'));
+    previousFocus.focus();
+    const modal = document.body.appendChild(document.createElement('div'));
+    modal.setAttribute('aria-modal', 'true');
+
+    fireEvent.keyDown(document.body, { key: '/', code: 'Slash' });
+    expect(document.activeElement).toBe(previousFocus);
+    modal.remove();
+
+    fireEvent.keyDown(document.body, { key: 'k', code: 'KeyK', ctrlKey: true });
+    expect(document.activeElement).toBe(previousFocus);
+    fireEvent.keyDown(document.body, { key: 'k', code: 'KeyK', metaKey: true });
+    expect(document.activeElement).toBe(previousFocus);
+    expect(document.activeElement).not.toBe(input);
+    previousFocus.remove();
   });
 });
