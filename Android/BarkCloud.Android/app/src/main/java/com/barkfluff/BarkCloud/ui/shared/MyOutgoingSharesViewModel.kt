@@ -159,7 +159,25 @@ class MyOutgoingSharesViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, appendFailed = true, listErrorRes = cloudErrorMessageRes(e, hasNetwork())) }
+                val denied = e.isAccessDeniedOrMissing()
+                if (denied) {
+                    raw = emptyList()
+                    folderRaw = emptyList()
+                    cursorSharedAt = null
+                    cursorGrantId = ""
+                }
+                _state.update {
+                    it.copy(
+                        isLoadingMore = false,
+                        appendFailed = !denied,
+                        listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                        groups = if (denied) emptyList() else it.groups,
+                        folderGroups = if (denied) emptyList() else it.folderGroups,
+                        users = if (denied) emptyMap() else it.users,
+                        canLoadMore = if (denied) false else it.canLoadMore,
+                        incompleteErrorRes = if (denied) null else it.incompleteErrorRes,
+                    )
+                }
             }
         }
     }

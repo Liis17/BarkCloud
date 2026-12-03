@@ -157,7 +157,24 @@ class SharedWithMeViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, appendFailed = true, listErrorRes = cloudErrorMessageRes(e, hasNetwork())) }
+                val denied = e.isAccessDeniedOrMissing()
+                if (denied) {
+                    cursorSharedAt = null
+                    cursorGrantId = ""
+                }
+                _state.update {
+                    it.copy(
+                        isLoadingMore = false,
+                        appendFailed = !denied,
+                        listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                        items = if (denied) emptyList() else it.items,
+                        folders = if (denied) emptyList() else it.folders,
+                        owners = if (denied) emptyMap() else it.owners,
+                        canLoadMore = if (denied) false else it.canLoadMore,
+                        pagesCompleted = if (denied) 0 else it.pagesCompleted,
+                        incompleteErrorRes = if (denied) null else it.incompleteErrorRes,
+                    )
+                }
             }
         }
     }
