@@ -16,7 +16,7 @@ import org.junit.Test
 class FilesRootViewModelTest {
     @get:Rule val main = MainDispatcherRule()
 
-    @Test fun `failed refresh preserves existing smart folders`() = runTest {
+    @Test fun `failed refresh preserves smart folders and exposes a retry`() = runTest {
         val repository = mockk<DynamicFolderRepository>()
         val folder = mockk<DynamicFolderCard>()
         coEvery { repository.listFolders() } returns listOf(folder)
@@ -29,7 +29,16 @@ class FilesRootViewModelTest {
         advanceUntilIdle()
 
         assertEquals(listOf(folder), vm.state.value.smartFolders)
-        assertEquals("offline", vm.state.value.snackbar)
+        assertNotNull(vm.state.value.smartFoldersErrorRes)
+        assertNull(vm.state.value.snackbar)
+        assertFalse(vm.state.value.isLoadingSmartFolders)
+
+        coEvery { repository.listFolders() } returns listOf(folder)
+        vm.loadSmartFolders()
+        advanceUntilIdle()
+
+        assertEquals(listOf(folder), vm.state.value.smartFolders)
+        assertNull(vm.state.value.smartFoldersErrorRes)
         assertFalse(vm.state.value.isLoadingSmartFolders)
     }
 }
