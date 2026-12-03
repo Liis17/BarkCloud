@@ -11,6 +11,9 @@ import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.TrashItem
 import com.barkfluff.BarkCloud.ui.selection.BatchOutcome
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,13 +31,15 @@ data class TrashUiState(
     val isProcessing: Boolean = false,
     val selected: Set<String> = emptySet(),
     val snackbar: String? = null,
+    val listErrorRes: Int? = null,
 ) {
-    val isEmpty: Boolean get() = !isLoading && items.isEmpty()
+    val isEmpty: Boolean get() = !isLoading && listErrorRes == null && items.isEmpty()
 }
 
 class TrashViewModel(
     private val appContext: Context,
     private val cloudRepository: CloudRepository,
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(TrashUiState())
@@ -45,6 +50,7 @@ class TrashViewModel(
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var requestGeneration = 0L
+    private var failedAppend = false
 
     fun loadIfNeeded() {
         if (_state.value.items.isEmpty() && _state.value.isLoading) reload()
@@ -61,6 +67,7 @@ class TrashViewModel(
 
     private fun startReload(force: Boolean) {
         if (!force && reloadJob?.isActive == true) return
+        failedAppend = false
         val generation = ++requestGeneration
         loadMoreJob?.cancel()
         loadMoreJob = null
@@ -74,6 +81,7 @@ class TrashViewModel(
                 isLoading = it.items.isEmpty(),
                 isLoadingMore = false,
                 snackbar = null,
+                listErrorRes = null,
             )
         }
         reloadJob = viewModelScope.launch {
@@ -95,7 +103,21 @@ class TrashViewModel(
                 throw e
             } catch (e: Exception) {
                 if (generation == requestGeneration) {
-                    _state.update { it.copy(isLoading = false, isRefreshing = false, isLoadingMore = false, snackbar = e.message) }
+                    val denied = e.isAccessDeniedOrMissing()
+                    if (denied) {
+                        cursorDeletedAt = null
+                        cursorEntryId = ""
+                    }
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isRefreshing = false,
+                            isLoadingMore = false,
+                            listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                            items = if (denied) emptyList() else it.items,
+                            canLoadMore = if (denied) false else it.canLoadMore,
+                        )
+                    }
                 }
             } finally {
                 if (generation == requestGeneration) {
@@ -107,11 +129,12 @@ class TrashViewModel(
 
     fun loadMore() {
         val s = _state.value
-        if (!s.canLoadMore || s.isLoadingMore || s.isLoading) return
+        if (!s.canLoadMore || s.isLoadingMore || s.isLoading || s.isRefreshing || s.listErrorRes != null) return
         val generation = requestGeneration
         val requestedCursorDeletedAt = cursorDeletedAt
         val requestedCursorEntryId = cursorEntryId
         _state.update { it.copy(isLoadingMore = true) }
+        failedAppend = false
         loadMoreJob = viewModelScope.launch {
             try {
                 val page = cloudRepository.listTrash(
@@ -129,18 +152,39 @@ class TrashViewModel(
                         isLoadingMore = false,
                         items = it.items + page.items.filter { item -> existingIds.add(item.id) },
                         canLoadMore = page.hasMore,
+                        listErrorRes = null,
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation == requestGeneration) {
-                    _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                    val denied = e.isAccessDeniedOrMissing()
+                    failedAppend = !denied
+                    if (denied) {
+                        cursorDeletedAt = null
+                        cursorEntryId = ""
+                    }
+                    _state.update {
+                        it.copy(
+                            isLoadingMore = false,
+                            listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                            items = if (denied) emptyList() else it.items,
+                            canLoadMore = if (denied) false else it.canLoadMore,
+                        )
+                    }
                 }
             } finally {
                 if (generation == requestGeneration) _state.update { it.copy(isLoadingMore = false) }
             }
         }
+    }
+
+    fun retry() {
+        if (failedAppend) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
     }
 
     fun restore(entryId: String) = act(entryId) { cloudRepository.restoreFromTrash(entryId) }
@@ -160,7 +204,7 @@ class TrashViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(snackbar = e.message) }
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
             }
         }
     }
@@ -185,7 +229,7 @@ class TrashViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isProcessing = false, snackbar = e.message) }
+                _state.update { it.copy(isProcessing = false, snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
             } finally {
                 _state.update { it.copy(isProcessing = false) }
             }
@@ -240,7 +284,7 @@ class TrashViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(snackbar = e.message) }
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
             } finally {
                 _state.update { it.copy(isProcessing = false) }
             }
@@ -255,7 +299,7 @@ class TrashViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return TrashViewModel(app, app.cloudRepository) as T
+                return TrashViewModel(app, app.cloudRepository) { app.networkStatus.hasNetwork } as T
             }
         }
     }

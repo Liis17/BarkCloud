@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.ui.albums
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.AlbumPage
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
+import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -15,6 +16,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import io.grpc.Status
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AlbumsViewModelTest {
@@ -43,13 +45,34 @@ class AlbumsViewModelTest {
         coEvery { repository.listAlbums(any(), any(), any()) } returns AlbumPage(listOf(album), null, "")
         val vm = AlbumsViewModel(repository)
         vm.reloadAndWait()
-        coEvery { repository.listAlbums(any(), any(), any()) } throws IllegalStateException("offline")
+        coEvery { repository.listAlbums(any(), any(), any()) } throws IllegalStateException("private detail")
 
         vm.reloadAndWait()
 
         assertEquals(listOf(album), vm.state.value.albums)
-        assertEquals("offline", vm.state.value.snackbar)
+        assertEquals(R.string.cloud_error_generic, vm.state.value.listErrorRes)
+        assertEquals(null, vm.state.value.snackbar)
         assertFalse(vm.state.value.isRefreshing)
+        assertFalse(vm.state.value.isLoading)
+    }
+
+    @Test fun `initial list error is not empty and retry reloads`() = runTest {
+        val album = mockk<AlbumCard>()
+        coEvery { repository.listAlbums(any(), any(), any()) } throws Status.UNAVAILABLE.asRuntimeException() andThen
+            AlbumPage(listOf(album), null, "")
+        val vm = AlbumsViewModel(repository, hasNetwork = { true })
+
+        vm.reloadAndWait()
+
+        assertTrue(vm.state.value.albums.isEmpty())
+        assertEquals(R.string.cloud_error_server_unavailable, vm.state.value.listErrorRes)
+        assertFalse(vm.state.value.canLoadMore)
+
+        vm.retry()
+        runCurrent()
+
+        assertEquals(listOf(album), vm.state.value.albums)
+        assertEquals(null, vm.state.value.listErrorRes)
         assertFalse(vm.state.value.isLoading)
     }
 }

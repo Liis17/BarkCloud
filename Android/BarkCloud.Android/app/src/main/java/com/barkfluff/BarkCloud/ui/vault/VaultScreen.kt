@@ -72,7 +72,7 @@ import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
 import com.barkfluff.BarkCloud.ui.components.LocalCloudMediaViewerAssetId
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.cloudMediaSharedElement
-import com.barkfluff.BarkCloud.ui.components.loadAllAlbums
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
 import com.barkfluff.BarkCloud.ui.selection.rememberSelectionSharer
@@ -212,7 +212,7 @@ fun VaultScreen(
                                         viewModel.removeSelectedFromVault()
                                     })
                                     add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
-                                        scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
+                                        scope.launch { pickAlbums = loadAllAlbumsOrShowError(app.albumRepository, app, snackbarHostState) }
                                     })
                                     add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, count), enabled = !state.busy) {
                                         showDeleteSelected = true

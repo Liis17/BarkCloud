@@ -53,6 +53,7 @@ import com.barkfluff.BarkCloud.files.data.MimeIcon
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -124,7 +125,15 @@ fun SharedFolderBrowserScreen(
                 }
             }
 
-            if (state.isLoading) {
+            if (state.listErrorRes != null) {
+                state.listErrorRes?.let { errorRes ->
+                    CloudRetryMessage(
+                        messageRes = errorRes,
+                        onRetry = viewModel::retry,
+                        modifier = Modifier.align(if (state.subdirs.isEmpty() && state.files.isEmpty()) Alignment.Center else Alignment.BottomCenter).padding(16.dp),
+                    )
+                }
+            } else if (state.isLoading) {
                 LoadingIndicator(Modifier.align(Alignment.Center))
             } else if (!state.found) {
                 Text(

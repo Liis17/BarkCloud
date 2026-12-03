@@ -1,5 +1,6 @@
 package com.barkfluff.BarkCloud.ui.components
 
+import android.content.Context
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +28,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,6 +50,8 @@ import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
 import com.barkfluff.BarkCloud.files.ui.formatChildCount
 import com.barkfluff.BarkCloud.ui.selection.toggled
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import kotlinx.coroutines.CancellationException
 
 /** Все альбомы владельца (страницами до конца списка) для выбора назначения. */
 internal suspend fun loadAllAlbums(albums: AlbumRepository): List<AlbumCard> {
@@ -58,6 +63,27 @@ internal suspend fun loadAllAlbums(albums: AlbumRepository): List<AlbumCard> {
         result.addAll(page.albums)
     }
     return result
+}
+
+internal suspend fun loadAllAlbumsOrShowError(
+    albums: AlbumRepository,
+    context: Context,
+    snackbarHostState: SnackbarHostState,
+): List<AlbumCard>? {
+    while (true) {
+        try {
+            return loadAllAlbums(albums)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val result = snackbarHostState.showSnackbar(
+                message = context.getString(cloudErrorMessageRes(error)),
+                actionLabel = context.getString(R.string.common_retry),
+                withDismissAction = true,
+            )
+            if (result != SnackbarResult.ActionPerformed) return null
+        }
+    }
 }
 
 /** Добавляет файлы в каждый альбом по очереди. */

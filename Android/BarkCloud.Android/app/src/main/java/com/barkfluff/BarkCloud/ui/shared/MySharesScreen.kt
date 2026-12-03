@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.ui.shared
 import android.content.Intent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -46,6 +47,7 @@ import com.barkfluff.BarkCloud.data.cloud.publicUrl
 import com.barkfluff.BarkCloud.files.ui.formatDate
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -91,6 +93,13 @@ fun MySharesScreen(
 
         if (state.isLoading) {
             LoadingIndicator(Modifier.align(Alignment.Center))
+        }
+        (state.listErrorRes ?: state.incompleteErrorRes)?.let { errorRes ->
+            CloudRetryMessage(
+                messageRes = errorRes,
+                onRetry = viewModel::retry,
+                modifier = Modifier.align(if (state.items.isEmpty()) Alignment.Center else Alignment.BottomCenter).padding(16.dp),
+            )
         }
         if (state.isEmpty) {
             Text(

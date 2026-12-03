@@ -77,6 +77,35 @@ class TrashViewModelTest {
     }
 
     @Test
+    fun `load more during refresh waits for the refreshed cursor`() = runTest {
+        val initial = page(item("old"), nextDeletedAt = 1, nextEntryId = "old-cursor")
+        val refreshing = CompletableDeferred<TrashPage>()
+        var requests = 0
+        coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
+            when (requests++) {
+                0 -> initial
+                1 -> refreshing.await()
+                else -> page(item("stale-append"))
+            }
+        }
+
+        val viewModel = TrashViewModel(context, repository)
+        viewModel.reload()
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        coVerify(exactly = 2) { repository.listTrash(50, any(), any()) }
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(item("fresh")))
+        runCurrent()
+        assertEquals(listOf("fresh"), viewModel.state.value.items.map { it.id })
+    }
+
+    @Test
     fun `empty trash clears pagination and a late refresh cannot restore removed records`() = runTest {
         val initial = page(item("initial"), nextDeletedAt = 1, nextEntryId = "cursor")
         val oldAppend = CompletableDeferred<TrashPage>()
@@ -147,7 +176,7 @@ class TrashViewModelTest {
         assertTrue(viewModel.state.value.canLoadMore)
         assertFalse(viewModel.state.value.isLoadingMore)
 
-        viewModel.loadMore()
+        viewModel.retry()
         runCurrent()
 
         assertEquals(listOf("cursor", "cursor"), requestedCursors)

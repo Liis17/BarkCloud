@@ -37,6 +37,7 @@ import com.barkfluff.BarkCloud.data.cloud.OutgoingRecipient
 import com.barkfluff.BarkCloud.data.cloud.OutgoingShareGroup
 import com.barkfluff.BarkCloud.files.ui.formatDate
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -90,6 +91,13 @@ fun MyOutgoingSharesScreen(
 
         if (state.isLoading) {
             LoadingIndicator(Modifier.align(Alignment.Center))
+        }
+        (state.listErrorRes ?: state.incompleteErrorRes)?.let { errorRes ->
+            CloudRetryMessage(
+                messageRes = errorRes,
+                onRetry = viewModel::retry,
+                modifier = Modifier.align(if (state.groups.isEmpty() && state.folderGroups.isEmpty()) Alignment.Center else Alignment.BottomCenter).padding(16.dp),
+            )
         }
         if (state.isEmpty) {
             Text(

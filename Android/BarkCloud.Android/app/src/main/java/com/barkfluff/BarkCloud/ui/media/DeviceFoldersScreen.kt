@@ -66,7 +66,7 @@ import com.barkfluff.BarkCloud.files.ui.formatChildCount
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
 import com.barkfluff.BarkCloud.ui.components.localPreviewModel
-import com.barkfluff.BarkCloud.ui.components.loadAllAlbums
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.gallery.DeviceMediaViewer
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
@@ -323,7 +323,7 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
                                 viewModel.uploadSelected()
                             })
                             add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
-                                scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
+                                scope.launch { pickAlbums = loadAllAlbumsOrShowError(app.albumRepository, app, snackbarHostState) }
                             })
                             add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.device_delete_count, count), enabled = !state.busy) {
                                 viewModel.prepareDelete()

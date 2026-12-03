@@ -5,6 +5,7 @@ import com.google.protobuf.MessageLite
 import io.grpc.Status
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -85,8 +86,10 @@ class CloudListingCache(
     /** Removes listing pages after a confirmed cloud mutation and fences in-flight reads. */
     suspend fun invalidate() {
         generation.incrementAndGet()
-        cacheLock.withLock {
-            withContext(Dispatchers.IO) { disk.clear() }
+        withContext(NonCancellable) {
+            cacheLock.withLock {
+                withContext(Dispatchers.IO) { disk.clear() }
+            }
         }
     }
 

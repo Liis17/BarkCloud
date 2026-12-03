@@ -78,6 +78,35 @@ class CloudBrowserViewModelTest {
     }
 
     @Test
+    fun `load more during refresh waits for the refreshed cursor`() = runTest {
+        val initial = page(file("old"), nextName = "old-next", nextEntryId = "old-cursor")
+        val refreshing = CompletableDeferred<CloudDirectoryPage>()
+        var requests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            when (requests++) {
+                0 -> initial
+                1 -> refreshing.await()
+                else -> page(file("stale-append"))
+            }
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        coVerify(exactly = 2) { repository.listDirectoryPage("", any(), any(), any()) }
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(file("fresh")))
+        runCurrent()
+        assertEquals(listOf("fresh"), viewModel.state.value.files.map { it.id })
+    }
+
+    @Test
     fun `append failure keeps the cursor and retry deduplicates by entry id`() = runTest {
         val initial = page(file("entry-1", "blob"), nextName = "first", nextEntryId = "cursor-1")
         val retryPage = page(file("entry-1", "blob"), file("entry-2", "blob"))
@@ -98,7 +127,7 @@ class CloudBrowserViewModelTest {
         assertTrue(viewModel.state.value.canLoadMore)
         assertFalse(viewModel.state.value.isLoadingMore)
 
-        viewModel.loadMore()
+        viewModel.retry()
         runCurrent()
 
         assertEquals(listOf("first" to "cursor-1", "first" to "cursor-1"), requestedCursors)

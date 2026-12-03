@@ -15,6 +15,9 @@ import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadDestination
 import com.barkfluff.BarkCloud.data.upload.UploadPhase
 import com.barkfluff.BarkCloud.net.queryFileName
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,13 +37,15 @@ data class CloudBrowserUiState(
     val files: List<CloudFileEntry> = emptyList(),
     val isUploading: Boolean = false,
     val snackbar: String? = null,
+    val listErrorRes: Int? = null,
 ) {
-    val isEmpty: Boolean get() = !isLoading && !isLoadingMore && !canLoadMore && subdirs.isEmpty() && files.isEmpty()
+    val isEmpty: Boolean get() = !isLoading && listErrorRes == null && !isLoadingMore && !canLoadMore && subdirs.isEmpty() && files.isEmpty()
 }
 
 class CloudBrowserViewModel(
     private val appContext: Context,
     private val cloudRepository: CloudRepository,
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(CloudBrowserUiState())
@@ -53,6 +58,7 @@ class CloudBrowserViewModel(
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var requestGeneration = 0L
+    private var failedAppend = false
     private val observedCompleted = mutableSetOf<String>()
 
     init {
@@ -83,6 +89,7 @@ class CloudBrowserViewModel(
 
     private fun startReload(force: Boolean) {
         if (!force && reloadJob?.isActive == true) return
+        failedAppend = false
         val generation = ++requestGeneration
         loadMoreJob?.cancel()
         loadMoreJob = null
@@ -95,13 +102,19 @@ class CloudBrowserViewModel(
                 isLoading = it.subdirs.isEmpty() && it.files.isEmpty(),
                 isLoadingMore = false,
                 snackbar = null,
+                listErrorRes = null,
             )
         }
         reloadJob = viewModelScope.launch {
             try {
                 val listing = cloudRepository.listDirectoryPage(directoryId, limit = DIRECTORY_PAGE_SIZE)
-                val crumbs = if (directoryId.isEmpty()) emptyList()
-                else runCatching { cloudRepository.path(directoryId) }.getOrDefault(emptyList())
+                val crumbs = if (directoryId.isEmpty()) emptyList() else try {
+                    cloudRepository.path(directoryId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
                 if (generation != requestGeneration) return@launch
                 cursorName = listing.nextCursorName
                 cursorEntryId = listing.nextCursorEntryId
@@ -120,7 +133,23 @@ class CloudBrowserViewModel(
                 throw e
             } catch (e: Exception) {
                 if (generation == requestGeneration) {
-                    _state.update { it.copy(isLoading = false, isLoadingMore = false, snackbar = e.message) }
+                    val denied = e.isAccessDeniedOrMissing()
+                    if (denied) {
+                        cursorName = null
+                        cursorEntryId = ""
+                    }
+                    val errorRes = cloudErrorMessageRes(e, hasNetwork())
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            isLoadingMore = false,
+                            listErrorRes = errorRes,
+                            subdirs = if (denied) emptyList() else it.subdirs,
+                            files = if (denied) emptyList() else it.files,
+                            crumbs = if (denied) emptyList() else it.crumbs,
+                            canLoadMore = if (denied) false else it.canLoadMore,
+                        )
+                    }
                 }
             } finally {
                 if (generation == requestGeneration) {
@@ -135,14 +164,22 @@ class CloudBrowserViewModel(
         reloadJob?.join()
     }
 
+    fun retry() {
+        if (failedAppend) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
+    }
+
     fun loadMore() {
         val current = _state.value
-        if (!current.canLoadMore || current.isLoading || current.isLoadingMore) return
+        if (!current.canLoadMore || current.isLoading || current.isLoadingMore || current.listErrorRes != null || reloadJob?.isActive == true) return
 
         val generation = requestGeneration
         val requestedCursorName = cursorName
         val requestedCursorEntryId = cursorEntryId
         _state.update { it.copy(isLoadingMore = true) }
+        failedAppend = false
         loadMoreJob = viewModelScope.launch {
             try {
                 val page = cloudRepository.listDirectoryPage(
@@ -162,13 +199,29 @@ class CloudBrowserViewModel(
                         files = it.files + page.files.filter { file -> existingIds.add(file.id) },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
+                        listErrorRes = null,
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation == requestGeneration) {
-                    _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                    val denied = e.isAccessDeniedOrMissing()
+                    failedAppend = !denied
+                    if (denied) {
+                        cursorName = null
+                        cursorEntryId = ""
+                    }
+                    _state.update {
+                        it.copy(
+                            isLoadingMore = false,
+                            listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                            subdirs = if (denied) emptyList() else it.subdirs,
+                            files = if (denied) emptyList() else it.files,
+                            crumbs = if (denied) emptyList() else it.crumbs,
+                            canLoadMore = if (denied) false else it.canLoadMore,
+                        )
+                    }
                 }
             } finally {
                 if (generation == requestGeneration) _state.update { it.copy(isLoadingMore = false) }
@@ -189,20 +242,31 @@ class CloudBrowserViewModel(
         _state.update { it.copy(isUploading = true) }
         viewModelScope.launch {
             var failures = 0
-            uris.forEach { uri ->
-                runCatching {
-                    (appContext as BarkCloudApplication).uploadQueue.enqueue(
-                        uri,
-                        queryFileName(appContext, uri),
-                        destination = com.barkfluff.BarkCloud.data.upload.UploadDestination.DIRECTORY,
-                        directoryId = directoryId,
-                    )
+            try {
+                uris.forEach { uri ->
+                    try {
+                        (appContext as BarkCloudApplication).uploadQueue.enqueue(
+                            uri,
+                            queryFileName(appContext, uri),
+                            destination = UploadDestination.DIRECTORY,
+                            directoryId = directoryId,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failures++
+                    }
                 }
-                    .onFailure { failures++ }
+                if (failures < uris.size) UploadScheduler.enqueue(appContext)
+                _state.update { it.copy(snackbar = if (failures == 0) UPLOAD_QUEUED else UPLOAD_PARTIAL) }
+                reload()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
+            } finally {
+                _state.update { it.copy(isUploading = false) }
             }
-            if (failures < uris.size) UploadScheduler.enqueue(appContext)
-            _state.update { it.copy(isUploading = false, snackbar = if (failures == 0) UPLOAD_QUEUED else UPLOAD_PARTIAL) }
-            reload()
         }
     }
 
@@ -214,7 +278,7 @@ class CloudBrowserViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(snackbar = e.message) }
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
             }
         }
     }
@@ -231,7 +295,7 @@ class CloudBrowserViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return CloudBrowserViewModel(app, app.cloudRepository) as T
+                return CloudBrowserViewModel(app, app.cloudRepository) { app.networkStatus.hasNetwork } as T
             }
         }
     }

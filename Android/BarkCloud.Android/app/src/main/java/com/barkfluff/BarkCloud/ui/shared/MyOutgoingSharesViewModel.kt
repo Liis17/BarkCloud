@@ -1,5 +1,6 @@
 package com.barkfluff.BarkCloud.ui.shared
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,11 @@ import com.barkfluff.BarkCloud.data.cloud.OutgoingShareGroup
 import com.barkfluff.BarkCloud.data.cloud.OutgoingShareRaw
 import com.barkfluff.BarkCloud.data.cloud.SharedRepository
 import com.barkfluff.BarkCloud.data.users.UserRepository
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
+import com.barkfluff.BarkCloud.ui.common.runCatchingNonCancellation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,11 +31,14 @@ data class MyOutgoingSharesUiState(
     val folderGroups: List<OutgoingFolderShareGroup> = emptyList(),
     val users: Map<Long, User> = emptyMap(),
     val isLoadingMore: Boolean = false,
-    val canLoadMore: Boolean = true,
+    val canLoadMore: Boolean = false,
     val isRefreshing: Boolean = false,
+    val listErrorRes: Int? = null,
+    val incompleteErrorRes: Int? = null,
+    val appendFailed: Boolean = false,
     val snackbar: String? = null,
 ) {
-    val isEmpty: Boolean get() = !isLoading && groups.isEmpty() && folderGroups.isEmpty()
+    val isEmpty: Boolean get() = !isLoading && listErrorRes == null && incompleteErrorRes == null && groups.isEmpty() && folderGroups.isEmpty()
 }
 
 /**
@@ -40,6 +49,8 @@ data class MyOutgoingSharesUiState(
 class MyOutgoingSharesViewModel(
     private val repo: SharedRepository,
     private val users: UserRepository,
+    private val context: Context? = null,
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(MyOutgoingSharesUiState())
@@ -55,13 +66,14 @@ class MyOutgoingSharesViewModel(
     }
 
     fun reload() {
-        cursorSharedAt = null
-        cursorGrantId = ""
         viewModelScope.launch {
             _state.update {
                 it.copy(
                     isRefreshing = it.groups.isNotEmpty() || it.folderGroups.isNotEmpty(),
                     isLoading = it.groups.isEmpty() && it.folderGroups.isEmpty(),
+                    listErrorRes = null,
+                    incompleteErrorRes = null,
+                    appendFailed = false,
                 )
             }
             try {
@@ -69,28 +81,54 @@ class MyOutgoingSharesViewModel(
                 raw = page.items
                 cursorSharedAt = page.nextCursorSharedAtMillis
                 cursorGrantId = page.nextCursorGrantId
-                folderRaw = runCatching { repo.listMyOutgoingFolderShares() }.getOrDefault(emptyList())
+                val foldersResult = runCatchingNonCancellation { repo.listMyOutgoingFolderShares() }
+                folderRaw = foldersResult.getOrElse { error ->
+                    if (error.isAccessDeniedOrMissing()) emptyList() else folderRaw
+                }
                 val ids = (raw.map { it.recipientUserId } + folderRaw.map { it.recipientUserId }).distinct()
-                val resolved = runCatching { users.listByIds(ids) }.getOrDefault(emptyList()).associateBy { it.id }
+                val usersResult = runCatchingNonCancellation { users.listByIds(ids) }
+                val resolved = usersResult.getOrNull()?.associateBy { it.id }
                 _state.update {
                     it.copy(
                         isLoading = false,
                         isRefreshing = false,
                         groups = regroup(raw),
                         folderGroups = regroupFolders(folderRaw),
-                        users = it.users + resolved,
+                        users = resolved?.let { fresh -> it.users + fresh }
+                            ?: if (usersResult.exceptionOrNull()?.isAccessDeniedOrMissing() == true) emptyMap() else it.users,
                         canLoadMore = page.hasMore,
+                        listErrorRes = null,
+                        incompleteErrorRes = foldersResult.exceptionOrNull()?.let { error -> cloudErrorMessageRes(error, hasNetwork()) }
+                            ?: usersResult.exceptionOrNull()?.let { error -> cloudErrorMessageRes(error, hasNetwork()) },
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoading = false, isRefreshing = false, snackbar = e.message) }
+                if (e.isAccessDeniedOrMissing()) {
+                    raw = emptyList()
+                    folderRaw = emptyList()
+                    cursorSharedAt = null
+                    cursorGrantId = ""
+                }
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        isRefreshing = false,
+                        listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                        groups = if (e.isAccessDeniedOrMissing()) emptyList() else it.groups,
+                        folderGroups = if (e.isAccessDeniedOrMissing()) emptyList() else it.folderGroups,
+                        users = if (e.isAccessDeniedOrMissing()) emptyMap() else it.users,
+                        canLoadMore = if (e.isAccessDeniedOrMissing()) false else it.canLoadMore,
+                    )
+                }
             }
         }
     }
 
     fun loadMore() {
         val s = _state.value
-        if (!s.canLoadMore || s.isLoadingMore || s.isLoading) return
+        if (!s.canLoadMore || s.isLoadingMore || s.isLoading || s.listErrorRes != null) return
         _state.update { it.copy(isLoadingMore = true) }
         viewModelScope.launch {
             try {
@@ -104,19 +142,33 @@ class MyOutgoingSharesViewModel(
                 cursorGrantId = page.nextCursorGrantId
                 val newIds = page.items.map { it.recipientUserId }.distinct()
                     .filterNot { _state.value.users.containsKey(it) }
-                val resolved = runCatching { users.listByIds(newIds) }.getOrDefault(emptyList()).associateBy { it.id }
+                val usersResult = runCatchingNonCancellation { users.listByIds(newIds) }
+                val resolved = usersResult.getOrNull()?.associateBy { it.id }
                 _state.update {
                     it.copy(
                         isLoadingMore = false,
                         groups = regroup(raw),
-                        users = it.users + resolved,
+                        users = resolved?.let { fresh -> it.users + fresh }
+                            ?: if (usersResult.exceptionOrNull()?.isAccessDeniedOrMissing() == true) emptyMap() else it.users,
                         canLoadMore = page.hasMore,
+                        appendFailed = false,
+                        listErrorRes = null,
+                        incompleteErrorRes = usersResult.exceptionOrNull()?.let { error -> cloudErrorMessageRes(error, hasNetwork()) },
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                _state.update { it.copy(isLoadingMore = false, appendFailed = true, listErrorRes = cloudErrorMessageRes(e, hasNetwork())) }
             }
         }
+    }
+
+    fun retry() {
+        if (_state.value.appendFailed) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
     }
 
     fun revoke(grantId: String) {
@@ -127,8 +179,9 @@ class MyOutgoingSharesViewModel(
             try {
                 repo.revokeUserShare(grantId)
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 raw = raw + removed
-                _state.update { it.copy(groups = regroup(raw), snackbar = e.message) }
+                _state.update { it.copy(groups = regroup(raw), snackbar = context?.let { ctx -> cloudErrorMessage(ctx, e, hasNetwork()) } ?: "Не удалось выполнить операцию") }
             }
         }
     }
@@ -141,8 +194,9 @@ class MyOutgoingSharesViewModel(
             try {
                 repo.revokeFolderUserShare(grantId)
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 folderRaw = folderRaw + removed
-                _state.update { it.copy(folderGroups = regroupFolders(folderRaw), snackbar = e.message) }
+                _state.update { it.copy(folderGroups = regroupFolders(folderRaw), snackbar = context?.let { ctx -> cloudErrorMessage(ctx, e, hasNetwork()) } ?: "Не удалось выполнить операцию") }
             }
         }
     }
@@ -176,7 +230,7 @@ class MyOutgoingSharesViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return MyOutgoingSharesViewModel(app.sharedRepository, app.userRepository) as T
+                return MyOutgoingSharesViewModel(app.sharedRepository, app.userRepository, app) { app.networkStatus.hasNetwork } as T
             }
         }
     }

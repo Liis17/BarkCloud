@@ -15,6 +15,10 @@ import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.vault.VaultItem
 import com.barkfluff.BarkCloud.data.upload.UploadPhase
 import com.barkfluff.BarkCloud.net.queryFileName
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,10 +32,12 @@ data class MediaGridUiState(
     val isLoading: Boolean = true,
     val items: List<MediaAsset> = emptyList(),
     val isLoadingMore: Boolean = false,
-    val canLoadMore: Boolean = true,
+    val canLoadMore: Boolean = false,
     val pagesCompleted: Int = 0,
     val isRefreshing: Boolean = false,
     val isUploading: Boolean = false,
+    val listErrorRes: Int? = null,
+    val appendFailed: Boolean = false,
     val snackbar: String? = null,
 )
 
@@ -73,7 +79,7 @@ class MediaGridViewModel(
     }
 
     suspend fun reloadAndWait() = mediaRequestMutex.withLock {
-        _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty()) }
+        _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty(), listErrorRes = null, appendFailed = false) }
         try {
             val page = cloudRepository.listUserMedia(kind, limit = 60)
             cursorCreatedAt = page.nextCursorCreatedAtMillis
@@ -85,13 +91,19 @@ class MediaGridViewModel(
                     items = page.items.distinctBy { asset -> asset.viewerId },
                     pagesCompleted = it.pagesCompleted + 1,
                     canLoadMore = page.hasMore,
+                    listErrorRes = null,
                 )
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             _state.update { it.copy(isLoading = false, isRefreshing = false) }
             throw e
         } catch (e: Exception) {
-            _state.update { it.copy(isLoading = false, isRefreshing = false, snackbar = e.message) }
+            val denied = e.isAccessDeniedOrMissing()
+            if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+            _state.update {
+                it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
+                    items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+            }
         }
     }
 
@@ -99,7 +111,7 @@ class MediaGridViewModel(
         viewModelScope.launch {
             mediaRequestMutex.withLock {
                 val s = _state.value
-                if (!s.canLoadMore || s.isLoadingMore || s.isLoading) return@withLock
+                if (!s.canLoadMore || s.isLoadingMore || s.isLoading || s.listErrorRes != null) return@withLock
                 _state.update { it.copy(isLoadingMore = true) }
                 try {
                     val page = cloudRepository.listUserMedia(
@@ -116,16 +128,31 @@ class MediaGridViewModel(
                             items = (it.items + page.items).distinctBy { asset -> asset.viewerId },
                             pagesCompleted = it.pagesCompleted + 1,
                             canLoadMore = page.hasMore,
+                            appendFailed = false,
+                            listErrorRes = null,
                         )
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     _state.update { it.copy(isLoadingMore = false) }
                     throw e
                 } catch (e: Exception) {
-                    _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                    val denied = e.isAccessDeniedOrMissing()
+                    if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+                    _state.update {
+                        it.copy(isLoadingMore = false, appendFailed = !denied,
+                            listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
+                            items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                    }
                 }
             }
         }
+    }
+
+    fun retry() {
+        if (_state.value.appendFailed) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
     }
 
     fun upload(uris: List<Uri>) {
@@ -133,27 +160,50 @@ class MediaGridViewModel(
         _state.update { it.copy(isUploading = true) }
         viewModelScope.launch {
             var failures = 0
-            uris.forEach { uri ->
-                runCatching {
+            var failure: Throwable? = null
+            try {
+                uris.forEach { uri ->
+                    try {
                     (appContext as BarkCloudApplication).uploadQueue.enqueue(
                         uri,
                         queryFileName(appContext, uri),
                         source = com.barkfluff.BarkCloud.data.upload.UploadSource.MANUAL,
                     )
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        failures++
+                        failure = error
+                    }
                 }
-                    .onFailure { failures++ }
+                if (failures < uris.size) UploadScheduler.enqueue(appContext)
+                _state.update {
+                    it.copy(isUploading = false, snackbar = when {
+                        failures == 0 -> UPLOAD_QUEUED
+                        failures < uris.size -> UPLOAD_PARTIAL
+                        else -> failure?.let { e -> cloudErrorMessage(appContext, e, (appContext as BarkCloudApplication).networkStatus.hasNetwork) }
+                            ?: (appContext as BarkCloudApplication).getString(com.barkfluff.BarkCloud.R.string.cloud_error_generic)
+                    })
+                }
+                reload()
+            } catch (error: CancellationException) {
+                throw error
+            } finally {
+                _state.update { it.copy(isUploading = false) }
             }
-            if (failures < uris.size) UploadScheduler.enqueue(appContext)
-            _state.update { it.copy(isUploading = false, snackbar = if (failures == 0) UPLOAD_QUEUED else UPLOAD_PARTIAL) }
-            reload()
         }
     }
 
     fun addFavorite(fileId: String) {
         viewModelScope.launch {
-            runCatching { cloudRepository.addFavorite(fileId) }
-                .onSuccess { _state.update { it.copy(snackbar = FAVORITE_ADDED) } }
-                .onFailure { e -> _state.update { it.copy(snackbar = e.message) } }
+            try {
+                cloudRepository.addFavorite(fileId)
+                _state.update { it.copy(snackbar = FAVORITE_ADDED) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, (appContext as BarkCloudApplication).networkStatus.hasNetwork)) }
+            }
         }
     }
 

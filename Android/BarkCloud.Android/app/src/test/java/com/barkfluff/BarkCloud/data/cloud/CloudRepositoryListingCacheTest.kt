@@ -14,6 +14,8 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import okio.Path.Companion.toOkioPath
 import org.junit.Assert.assertEquals
@@ -69,6 +71,33 @@ class CloudRepositoryListingCacheTest {
             fixture.setOnline(false)
             val reopened = fixture.reopen()
 
+            val error = runCatching { reopened.listTrash() }.exceptionOrNull()
+
+            assertNotNull(error)
+            assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(error).code)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun `confirmed restore clears persisted pages when caller is cancelled`() = runTest {
+        val fixture = repository()
+        try {
+            coEvery { fixture.stub.listTrash(any(), any()) } returns
+                ListTrashResponse.newBuilder().setNextCursorEntryId("cached").build()
+            fixture.repository.listTrash()
+
+            lateinit var mutation: Job
+            coEvery { fixture.stub.restoreFromTrash(any(), any()) } coAnswers {
+                mutation.cancel()
+                CloudEmpty.getDefaultInstance()
+            }
+            mutation = launch { fixture.repository.restoreFromTrash("entry") }
+            mutation.join()
+
+            fixture.setOnline(false)
+            val reopened = fixture.reopen()
             val error = runCatching { reopened.listTrash() }.exceptionOrNull()
 
             assertNotNull(error)

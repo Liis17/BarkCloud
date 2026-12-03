@@ -232,6 +232,17 @@
     <string name="common_done">Готово</string>
     <string name="common_error_generic">Что-то пошло не так</string>
     <string name="common_retry">Повторить</string>
+    <string name="cloud_error_no_network">Нет подключения к сети</string>
+    <string name="cloud_error_server_unavailable">Сервер временно недоступен</string>
+    <string name="cloud_error_timeout">Сервер не ответил вовремя</string>
+    <string name="cloud_error_access_denied">Нет доступа к этому объекту в облаке</string>
+    <string name="cloud_error_not_found">Объект не найден или уже удалён</string>
+    <string name="cloud_error_session">Сессия истекла. Войдите снова</string>
+    <string name="cloud_error_quota">Недостаточно места в хранилище</string>
+    <string name="cloud_error_server_limit">Сервер отклонил запрос из-за ограничения</string>
+    <string name="cloud_error_conflict">Объект изменился или конфликтует с другим</string>
+    <string name="cloud_error_invalid">Не удалось выполнить запрос с такими данными</string>
+    <string name="cloud_error_generic">Не удалось выполнить операцию</string>
 
     <!-- Share target -->
     <string name="share_no_files">Нет файлов для загрузки</string>
