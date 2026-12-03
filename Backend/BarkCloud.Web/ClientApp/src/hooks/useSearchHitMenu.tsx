@@ -18,6 +18,7 @@ interface UseSearchHitMenuArgs {
   onRenamed: (hit: SearchHit, title: string) => void;
   onRemoved: (hit: SearchHit) => void;
   onPatched: (hit: SearchHit, patch: Partial<SearchHit>) => void;
+  onSearchMetadataSaved?: (hit: SearchHit, saved: { alias: string; tags: string[]; rating: number }) => void;
 }
 
 interface PendingConfirm {
@@ -33,7 +34,7 @@ function isOwnedFileHit(hit: SearchHit): boolean {
 }
 
 /** ПКМ-меню результатов поиска. Файлы/медиа — через useMediaActions, остальные типы — своё меню. */
-export function useSearchHitMenu({ toast, onOpen, onRenamed, onRemoved, onPatched }: UseSearchHitMenuArgs) {
+export function useSearchHitMenu({ toast, onOpen, onRenamed, onRemoved, onPatched, onSearchMetadataSaved }: UseSearchHitMenuArgs) {
   const [menu, setMenu] = React.useState<{ x: number; y: number; hit: SearchHit } | null>(null);
   const [rename, setRename] = React.useState<SearchHit | null>(null);
   const [confirm, setConfirm] = React.useState<PendingConfirm | null>(null);
@@ -60,6 +61,7 @@ export function useSearchHitMenu({ toast, onOpen, onRenamed, onRemoved, onPatche
     onOpen: () => mediaHit.current && onOpen(mediaHit.current),
     onRenamed: (_m, name) => mediaHit.current && onRenamed(mediaHit.current, name),
     onRemoved: () => mediaHit.current && onRemoved(mediaHit.current),
+    onSearchMetadataSaved: (_media, saved) => mediaHit.current && onSearchMetadataSaved?.(mediaHit.current, saved),
   });
 
   function openMenu(e: React.MouseEvent, hit: SearchHit) {

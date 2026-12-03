@@ -70,13 +70,38 @@ public static class SearchEndpoints
         });
         var api = app.MapGroup("/api/search");
 
+        api.MapGet("/filters", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files) =>
+        {
+            var user = await auth.AuthenticateAsync(http);
+            if (user is null)
+                return Results.Json(new { error = "Не авторизован" }, Json, statusCode: 401);
+            try
+            {
+                var result = await files.GetSearchFilterOptionsAsync(new Empty(), BrowserContext.UserToken(user.AccessToken),
+                    deadline: DateTime.UtcNow.AddSeconds(5), cancellationToken: http.RequestAborted);
+                return Results.Json(new
+                {
+                    tags = result.Tags.Select(tag => new { id = tag.Id, name = tag.Name, color = tag.Color, fileCount = tag.FileCount })
+                }, Json);
+            }
+            catch (RpcException ex) when (ex.StatusCode == StatusCode.Unauthenticated)
+            {
+                return Results.Unauthorized();
+            }
+            catch (RpcException ex)
+            {
+                return Results.Json(new { error = "Фильтры поиска временно недоступны" }, Json,
+                    statusCode: ex.StatusCode == StatusCode.Unimplemented ? 503 : 502);
+            }
+        });
+
         api.MapGet("/suggest", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files, TorrentApi.TorrentApiClient torrents,
             FeatureConfigurationGateway features, string? q) =>
-            await Search(http, auth, files, torrents, features, q, null, null, suggestion: true));
+            await Search(http, auth, files, torrents, features, q, null, null, null, null, suggestion: true));
 
         api.MapGet("", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files, TorrentApi.TorrentApiClient torrents,
-            FeatureConfigurationGateway features, string? q, string? section, string? cursor) =>
-            await Search(http, auth, files, torrents, features, q, section, cursor, suggestion: false));
+            FeatureConfigurationGateway features, string? q, string? section, string? cursor, string[]? tag, int? rating) =>
+            await Search(http, auth, files, torrents, features, q, section, cursor, tag, rating, suggestion: false));
 
         api.MapGet("/hit", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files, TorrentApi.TorrentApiClient torrents,
             FeatureConfigurationGateway features, string? kind, string? id) =>
@@ -116,6 +141,32 @@ public static class SearchEndpoints
         });
 
         var filesApi = app.MapGroup("/api/files");
+        filesApi.MapGet("/{fileId}/search-metadata", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files, string fileId) =>
+        {
+            var user = await auth.AuthenticateAsync(http);
+            if (user is null)
+                return Results.Json(new { error = "Не авторизован" }, Json, statusCode: 401);
+            if (!Guid.TryParse(fileId, out _))
+                return Results.Json(new { error = "Некорректный id файла" }, Json, statusCode: 400);
+            try
+            {
+                var result = await files.GetFileSearchMetadataAsync(new GetFileSearchMetadataRequest { FileId = fileId },
+                    BrowserContext.UserToken(user.AccessToken), deadline: DateTime.UtcNow.AddSeconds(5), cancellationToken: http.RequestAborted);
+                return Results.Json(new { alias = result.Alias, tags = result.Tags.ToArray(), rating = result.Rating }, Json);
+            }
+            catch (RpcException ex) when (ex.StatusCode is StatusCode.NotFound or StatusCode.PermissionDenied)
+            {
+                return Results.NotFound();
+            }
+            catch (RpcException ex) when (ex.StatusCode == StatusCode.InvalidArgument)
+            {
+                return Results.BadRequest(new { error = ex.Status.Detail });
+            }
+            catch (RpcException ex)
+            {
+                return Results.Json(new { error = ex.Status.Detail }, Json, statusCode: 502);
+            }
+        });
         filesApi.MapPut("/{fileId}/search-metadata", async (HttpContext http, AuthGateway auth, SearchApi.SearchApiClient files,
             string fileId, SearchMetadataBody body) =>
         {
@@ -129,9 +180,11 @@ public static class SearchEndpoints
             {
                 var req = new ReplaceFileSearchMetadataRequest { FileId = fileId, Alias = body.Alias ?? string.Empty };
                 req.Tags.AddRange(body.Tags ?? Array.Empty<string>());
+                if (body.Rating.HasValue)
+                    req.Rating = body.Rating.Value;
                 var result = await files.ReplaceFileSearchMetadataAsync(req, BrowserContext.UserToken(user.AccessToken),
                     deadline: DateTime.UtcNow.AddSeconds(5), cancellationToken: http.RequestAborted);
-                return Results.Json(new { alias = result.Alias, tags = result.Tags.ToArray() }, Json);
+                return Results.Json(new { alias = result.Alias, tags = result.Tags.ToArray(), rating = result.Rating }, Json);
             }
             catch (RpcException ex) when (ex.StatusCode is StatusCode.InvalidArgument or StatusCode.FailedPrecondition)
             {
@@ -169,6 +222,8 @@ public static class SearchEndpoints
         string? rawQuery,
         string? rawSection,
         string? cursor,
+        string[]? rawTags,
+        int? rating,
         bool suggestion)
     {
         var user = await auth.AuthenticateAsync(http);
@@ -178,7 +233,8 @@ public static class SearchEndpoints
         var query = (rawQuery ?? string.Empty).Trim();
         if (query.Length > 200)
             return Results.Json(new { error = "Поисковый запрос не длиннее 200 символов" }, Json, statusCode: 400);
-        if (query.Length < 2)
+        var filterActive = !suggestion && (rawTags is { Length: > 0 } || rating.HasValue);
+        if (query.Length < 2 && !(filterActive && query.Length == 0))
             return Results.Json(new { query, sections = Array.Empty<object>() }, Json);
 
         var token = BrowserContext.UserToken(user.AccessToken);
@@ -191,7 +247,16 @@ public static class SearchEndpoints
             section = parsed;
         }
 
+        if (filterActive && (onlyTorrents || section.HasValue && !IsFileFilterSection(section.Value)))
+            return Results.Json(new { query, sections = Array.Empty<object>() }, Json);
+
         var filesRequest = new SearchRequest { Query = query };
+        if (filterActive)
+        {
+            filesRequest.TagIds.AddRange(rawTags ?? Array.Empty<string>());
+            if (rating.HasValue)
+                filesRequest.Rating = rating.Value;
+        }
         if (!onlyTorrents)
         {
             if (section.HasValue)
@@ -205,7 +270,7 @@ public static class SearchEndpoints
             }
             else
             {
-                foreach (var pair in Sections)
+                foreach (var pair in Sections.Where(pair => !filterActive || IsFileFilterSection(pair.Value)))
                     filesRequest.Pages.Add(new SearchSectionPage
                     {
                         Section = pair.Value,
@@ -216,7 +281,7 @@ public static class SearchEndpoints
 
         // Выключенные торренты не попадают в выдачу: раздела нет, а не «недоступен».
         // Флаг читаем параллельно с поиском Files.
-        var torrentEnabledTask = section is null || onlyTorrents
+        var torrentEnabledTask = !filterActive && (section is null || onlyTorrents)
             ? features.TorrentEnabledAsync(http.RequestAborted)
             : Task.FromResult(false);
         var deadline = DateTime.UtcNow.AddSeconds(suggestion ? 2 : 5);
@@ -246,6 +311,9 @@ public static class SearchEndpoints
         {
             return Results.Json(new { error = ex.Status.Detail }, Json, statusCode: 502);
         }
+
+        if (filterActive && !filesResponse.FiltersApplied)
+            return Results.Json(new { error = "Фильтры поиска не поддерживаются текущей версией Files" }, Json, statusCode: 503);
 
         SearchTorrentsResponse? torrentsResponse = null;
         var torrentUnavailable = false;
@@ -282,6 +350,9 @@ public static class SearchEndpoints
         }
         return Results.Json(new { query, sections }, Json);
     }
+
+    private static bool IsFileFilterSection(SearchSection section) =>
+        section is SearchSection.Photos or SearchSection.Videos or SearchSection.Files or SearchSection.Tracks;
 
     private static bool IsGrid(SearchSection section) => section is SearchSection.Photos or SearchSection.Videos or SearchSection.Albums or SearchSection.Playlists;
 
@@ -375,5 +446,5 @@ public static class SearchEndpoints
         progress = torrent.Progress,
     };
 
-    private sealed record SearchMetadataBody(string? Alias, string[]? Tags);
+    private sealed record SearchMetadataBody(string? Alias, string[]? Tags, int? Rating);
 }

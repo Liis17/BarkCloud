@@ -4,6 +4,21 @@
 /* ─────────── Единый поиск ─────────── */
 .search-page { padding-bottom: 48px; }
 .search-page-summary { color: var(--md-on-surface-variant); margin-bottom: 26px; }
+.search-filter-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin: -4px 0 22px; padding: 10px 12px; border-radius: var(--r-lg); background: var(--md-surface-container-low); }
+.search-filter-tags, .search-filter-rating { min-width: 0; display: flex; align-items: center; gap: 7px; }
+.search-filter-tags { flex: 1 1 360px; overflow-x: auto; padding: 2px 1px 5px; scrollbar-width: thin; }
+.search-filter-rating { flex: 0 0 auto; }
+.search-filter-label { flex: 0 0 auto; color: var(--md-on-surface-variant); font-size: 12px; font-weight: 500; }
+.search-filter-tag { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto; min-height: 34px; max-width: 210px; padding: 5px 9px; border: 1px solid color-mix(in srgb, var(--tag-color, var(--md-primary)) 42%, var(--md-outline-variant)); border-radius: var(--r-full); background: color-mix(in srgb, var(--tag-color, var(--md-primary)) 9%, var(--md-surface-container-lowest)); color: var(--md-on-surface); font: inherit; font-size: 12px; cursor: pointer; }
+.search-filter-tag.active { border-color: var(--tag-color, var(--md-primary)); background: color-mix(in srgb, var(--tag-color, var(--md-primary)) 19%, var(--md-surface-container-lowest)); }
+.search-filter-tag .tag-dot { width: 8px; height: 8px; }
+.search-filter-count { color: var(--md-on-surface-variant); font-size: 11px; font-variant-numeric: tabular-nums; }
+.search-filter-star { width: 30px; height: 30px; border: 0; border-radius: 50%; background: transparent; color: var(--md-outline); font-size: 21px; line-height: 1; cursor: pointer; }
+.search-filter-star:hover, .search-filter-star:focus-visible { background: var(--md-secondary-container); }
+.search-filter-star.active { color: #A66A00; }
+.search-filter-status { flex: 0 0 auto; color: var(--md-on-surface-variant); font-size: 12px; }
+.search-filter-error { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; color: var(--md-error); font-size: 12px; }
+.search-filter-clear { flex: 0 0 auto; min-height: 32px; }
 .search-section-filter { margin: -12px 0 26px; }
 .search-section { margin-bottom: 42px; }
 .search-section-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
@@ -41,6 +56,12 @@
 .prop-search-meta { margin-top: 24px; padding: 20px; border-radius: var(--r-lg); background: var(--md-surface-container-low); }
 .prop-search-help { margin: 6px 16px 0; color: var(--md-on-surface-variant); font-size: 12px; }
 .prop-tag-list { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.prop-rating-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; }
+.prop-rating { display: flex; align-items: center; gap: 2px; }
+.prop-rating-star { width: 36px; height: 36px; border: 0; border-radius: 50%; background: transparent; color: var(--md-outline); font-size: 27px; line-height: 1; cursor: pointer; }
+.prop-rating-star.selected { color: #A66A00; }
+.prop-rating-star:hover, .prop-rating-star:focus-visible { background: var(--md-secondary-container); }
+.prop-rating-star:disabled { opacity: .45; cursor: default; }
 .tag-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 32px; padding: 5px 12px; border: 1px solid color-mix(in srgb, var(--tag-color, var(--md-primary)) 45%, var(--md-outline-variant)); border-radius: 8px; background: color-mix(in srgb, var(--tag-color, var(--md-primary)) 12%, var(--md-surface-container-low)); color: var(--md-on-surface); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 .tag-dot { flex: 0 0 auto; width: 10px; height: 10px; border-radius: 50%; background: var(--tag-color, var(--md-primary)); }
 .tag-chip > button { display: grid; place-items: center; flex: 0 0 auto; width: 24px; height: 24px; margin: -2px -6px -2px 0; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; }
