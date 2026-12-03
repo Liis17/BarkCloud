@@ -40,7 +40,7 @@ See also: [[Backend/FilesCloud]] · [[Backend/ResumableUpload]] · [[Backend/Ori
 | `DynamicFolderApi` | Динамические папки — [[Backend/DynamicFolders]] |
 | `AlbumApi` | `CreateAlbum`, `UpdateAlbum`, `DeleteAlbum`, `AddItemsToAlbum`, `RemoveItemsFromAlbum`, `ListAlbums`, `ListAlbumItems`; фото- и видеоальбомы, один блоб может входить в несколько альбомов |
 | `MusicApi` | Треки и URL проигрывания, CRUD плейлистов, состав/порядок треков, публичные ссылки и пользовательские гранты |
-| `SearchApi` | `Search`, `ResolveHit`, `GetFileSearchMetadata`, `ReplaceFileSearchMetadata`; разделённые секции поиска; `ListUserTags`, `SaveUserTag`, `DeleteUserTag` — личный каталог тегов |
+| `SearchApi` | `Search`, `ResolveHit`, `GetFileSearchMetadata`, `ReplaceFileSearchMetadata`; разделённые секции поиска; `ListUserTags`, `GetSearchFilterOptions`, `SaveUserTag`, `DeleteUserTag` — личный каталог тегов и счётчики фильтров |
 | `FilesServerApi` | Межсервисные данные файла, загрузка аватара, `ResolveShare`/`ResolveFolderShare`/`ResolveAlbumShare`/`ResolveMusicPlaylistShare` и барьер миграции S3 |
 
 Для клиентского сценария сессий см. [[Backend/ResumableUpload]] и [[Api/FilesClientGuide]]. Контракты объявлены в `Shared/BarkCloud.Proto/files_api.proto`.
@@ -62,6 +62,10 @@ See also: [[Backend/FilesCloud]] · [[Backend/ResumableUpload]] · [[Backend/Ori
 ### Поиск
 
 `Services/UnifiedSearchService.Tags.cs` управляет личным каталогом `Domain/UserTag.cs` (`FilesContext.UserTags`): UUID, владелец, имя, нормализованное имя и цвет `#RRGGBB`. Названия уникальны внутри владельца после NFKC, схлопывания пробелов и lowercase; максимум 50 символов. `SaveUserTag` с пустым id создаёт тег, с id меняет название/цвет и обновляет строковые назначения `FileTags` в той же транзакции. `DeleteUserTag` удаляет каталог и назначения владельца; алиасы сохраняются. Изменения каталога и `ReplaceFileSearchMetadata` сериализуются транзакционным PostgreSQL advisory lock на владельца. Строковый API назначений сохранён: неизвестные имена создают записи каталога с цветом `#6750A4`, известные используют каталоговое написание; снятие последнего назначения не удаляет каталог. `UserDeletedConsumer` очищает и каталог. Миграция `20261025201354_AddUserTags` заполняет его существующими тегами, сохраняя назначения.
+
+`FileRating` хранит личную оценку оригинала по ключу `(OwnerId, FileId)`; отсутствие строки означает отсутствие оценки, допустимы значения 1–5. Все записи одного оригинала владельца используют одну оценку, а оценка другого владельца независима. Корзина сохраняет её для восстановления; окончательное удаление последней записи владельца и удаление аккаунта очищают оценку. `ReplaceFileSearchMetadata` объединяет алиас, назначения и рейтинг в транзакции; отсутствие optional `rating` сохраняет прежнюю оценку, `0` сбрасывает её. Сохранение берёт блокировку дерева до проверки актуального владения, как и окончательная очистка корзины.
+
+`SearchApi.GetSearchFilterOptions` возвращает теги владельца с `COUNT(DISTINCT FileId)` по готовым оригиналам, доступным обычному поиску: корзина и `EffectiveHideFromSearch` исключены. Теги сортируются по популярности, затем по нормализованному имени и UUID; нулевые счётчики остаются в конце. `SearchApi.Search` принимает до 20 уникальных UUID тегов и рейтинг 1–5: все выбранные теги, рейтинг и текст поиска применяются вместе до сортировки и курсора. Фильтр ограничивает выдачу разделами фото, видео, файлов и треков; пустой текст допустим, если выбран хотя бы один фильтр.
 
 Совместимость строкового API означает, что сохранение устаревшего набора тегов (например, из окна свойств, открытого до переименования или удаления в другой вкладке) может заново создать прежнее имя с цветом по умолчанию. Идентичность назначения определяется строковым именем, а не UUID каталога. Коллизия с существующим назначением при переименовании возвращает `AlreadyExists` без частичного обновления.
 

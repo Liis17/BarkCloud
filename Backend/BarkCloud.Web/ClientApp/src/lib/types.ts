@@ -173,6 +173,8 @@ export interface FileInfo extends CardFile {
   metadata?: FileMetadata | null;
   searchAlias?: string;
   tags?: string[];
+  rating?: number;
+  searchMetadataAvailable?: boolean;
 }
 
 /** Событие истории файла (GET /api/files/activity). */

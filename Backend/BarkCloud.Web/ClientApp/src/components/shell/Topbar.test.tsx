@@ -22,8 +22,8 @@ function Location() {
   return <output data-testid="location">{location.pathname}{location.search}</output>;
 }
 
-function renderTopbar() {
-  return render(<UploadManagerProvider><MemoryRouter initialEntries={['/photos']}><Topbar title="Фото" /><Location /></MemoryRouter></UploadManagerProvider>);
+function renderTopbar(entry = "/photos") {
+  return render(<UploadManagerProvider><MemoryRouter initialEntries={[entry]}><Topbar title="Фото" /><Location /></MemoryRouter></UploadManagerProvider>);
 }
 
 afterEach(() => {
@@ -32,6 +32,18 @@ afterEach(() => {
 });
 
 describe('Topbar global search', () => {
+  it('сохраняет теги и рейтинг при вводе текста в поиске', () => {
+    renderTopbar('/search?tag=first&tag=second&rating=3&section=files');
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'отчёт' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const url = new URL(screen.getByTestId('location').textContent!, 'https://example.test');
+    expect(url.searchParams.getAll('tag')).toEqual(['first', 'second']);
+    expect(url.searchParams.get('rating')).toBe('3');
+    expect(url.searchParams.get('q')).toBe('отчёт');
+    expect(url.searchParams.has('section')).toBe(false);
+  });
+
   it('не дублирует логотип из боковой панели', () => {
     const { container } = renderTopbar();
     expect(container.querySelector('.tb-logo')).toBeNull();

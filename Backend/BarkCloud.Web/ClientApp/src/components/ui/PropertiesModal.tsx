@@ -10,10 +10,11 @@ interface PropertiesModalProps {
   fileId: string;
   fallback?: Partial<MediaItem> & Partial<CardFile>;
   onClose?: () => void;
+  onSearchMetadataSaved?: (saved: { alias: string; tags: string[]; rating: number }) => void;
 }
 
 /** Свойства файла — отдельный запрос GetFileData (/api/files/info), пока грузит — данные из карточки. */
-export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalProps) {
+export function PropertiesModal({ fileId, fallback, onClose, onSearchMetadataSaved }: PropertiesModalProps) {
   const [info, setInfo] = React.useState<FileInfo | null>(null);
   const [activity, setActivity] = React.useState<FileActivity[] | null>(null);
   const [activityErr, setActivityErr] = React.useState<string | null>(null);
@@ -85,7 +86,12 @@ export function PropertiesModal({ fileId, fallback, onClose }: PropertiesModalPr
           fileId={fileId}
           initialAlias={info.searchAlias || ''}
           initialTags={info.tags || []}
-          onSaved={(saved) => setInfo((current) => current ? { ...current, searchAlias: saved.alias, tags: saved.tags } : current)}
+          initialRating={info.rating || 0}
+          metadataLoaded={info.searchMetadataAvailable !== false}
+          onSaved={(saved) => {
+            setInfo((current) => current ? { ...current, searchAlias: saved.alias, tags: saved.tags, rating: saved.rating } : current);
+            onSearchMetadataSaved?.(saved);
+          }}
         />
       )}
 

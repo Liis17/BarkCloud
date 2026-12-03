@@ -78,7 +78,17 @@ export function Topbar({ kicker, title, actions }: PageHeader) {
   }, [query, open]);
 
   function openAll() {
-    if (query.length >= 2) navigate('/search?q=' + encodeURIComponent(query));
+    if (query.length >= 2) {
+      const next = new URLSearchParams();
+      if (location.pathname === '/search') {
+        const current = new URLSearchParams(location.search);
+        current.getAll('tag').forEach((id) => next.append('tag', id));
+        const rating = current.get('rating');
+        if (rating) next.set('rating', rating);
+      }
+      next.set('q', query);
+      navigate('/search?' + next.toString());
+    }
     setOpen(false);
   }
 

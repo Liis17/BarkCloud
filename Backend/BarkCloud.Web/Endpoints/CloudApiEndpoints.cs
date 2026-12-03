@@ -1482,6 +1482,7 @@ public static class CloudApiEndpoints
 
                 object? metadataJson = null;
                 FileSearchMetadata? searchMetadata = null;
+                var searchMetadataLoaded = false;
                 try
                 {
                     var metaResp = await filesUser.GetFileMetadataAsync(
@@ -1501,6 +1502,7 @@ public static class CloudApiEndpoints
                         new GetFileSearchMetadataRequest { FileId = id },
                         BrowserContext.UserToken(user.AccessToken), deadline: DateTime.UtcNow.AddSeconds(5),
                         cancellationToken: http.RequestAborted);
+                    searchMetadataLoaded = true;
                 }
                 catch (RpcException)
                 {
@@ -1533,7 +1535,9 @@ public static class CloudApiEndpoints
                     uploadDeviceName = f.UploadDeviceName,
                     metadata = metadataJson,
                     searchAlias = searchMetadata?.Alias ?? string.Empty,
-                    tags = searchMetadata?.Tags.ToArray() ?? Array.Empty<string>()
+                    tags = searchMetadata?.Tags.ToArray() ?? Array.Empty<string>(),
+                    rating = searchMetadata?.Rating ?? 0,
+                    searchMetadataAvailable = searchMetadataLoaded
                 }, Json);
             }
             catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)

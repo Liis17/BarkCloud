@@ -76,6 +76,7 @@ public class FilesContext : DbContext
 
     public DbSet<FileTag> FileTags { get; set; }
     public DbSet<UserTag> UserTags { get; set; }
+    public DbSet<FileRating> FileRatings { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -376,6 +377,15 @@ public class FilesContext : DbContext
             b.Property(x => x.Value).HasMaxLength(50);
             b.Property(x => x.NormalizedValue).HasMaxLength(50);
             b.HasIndex(x => new { x.OwnerId, x.NormalizedValue });
+            b.HasOne<UploadFile>().WithMany().HasForeignKey(x => x.FileId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<FileRating>(b =>
+        {
+            b.HasKey(x => new { x.OwnerId, x.FileId });
+            b.HasIndex(x => new { x.OwnerId, x.Value, x.FileId });
+            b.ToTable("FileRatings", table => table.HasCheckConstraint(
+                "CK_FileRatings_Value", "\"Value\" >= 1 AND \"Value\" <= 5"));
             b.HasOne<UploadFile>().WithMany().HasForeignKey(x => x.FileId).OnDelete(DeleteBehavior.Cascade);
         });
     }
