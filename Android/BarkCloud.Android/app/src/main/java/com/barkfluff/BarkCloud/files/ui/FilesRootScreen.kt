@@ -67,6 +67,7 @@ import com.barkfluff.BarkCloud.data.cloud.DynamicFolderCard
 import com.barkfluff.BarkCloud.files.data.StoragePermission
 import com.barkfluff.BarkCloud.ui.smartfolders.SmartFolderFormDialog
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -192,6 +193,11 @@ fun FilesRootScreen(
                             Icon(Icons.Outlined.Add, contentDescription = null)
                             Text(stringResource(R.string.smart_folder_new), modifier = Modifier.padding(start = 6.dp))
                         }
+                    }
+                }
+                state.smartFoldersErrorRes?.let { errorRes ->
+                    item(key = "smart-folders-error") {
+                        CloudRetryMessage(errorRes, viewModel::loadSmartFolders, Modifier.fillMaxWidth().padding(vertical = 8.dp))
                     }
                 }
                 items(state.smartFolders, key = { it.id }) { folder ->

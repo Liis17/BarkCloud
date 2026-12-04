@@ -109,8 +109,9 @@ import com.barkfluff.BarkCloud.data.gallery.DeviceDeletePlan
 import com.barkfluff.BarkCloud.data.gallery.DeviceMedia
 import com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
-import com.barkfluff.BarkCloud.ui.components.loadAllAlbums
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.CloudMediaTransitionLayout
 import com.barkfluff.BarkCloud.ui.components.RefreshContentSurface
@@ -199,6 +200,7 @@ fun GalleryScreen(
     var deleteDialogOpen by remember { mutableStateOf(false) }
     var deviceConfirm by remember { mutableStateOf<DeviceDeleteConfirm?>(null) }
     var albumPick by remember { mutableStateOf<List<AlbumCard>?>(null) }
+    var loadingAlbums by remember { mutableStateOf(false) }
     var pendingDelete by rememberSaveable(stateSaver = pendingPhotoDeleteSaver) {
         mutableStateOf<PendingPhotoDelete?>(null)
     }
@@ -566,7 +568,19 @@ fun GalleryScreen(
                             }
                         }
                     }
-                    if (timeline.isEmpty() && !cloudPhotos.isLoading && !cloudVideos.isLoading) {
+                    cloudPhotos.listErrorRes?.let { errorRes ->
+                        item(key = "cloud-photos-error", span = { GridItemSpan(maxLineSpan) }) {
+                            CloudRetryMessage(errorRes, photos::retry, Modifier.fillMaxWidth().padding(8.dp))
+                        }
+                    }
+                    cloudVideos.listErrorRes?.let { errorRes ->
+                        item(key = "cloud-videos-error", span = { GridItemSpan(maxLineSpan) }) {
+                            CloudRetryMessage(errorRes, videos::retry, Modifier.fillMaxWidth().padding(8.dp))
+                        }
+                    }
+                    if (timeline.isEmpty() && !cloudPhotos.isLoading && !cloudVideos.isLoading &&
+                        cloudPhotos.listErrorRes == null && cloudVideos.listErrorRes == null
+                    ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
                         }
@@ -588,9 +602,10 @@ fun GalleryScreen(
                 modifier = Modifier.onSizeChanged { selectionToolbarHeightPx = it.height }
                     .windowInsetsPadding(WindowInsets.navigationBars),
                 actions = state.selectionActions,
-                isBusy = deletionState.isBusy || state.isQueueing,
+                isBusy = deletionState.isBusy || state.isQueueing || loadingAlbums,
                 isQueueing = state.isQueueing,
                 isSharing = sharer.isPreparing,
+                isLoadingAlbums = loadingAlbums,
                 onShare = {
                     sharer.share(
                         cloud = selectedCloudIds.mapNotNull { id -> (timelineByKey["$CLOUD_SELECTION_PREFIX$id"] as? PhotoTimelineItem.Cloud)?.asset },
@@ -599,7 +614,11 @@ fun GalleryScreen(
                 },
                 onUpload = viewModel::uploadSelected,
                 onAlbum = {
-                    scope.launch { albumPick = loadAllAlbums(app.albumRepository) }
+                    scope.launch {
+                        loadingAlbums = true
+                        try { albumPick = loadAllAlbumsOrShowError(app.albumRepository, app, snackbarHostState) }
+                        finally { loadingAlbums = false }
+                    }
                 },
                 onFavorite = {
                     scope.launch {
@@ -853,6 +872,7 @@ internal fun GallerySelectionToolbar(
     isBusy: Boolean,
     isQueueing: Boolean,
     isSharing: Boolean,
+    isLoadingAlbums: Boolean = false,
     onShare: () -> Unit,
     onUpload: () -> Unit,
     onFavorite: () -> Unit,
@@ -867,7 +887,7 @@ internal fun GallerySelectionToolbar(
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }
             if (actions.cloudCount > 0) {
-                add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, onClick = onAlbum))
+                add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, loading = isLoadingAlbums, onClick = onAlbum))
             }
             if (actions.favoriteCount > 0) {
                 add(SelectionAction(Icons.Outlined.FavoriteBorder, stringResource(R.string.gallery_favorite_selected, actions.favoriteCount), enabled = !isBusy, onClick = onFavorite))

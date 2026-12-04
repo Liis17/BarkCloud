@@ -56,6 +56,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cache.LocalShareFileCache
 import com.barkfluff.BarkCloud.data.cache.withCloudOriginal
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.files.data.FileShareHelper
 import com.barkfluff.BarkCloud.files.data.MimeIcon
 import kotlinx.coroutines.CancellationException
@@ -118,8 +119,9 @@ internal fun CloudMediaActions(
                 successMessage?.let { showToast(context.getString(it)) }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
-                showToast(context.getString(R.string.viewer_action_failed))
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                showToast(context.getString(cloudErrorMessageRes(error, app.networkStatus.hasNetwork)))
             } finally {
                 runningAction = null
             }

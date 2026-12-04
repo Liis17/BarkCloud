@@ -1,0 +1,229 @@
+package com.barkfluff.BarkCloud.ui.files
+
+import com.barkfluff.BarkCloud.BarkCloudApplication
+import com.barkfluff.BarkCloud.data.cloud.CloudDirectoryPage
+import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
+import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
+import com.barkfluff.BarkCloud.data.cloud.CloudRepository
+import com.barkfluff.BarkCloud.data.upload.UploadQueueStore
+import com.barkfluff.BarkCloud.support.MainDispatcherRule
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class CloudBrowserViewModelTest {
+    @get:Rule val main = MainDispatcherRule()
+
+    private val repository = mockk<CloudRepository>()
+
+    @Test
+    fun `refresh discards a late page from the previous listing`() = runTest {
+        val initial = page(file("initial"), nextName = "initial-next", nextEntryId = "initial-cursor")
+        val refreshed = page(file("fresh"))
+        val oldAppend = CompletableDeferred<CloudDirectoryPage>()
+        var rootRequests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            if (arg<String?>(2) != null) withContext(NonCancellable) { oldAppend.await() }
+            else if (rootRequests++ == 0) initial else refreshed
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+
+        oldAppend.complete(page(file("stale")))
+        runCurrent()
+
+        assertEquals(listOf("fresh"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+        assertFalse(viewModel.state.value.canLoadMore)
+    }
+
+    @Test
+    fun `overlapping refreshes share one request`() = runTest {
+        val response = CompletableDeferred<CloudDirectoryPage>()
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } coAnswers { response.await() }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.listDirectoryPage("", any(), null, "") }
+        response.complete(page(file("current")))
+        runCurrent()
+
+        assertEquals(listOf("current"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.isLoading)
+    }
+
+    @Test
+    fun `load more during refresh waits for the refreshed cursor`() = runTest {
+        val initial = page(file("old"), nextName = "old-next", nextEntryId = "old-cursor")
+        val refreshing = CompletableDeferred<CloudDirectoryPage>()
+        var requests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            when (requests++) {
+                0 -> initial
+                1 -> refreshing.await()
+                else -> page(file("stale-append"))
+            }
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        coVerify(exactly = 2) { repository.listDirectoryPage("", any(), any(), any()) }
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(file("fresh")))
+        runCurrent()
+        assertEquals(listOf("fresh"), viewModel.state.value.files.map { it.id })
+    }
+
+    @Test
+    fun `visible folder cannot append the old cursor while refresh is pending`() = runTest {
+        val refreshing = CompletableDeferred<CloudDirectoryPage>()
+        val requestedCursors = mutableListOf<String?>()
+        val requestedEntryIds = mutableListOf<String>()
+        var rootRequests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            requestedCursors += arg<String?>(2)
+            requestedEntryIds += arg<String>(3)
+            if (arg<String?>(2) == null) {
+                if (rootRequests++ == 0) page(file("old"), nextName = "old-next", nextEntryId = "old-cursor")
+                else refreshing.await()
+            } else page(file("new-page"))
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null), requestedCursors)
+        assertEquals(listOf("", ""), requestedEntryIds)
+        assertEquals(listOf("old"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        refreshing.complete(page(file("fresh"), nextName = "fresh-next", nextEntryId = "fresh-cursor"))
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+
+        assertEquals(listOf(null, null, "fresh-next"), requestedCursors)
+        assertEquals(listOf("", "", "fresh-cursor"), requestedEntryIds)
+        assertEquals(listOf("fresh", "new-page"), viewModel.state.value.files.map { it.id })
+    }
+
+    @Test
+    fun `append failure keeps the cursor and retry deduplicates by entry id`() = runTest {
+        val initial = page(file("entry-1", "blob"), nextName = "first", nextEntryId = "cursor-1")
+        val retryPage = page(file("entry-1", "blob"), file("entry-2", "blob"))
+        val requestedCursors = mutableListOf<Pair<String?, String>>()
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            val cursor = arg<String?>(2)
+            if (cursor == null) initial else {
+                requestedCursors += cursor to arg<String>(3)
+                if (requestedCursors.size == 1) throw IllegalStateException("temporary") else retryPage
+            }
+        }
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        assertTrue(viewModel.state.value.canLoadMore)
+        assertFalse(viewModel.state.value.isLoadingMore)
+
+        viewModel.retry()
+        runCurrent()
+
+        assertEquals(listOf("first" to "cursor-1", "first" to "cursor-1"), requestedCursors)
+        assertEquals(listOf("entry-1", "entry-2"), viewModel.state.value.files.map { it.id })
+        assertEquals(listOf("blob", "blob"), viewModel.state.value.files.map { it.fileId })
+    }
+
+    @Test
+    fun `successful directory mutation refreshes and rejects an older append`() = runTest {
+        val initial = page(file("initial"), nextName = "first", nextEntryId = "cursor-1")
+        val refreshed = page(file("fresh"))
+        val oldAppend = CompletableDeferred<CloudDirectoryPage>()
+        var rootRequests = 0
+        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+            if (arg<String?>(2) != null) withContext(NonCancellable) { oldAppend.await() }
+            else if (rootRequests++ == 0) initial else refreshed
+        }
+        coEvery { repository.createDirectory(any(), any()) } returns CloudDirectory("new", "", "new")
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.loadMore()
+        runCurrent()
+        viewModel.createFolder("new")
+        runCurrent()
+        oldAppend.complete(page(file("stale")))
+        runCurrent()
+
+        assertEquals(listOf("fresh"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.isLoadingMore)
+    }
+
+    @Test
+    fun `cancelled initial request clears loading without a snackbar`() = runTest {
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } throws CancellationException("cancel")
+
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+
+        assertFalse(viewModel.state.value.isLoading)
+        assertEquals(null, viewModel.state.value.snackbar)
+    }
+
+    private fun viewModel(): CloudBrowserViewModel {
+        val queue = mockk<UploadQueueStore>()
+        every { queue.recentJobs } returns MutableStateFlow(emptyList())
+        val app = mockk<BarkCloudApplication>(relaxed = true)
+        every { app.uploadQueue } returns queue
+        return CloudBrowserViewModel(app, repository)
+    }
+
+    private fun page(vararg files: CloudFileEntry, nextName: String? = null, nextEntryId: String = "") =
+        CloudDirectoryPage(emptyList(), files.toList(), nextName, nextEntryId)
+
+    private fun file(id: String, fileId: String = id): CloudFileEntry = mockk {
+        every { this@mockk.id } returns id
+        every { this@mockk.fileId } returns fileId
+    }
+}

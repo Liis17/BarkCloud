@@ -232,6 +232,17 @@
     <string name="common_done">Готово</string>
     <string name="common_error_generic">Что-то пошло не так</string>
     <string name="common_retry">Повторить</string>
+    <string name="cloud_error_no_network">Нет подключения к сети</string>
+    <string name="cloud_error_server_unavailable">Сервер временно недоступен</string>
+    <string name="cloud_error_timeout">Сервер не ответил вовремя</string>
+    <string name="cloud_error_access_denied">Нет доступа к этому объекту в облаке</string>
+    <string name="cloud_error_not_found">Объект не найден или уже удалён</string>
+    <string name="cloud_error_session">Сессия истекла. Войдите снова</string>
+    <string name="cloud_error_quota">Недостаточно места в хранилище</string>
+    <string name="cloud_error_server_limit">Сервер отклонил запрос из-за ограничения</string>
+    <string name="cloud_error_conflict">Объект изменился или конфликтует с другим</string>
+    <string name="cloud_error_invalid">Не удалось выполнить запрос с такими данными</string>
+    <string name="cloud_error_generic">Не удалось выполнить операцию</string>
 
     <!-- Share target -->
     <string name="share_no_files">Нет файлов для загрузки</string>
@@ -458,6 +469,15 @@
     <string name="search_hint">Имена файлов, теги, описания</string>
     <string name="search_prompt">Поиск по облаку: фото, видео, файлы, папки и альбомы. Введите хотя бы два символа.</string>
     <string name="search_empty">Ничего не найдено</string>
+    <string name="search_type_all">Все</string>
+    <string name="search_type_photos">Фото</string>
+    <string name="search_type_videos">Видео</string>
+    <string name="search_type_files">Файлы</string>
+    <string name="search_history_title">Недавние запросы</string>
+    <string name="search_history_empty">История поиска пуста</string>
+    <string name="search_history_clear">Очистить</string>
+    <string name="search_history_remove">Удалить запрос «%1$s» из истории</string>
+    <string name="search_clear_query">Очистить поисковый запрос</string>
     <string name="search_folders">Папки</string>
     <string name="search_albums">Альбомы</string>
     <string name="photos_upload">Загрузить фото и видео</string>

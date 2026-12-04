@@ -45,6 +45,7 @@ import com.barkfluff.BarkCloud.files.ui.formatChildCount
 import com.barkfluff.BarkCloud.ui.components.RemoteImage
 import com.barkfluff.BarkCloud.ui.components.TextInputDialog
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import androidx.compose.ui.platform.LocalContext
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -96,6 +97,11 @@ fun AlbumsGridScreen(
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
                     )
+                }
+                state.listErrorRes?.let { errorRes ->
+                    item(key = "albums-error", span = { GridItemSpan(maxLineSpan) }) {
+                        CloudRetryMessage(errorRes, viewModel::retry, Modifier.fillMaxWidth())
+                    }
                 }
                 items(state.albums, key = { it.id }) { album ->
                     AlbumCardItem(album = album, onClick = { onOpenAlbum(album.id, album.name) })

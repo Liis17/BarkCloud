@@ -24,6 +24,7 @@ import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.NetworkStatus
 import com.barkfluff.BarkCloud.data.SessionManager
 import com.barkfluff.BarkCloud.data.SessionForegroundObserver
+import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.cache.FileCacheSettings
 import com.barkfluff.BarkCloud.data.cache.CacheScope
@@ -80,6 +81,9 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
     private var mediaObserver: ContentObserver? = null
 
     lateinit var globalParam: GlobalParam
+        private set
+
+    lateinit var searchHistoryStore: SearchHistoryStore
         private set
 
     internal lateinit var networkStatus: NetworkStatus
@@ -150,6 +154,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         ServerSettings.init(this)
         globalParam = GlobalParam(this)
+        searchHistoryStore = SearchHistoryStore(this, globalParam, { ServerSettings.serverKey }, appScope)
         networkStatus = NetworkStatus(this)
         grpcManager = GrpcManager(globalParam, ClientMetadataInterceptor.create(this)) { networkStatus.hasNetwork }
         authRepository = AuthRepository(grpcManager, globalParam)
@@ -208,7 +213,16 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
         }
-        sessionManager = SessionManager(this, authRepository, globalParam, grpcManager, fileCache, uploadQueue, vaultStore)
+        sessionManager = SessionManager(
+            this,
+            authRepository,
+            globalParam,
+            grpcManager,
+            fileCache,
+            uploadQueue,
+            vaultStore,
+            searchHistoryStore,
+        )
         appLockStore = AppLockStore(this)
         appLockManager = AppLockManager(appLockStore)
         androidUpdateRepository = AndroidUpdateRepository(this)

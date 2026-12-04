@@ -62,6 +62,7 @@ import com.barkfluff.BarkCloud.data.cloud.TrashItem
 import com.barkfluff.BarkCloud.files.ui.formatDate
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
 import com.barkfluff.BarkCloud.ui.selection.dragSelection
@@ -155,6 +156,15 @@ fun TrashScreen(
                 }
             }
 
+            state.listErrorRes?.let { errorRes ->
+                CloudRetryMessage(
+                    messageRes = errorRes,
+                    onRetry = viewModel::retry,
+                    modifier = Modifier
+                        .align(if (state.items.isEmpty()) Alignment.Center else Alignment.BottomCenter)
+                        .padding(16.dp),
+                )
+            }
             if (state.isEmpty) {
                 Text(
                     text = stringResource(R.string.trash_empty_list),

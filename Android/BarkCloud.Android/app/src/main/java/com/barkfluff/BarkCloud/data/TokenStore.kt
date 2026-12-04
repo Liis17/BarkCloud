@@ -14,7 +14,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /** Keystore-backed хранилище токенов в credential-protected storage приложения. */
-class TokenStore(context: Context) {
+interface TokenStoreAccess {
+    fun read(): TokenBundle?
+    fun save(bundle: TokenBundle)
+    fun clear()
+}
+
+class TokenStore(context: Context) : TokenStoreAccess {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -22,7 +28,7 @@ class TokenStore(context: Context) {
         migrateLegacyTokens()
     }
 
-    fun read(): TokenBundle? = runCatching {
+    override fun read(): TokenBundle? = runCatching {
         val iv = prefs.getString(KEY_IV, null) ?: return null
         val payload = prefs.getString(KEY_PAYLOAD, null) ?: return null
         val plain = cipher(Cipher.DECRYPT_MODE, Base64.decode(iv, Base64.NO_WRAP))
@@ -41,7 +47,7 @@ class TokenStore(context: Context) {
         null
     }
 
-    fun save(bundle: TokenBundle) {
+    override fun save(bundle: TokenBundle) {
         val encryption = cipher(Cipher.ENCRYPT_MODE)
         val plain = JSONObject()
             .put("accessToken", bundle.accessToken)
@@ -58,7 +64,7 @@ class TokenStore(context: Context) {
             .commit()) { "Не удалось сохранить сессию" }
     }
 
-    fun clear() {
+    override fun clear() {
         prefs.edit().clear().apply()
     }
 

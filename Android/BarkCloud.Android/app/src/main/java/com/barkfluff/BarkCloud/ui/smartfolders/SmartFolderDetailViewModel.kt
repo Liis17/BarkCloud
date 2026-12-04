@@ -14,6 +14,9 @@ import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderRepository
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,14 +29,16 @@ data class SmartFolderDetailUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
-    val canLoadMore: Boolean = true,
+    val canLoadMore: Boolean = false,
     val pagesCompleted: Int = 0,
     val items: List<MediaAsset> = emptyList(),
+    val listErrorRes: Int? = null,
+    val appendFailed: Boolean = false,
     val snackbar: String? = null,
     val selected: Set<String> = emptySet(),
     val busy: Boolean = false,
 ) {
-    val isEmpty: Boolean get() = !isLoading && items.isEmpty()
+    val isEmpty: Boolean get() = !isLoading && listErrorRes == null && items.isEmpty()
 }
 
 class SmartFolderDetailViewModel(
@@ -41,6 +46,7 @@ class SmartFolderDetailViewModel(
     private val albumRepository: AlbumRepository,
     private val repository: DynamicFolderRepository,
     private val cloudRepository: CloudRepository,
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(SmartFolderDetailUiState())
@@ -60,29 +66,26 @@ class SmartFolderDetailViewModel(
     }
 
     fun reload() {
-        cursorCreatedAt = null
-        cursorFileId = ""
         reloadJob = viewModelScope.launch {
-            _state.update { it.copy(isLoading = it.items.isEmpty(), isRefreshing = it.items.isNotEmpty()) }
-            runCatching { repository.listItems(folderId) }
-                .onSuccess { page ->
-                    cursorCreatedAt = page.nextCursorCreatedAtMillis
-                    cursorFileId = page.nextCursorFileId
-                    _state.update {
-                        it.copy(
-                            isLoading = false,
-                            isRefreshing = false,
-                            items = page.items,
-                            pagesCompleted = it.pagesCompleted + 1,
-                            canLoadMore = page.hasMore,
-                        )
-                    }
+            _state.update { it.copy(isLoading = it.items.isEmpty(), isRefreshing = it.items.isNotEmpty(), listErrorRes = null, appendFailed = false) }
+            try {
+                val page = repository.listItems(folderId)
+                cursorCreatedAt = page.nextCursorCreatedAtMillis
+                cursorFileId = page.nextCursorFileId
+                _state.update {
+                    it.copy(isLoading = false, isRefreshing = false, items = page.items,
+                        pagesCompleted = it.pagesCompleted + 1, canLoadMore = page.hasMore, listErrorRes = null)
                 }
-                .onFailure { error ->
-                    _state.update {
-                        it.copy(isLoading = false, isRefreshing = false, snackbar = error.message)
-                    }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val denied = error.isAccessDeniedOrMissing()
+                if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+                _state.update {
+                    it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(error, hasNetwork()),
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
                 }
+            }
         }
     }
 
@@ -128,7 +131,7 @@ class SmartFolderDetailViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(snackbar = e.message) }
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
             } finally {
                 _state.update { it.copy(busy = false) }
             }
@@ -137,17 +140,15 @@ class SmartFolderDetailViewModel(
 
     fun loadMore() {
         val s = _state.value
-        if (!s.canLoadMore || s.isLoading || s.isLoadingMore) return
+        if (!s.canLoadMore || s.isLoading || s.isLoadingMore || s.listErrorRes != null) return
         _state.update { it.copy(isLoadingMore = true) }
         viewModelScope.launch {
-            runCatching {
+            try {
                 repository.listItems(
                     folderId = folderId,
                     cursorCreatedAtMillis = cursorCreatedAt,
                     cursorFileId = cursorFileId,
-                )
-            }
-                .onSuccess { page ->
+                ).also { page ->
                     cursorCreatedAt = page.nextCursorCreatedAtMillis
                     cursorFileId = page.nextCursorFileId
                     _state.update {
@@ -156,13 +157,29 @@ class SmartFolderDetailViewModel(
                             items = it.items + page.items,
                             pagesCompleted = it.pagesCompleted + 1,
                             canLoadMore = page.hasMore,
+                            appendFailed = false,
+                            listErrorRes = null,
                         )
                     }
                 }
-                .onFailure { error ->
-                    _state.update { it.copy(isLoadingMore = false, snackbar = error.message) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val denied = error.isAccessDeniedOrMissing()
+                if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+                _state.update {
+                    it.copy(isLoadingMore = false, appendFailed = !denied, listErrorRes = cloudErrorMessageRes(error, hasNetwork()),
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
                 }
+            }
         }
+    }
+
+    fun retry() {
+        if (_state.value.appendFailed) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
     }
 
     fun snackbarShown() = _state.update { it.copy(snackbar = null) }
@@ -173,7 +190,7 @@ class SmartFolderDetailViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return SmartFolderDetailViewModel(app, app.albumRepository, app.dynamicFolderRepository, app.cloudRepository) as T
+                return SmartFolderDetailViewModel(app, app.albumRepository, app.dynamicFolderRepository, app.cloudRepository) { app.networkStatus.hasNetwork } as T
             }
         }
     }

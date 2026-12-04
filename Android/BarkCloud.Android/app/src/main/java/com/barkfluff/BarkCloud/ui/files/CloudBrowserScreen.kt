@@ -91,6 +91,7 @@ import com.barkfluff.BarkCloud.ui.components.FolderTile
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.TextInputDialog
 import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
 
@@ -315,6 +316,15 @@ fun CloudBrowserScreen(
                 }
             }
 
+            state.listErrorRes?.let { errorRes ->
+                CloudRetryMessage(
+                    messageRes = errorRes,
+                    onRetry = viewModel::retry,
+                    modifier = Modifier
+                        .align(if (state.subdirs.isEmpty() && state.files.isEmpty()) Alignment.Center else Alignment.BottomCenter)
+                        .padding(16.dp),
+                )
+            }
             if (state.isEmpty) {
                 Text(
                     text = stringResource(R.string.files_empty_folder),
