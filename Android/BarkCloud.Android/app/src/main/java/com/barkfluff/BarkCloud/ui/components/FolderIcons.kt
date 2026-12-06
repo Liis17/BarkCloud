@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.ui.components
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Folder
@@ -127,9 +128,25 @@ internal fun folderIconForeground(background: Color): Color {
     return if ((luminance + 0.05f) / 0.05f >= 1.05f / (luminance + 0.05f)) Color(0xFF1A1110) else Color.White
 }
 
+/** Иконка пака по ключу; пока грузится или ключ неизвестен — null. */
+@Composable
+internal fun rememberFolderIcon(iconKey: String?): ImageVector? {
+    val context = LocalContext.current
+    val key = iconKey?.takeIf { it.isNotBlank() }
+    val icon by produceState(key?.let(FolderIconPack::cached), key) {
+        if (key != null && value == null) value = withContext(Dispatchers.IO) { FolderIconPack.load(context, key) }
+    }
+    return icon
+}
+
+/** Цвет глифа и текста на плитке папки с подложкой [iconColor]. */
+@Composable
+internal fun folderTileContentColor(iconColor: String?): Color =
+    parseFolderColor(iconColor)?.let(::folderIconForeground) ?: MaterialTheme.colorScheme.onPrimaryContainer
+
 /**
  * Плитка папки: иконка из пака на выбранной в вебе подложке или стандартная папка в цветах темы.
- * Неизвестный ключ показывает стандартную папку.
+ * Неизвестный ключ показывает [fallback]. [glyphOffset] сдвигает глиф по вертикали (место под подпись).
  */
 @Composable
 internal fun FolderTile(
@@ -138,19 +155,20 @@ internal fun FolderTile(
     modifier: Modifier = Modifier,
     size: Dp = 40.dp,
     glyphSize: Dp = 22.dp,
+    fallback: ImageVector = Icons.Outlined.Folder,
+    glyphOffset: Dp = 0.dp,
 ) {
-    val context = LocalContext.current
-    val key = iconKey?.takeIf { it.isNotBlank() }
-    val icon by produceState(key?.let(FolderIconPack::cached), key) {
-        if (key != null && value == null) value = withContext(Dispatchers.IO) { FolderIconPack.load(context, key) }
-    }
-    val background = parseFolderColor(iconColor)
-    val container = background ?: MaterialTheme.colorScheme.primaryContainer
-    val content = background?.let(::folderIconForeground) ?: MaterialTheme.colorScheme.onPrimaryContainer
+    val icon = rememberFolderIcon(iconKey)
+    val container = parseFolderColor(iconColor) ?: MaterialTheme.colorScheme.primaryContainer
     Box(
         modifier.size(size).clip(MaterialTheme.shapes.medium).background(container),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon ?: Icons.Outlined.Folder, contentDescription = null, tint = content, modifier = Modifier.size(glyphSize))
+        Icon(
+            icon ?: fallback,
+            contentDescription = null,
+            tint = folderTileContentColor(iconColor),
+            modifier = Modifier.offset(y = glyphOffset).size(glyphSize),
+        )
     }
 }

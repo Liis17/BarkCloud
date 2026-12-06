@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.search
 
 import androidx.compose.foundation.background
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,8 +39,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,7 +84,7 @@ fun SearchScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val initialErrorRes = state.initialErrorRes
     val openRemote = rememberRemoteOpener()
-    val snackbar = remember { SnackbarHostState() }
+    val snackbar = rememberNoticeHostState()
     val scope = rememberCoroutineScope()
     var viewerSection by remember { mutableStateOf<SearchSection?>(null) }
     var viewerAsset by remember { mutableStateOf<MediaAsset?>(null) }
@@ -115,7 +114,6 @@ fun SearchScreen(
                 actions = { menu() },
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             OutlinedTextField(

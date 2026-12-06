@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.albums
 
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,8 +39,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -96,7 +95,7 @@ fun AlbumDetailScreen(
     viewModel: AlbumDetailViewModel = viewModel(factory = AlbumDetailViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -146,7 +145,6 @@ fun AlbumDetailScreen(
     CloudMediaTransitionLayout(viewer?.id) {
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 RefreshableContentSurface(

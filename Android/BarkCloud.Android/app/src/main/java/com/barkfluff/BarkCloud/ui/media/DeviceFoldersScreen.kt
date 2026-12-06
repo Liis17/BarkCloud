@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.media
 
 import android.Manifest
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
@@ -110,7 +111,7 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
     var folderMenuOpen by remember { mutableStateOf(false) }
     var folderSettingsOpen by remember { mutableStateOf(false) }
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     val permissions = remember {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -390,20 +391,24 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
                             stringResource(R.string.device_confirm_device_only, plan.devicePhotos.size)
                         },
                     )
-                    Row(
-                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
-                            .clickable { viewModel.setDeleteInCloud(!confirmation.deleteInCloud) },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(checked = confirmation.deleteInCloud, onCheckedChange = viewModel::setDeleteInCloud)
-                        Text(stringResource(R.string.device_delete_in_cloud))
+                    if (confirmation.hasCloudCopies) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                                .clickable { viewModel.setDeleteInCloud(!confirmation.deleteInCloud) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = confirmation.deleteInCloud, onCheckedChange = viewModel::setDeleteInCloud)
+                            Text(stringResource(R.string.device_delete_in_cloud))
+                        }
                     }
                     if (!confirmation.deleteInCloud) {
-                        Text(
-                            stringResource(R.string.device_delete_cloud_kept),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (confirmation.hasCloudCopies) {
+                            Text(
+                                stringResource(R.string.device_delete_cloud_kept),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (plan.withoutCloudCopy.isNotEmpty()) {
                             Text(
                                 stringResource(R.string.device_delete_not_in_cloud_warning, plan.withoutCloudCopy.size),
@@ -445,7 +450,6 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
             onDismiss = { folderSettingsOpen = false },
         )
     }
-    SnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
     }
 
     DeviceMediaViewer(
@@ -563,7 +567,7 @@ private fun DeviceFolderSettingsDialog(
     )
     if (picking) {
         CloudMovePicker(
-            excludeId = null,
+            excludeIds = emptySet(),
             onPicked = {},
             onPickedNamed = { id, name ->
                 picking = false

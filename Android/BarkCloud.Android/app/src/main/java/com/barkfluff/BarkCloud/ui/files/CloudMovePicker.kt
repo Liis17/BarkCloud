@@ -52,11 +52,11 @@ import kotlinx.coroutines.flow.update
 
 /**
  * Диалог выбора целевой папки в облаке: навигация по дереву + кнопка «Переместить сюда».
- * [excludeId] исключает саму перемещаемую папку (нельзя положить в себя).
+ * [excludeIds] исключает сами перемещаемые папки (нельзя положить папку в себя).
  */
 @Composable
 fun CloudMovePicker(
-    excludeId: String?,
+    excludeIds: Set<String>,
     onPicked: (targetDirectoryId: String) -> Unit,
     onDismiss: () -> Unit,
     allowRoot: Boolean = true,
@@ -64,7 +64,7 @@ fun CloudMovePicker(
 ) {
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     CloudMovePickerContent(
-        excludeId = excludeId,
+        excludeIds = excludeIds,
         onPicked = onPicked,
         onDismiss = onDismiss,
         allowRoot = allowRoot,
@@ -77,7 +77,7 @@ fun CloudMovePicker(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CloudMovePickerContent(
-    excludeId: String?,
+    excludeIds: Set<String>,
     onPicked: (targetDirectoryId: String) -> Unit,
     onDismiss: () -> Unit,
     allowRoot: Boolean = true,
@@ -95,7 +95,7 @@ internal fun CloudMovePickerContent(
         listing.load(currentId)
     }
     val currentDirectory = listingState.directoryId == currentId
-    val subdirs = if (currentDirectory) listingState.subdirs.filterNot { it.id == excludeId } else emptyList()
+    val subdirs = if (currentDirectory) listingState.subdirs.filterNot { it.id in excludeIds } else emptyList()
     val loading = !currentDirectory || listingState.isLoading
     val errorRes = listingState.errorRes.takeIf { currentDirectory }
 

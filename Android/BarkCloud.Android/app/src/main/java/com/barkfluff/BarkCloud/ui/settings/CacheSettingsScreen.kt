@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,8 +23,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,7 +56,7 @@ fun CacheSettingsScreen(
     viewModel: CacheSettingsViewModel = viewModel(factory = CacheSettingsViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var confirmClearAll by remember { mutableStateOf(false) }
@@ -86,7 +85,6 @@ fun CacheSettingsScreen(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Column(
             modifier = Modifier

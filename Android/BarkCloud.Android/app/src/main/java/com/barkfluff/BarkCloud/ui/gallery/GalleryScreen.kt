@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import android.Manifest
 import android.app.Activity
@@ -64,8 +65,6 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import com.barkfluff.BarkCloud.ui.components.PullRefreshHaptics
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -192,7 +191,7 @@ fun GalleryScreen(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val permissions = remember { requiredMediaPermissions() }
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     val pullToRefreshState = rememberPullToRefreshState()
     var viewer by remember { mutableStateOf<DeviceMedia?>(null) }
@@ -648,13 +647,6 @@ fun GalleryScreen(
                 }
             }
         }
-
-        SnackbarHost(
-            snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(
-                bottom = if (state.selecting) with(density) { selectionToolbarHeightPx.toDp() } else 0.dp,
-            ),
-        )
     }
 
     albumPick?.let { choices ->

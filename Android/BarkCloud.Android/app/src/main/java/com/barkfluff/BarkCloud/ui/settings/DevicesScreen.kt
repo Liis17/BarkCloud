@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.settings
 
 import barkcloud.users.UsersApiOuterClass.Device
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -39,8 +40,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -68,7 +67,7 @@ fun DevicesScreen(
     viewModel: DevicesViewModel = viewModel(factory = DevicesViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
 
     var selectedDeviceId by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<Device?>(null) }
@@ -94,7 +93,6 @@ fun DevicesScreen(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         LazyColumn(
             Modifier.fillMaxSize().padding(padding),

@@ -10,7 +10,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
@@ -101,8 +100,10 @@ internal fun CloudMediaActions(
     var deleteConfirmation by remember(asset.id) { mutableStateOf(false) }
     val localCopies = rememberLocalCopyDeleter()
 
+    val notices = rememberNoticeHostState()
+
     fun showToast(message: String) {
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        scope.launch { notices.showSnackbar(message) }
     }
 
     fun runAction(
@@ -348,7 +349,7 @@ private fun CloudMediaActionButton(
     }
 }
 
-private suspend fun saveToMediaStore(
+internal suspend fun saveToMediaStore(
     context: Context,
     source: File,
     fileName: String,
@@ -357,6 +358,8 @@ private suspend fun saveToMediaStore(
     val collection = when (target.collection) {
         CloudMediaStoreCollection.IMAGES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         CloudMediaStoreCollection.VIDEOS -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        CloudMediaStoreCollection.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        CloudMediaStoreCollection.DOWNLOADS -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
     }
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)

@@ -18,6 +18,12 @@ import com.barkfluff.BarkCloud.net.queryFileName
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
+import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.files.data.MimeIcon
+import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
+import com.barkfluff.BarkCloud.ui.components.cloudFileStoreTarget
+import com.barkfluff.BarkCloud.ui.components.saveToMediaStore
+import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,7 +44,13 @@ data class CloudBrowserUiState(
     val isUploading: Boolean = false,
     val snackbar: String? = null,
     val listErrorRes: Int? = null,
+    /** Выбранные элементы: ключи [cloudDirKey] и [cloudFileKey]. */
+    val selected: Set<String> = emptySet(),
+    /** Выполняется пакетное действие над выбором: панель и повторные действия заблокированы. */
+    val isProcessing: Boolean = false,
 ) {
+    val selecting: Boolean get() = selected.isNotEmpty()
+
     val isEmpty: Boolean get() = !isLoading && listErrorRes == null && !isLoadingMore && !canLoadMore && subdirs.isEmpty() && files.isEmpty()
 }
 
@@ -127,6 +139,9 @@ class CloudBrowserViewModel(
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
+                        // Выбор сохраняется только для оставшихся элементов (удалённые и перемещённые выпадают).
+                        selected = if (it.selected.isEmpty()) it.selected else it.selected intersect
+                            (listing.subdirs.map { dir -> cloudDirKey(dir.id) } + listing.files.map { file -> cloudFileKey(file.id) }).toSet(),
                     )
                 }
             } catch (e: CancellationException) {
@@ -285,8 +300,97 @@ class CloudBrowserViewModel(
 
     fun snackbarShown() = _state.update { it.copy(snackbar = null) }
 
+    fun setSelection(keys: Set<String>) = _state.update { it.copy(selected = keys) }
+
+    fun clearSelection() = setSelection(emptySet())
+
+    /** Удаляет выбранные папки и файлы. Копии на устройстве экран удаляет заранее. */
+    fun deleteSelected() = runSelectionBatch { key ->
+        when {
+            key.startsWith(DIR_PREFIX) -> cloudRepository.deleteDirectory(key.removePrefix(DIR_PREFIX))
+            else -> cloudRepository.deleteFileEntry(key.removePrefix(FILE_PREFIX))
+        }
+    }
+
+    fun moveSelected(target: String) = runSelectionBatch { key ->
+        when {
+            key.startsWith(DIR_PREFIX) -> cloudRepository.moveDirectory(key.removePrefix(DIR_PREFIX), target)
+            else -> cloudRepository.moveFileEntry(key.removePrefix(FILE_PREFIX), target)
+        }
+    }
+
+    /** Добавляет в избранное фото и видео; выбор сохраняется, чтобы с ним можно было сделать что-то ещё. */
+    fun addToFavorites(fileIds: List<String>) = runAction(exclusive = false) {
+        val outcome = runCloudBatch(fileIds) { cloudRepository.addFavorite(it) }
+        appContext.getString(R.string.gallery_favorite_result, outcome.succeeded.size, fileIds.size)
+    }
+
+    fun addToAlbums(albumIds: List<String>, fileIds: List<String>) = runAction(exclusive = false) {
+        app.albumRepository.addItemsToAlbums(albumIds, fileIds)
+        appContext.getString(R.string.cloud_album_added_count, fileIds.size)
+    }
+
+    fun addToPlaylist(playlistId: String, fileIds: List<String>) = runAction(exclusive = false) {
+        app.musicRepository.addTracks(playlistId, fileIds)
+        appContext.getString(R.string.cloud_playlist_added, fileIds.size)
+    }
+
+    fun createPlaylistAndAdd(name: String, fileIds: List<String>) = runAction(exclusive = false) {
+        val playlist = app.musicRepository.createPlaylist(name.trim())
+        app.musicRepository.addTracks(playlist.id, fileIds)
+        appContext.getString(R.string.cloud_playlist_added, fileIds.size)
+    }
+
+    /** Скачивает оригинал в общее хранилище: фото и видео — в медиатеку, музыка — в Music, остальное — в Download. */
+    fun download(file: CloudFileEntry) = runAction(exclusive = false) {
+        val target = cloudFileStoreTarget(file.asset.kind, MimeIcon.mimeFor(file.name))
+        app.fileCache.withLoadedPinnedOriginal(file.fileId, file.name) { original ->
+            saveToMediaStore(appContext, original, file.name, target)
+        }
+        appContext.getString(R.string.cloud_download_saved, target.relativePath)
+    }
+
+    private val app: BarkCloudApplication get() = appContext as BarkCloudApplication
+
+    /**
+     * Действие над выбором. [exclusive] (удаление и перемещение выбора) блокирует панель выбора на время
+     * выполнения; добавления и скачивание идут в фоне и ничего не блокируют. Ошибка превращается в сообщение.
+     */
+    private fun runAction(exclusive: Boolean = true, action: suspend () -> String?) {
+        if (exclusive && _state.value.isProcessing) return
+        if (exclusive) _state.update { it.copy(isProcessing = true) }
+        viewModelScope.launch {
+            try {
+                val message = action()
+                if (message != null) _state.update { it.copy(snackbar = message) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbar = cloudErrorMessage(appContext, e, hasNetwork())) }
+            } finally {
+                if (exclusive) _state.update { it.copy(isProcessing = false) }
+            }
+        }
+    }
+
+    /** Пакет по выбранным ключам: успешные снимаются с выбора, при частичном успехе — счётчик. */
+    private fun runSelectionBatch(action: suspend (key: String) -> Unit) {
+        val keys = _state.value.selected.toList()
+        if (keys.isEmpty()) return
+        runAction {
+            val outcome = runCloudBatch(keys, action = action)
+            _state.update { it.copy(selected = it.selected - outcome.succeeded) }
+            if (outcome.succeeded.isNotEmpty()) startReload(force = true)
+            // Полный успех виден по списку; сообщение нужно только о неудачах.
+            if (outcome.failed == 0) null
+            else appContext.getString(R.string.cloud_batch_partial, outcome.succeeded.size, outcome.total)
+        }
+    }
+
     companion object {
         private const val DIRECTORY_PAGE_SIZE = 50
+        private const val DIR_PREFIX = "d-"
+        private const val FILE_PREFIX = "f-"
         private const val UPLOAD_PARTIAL = "Часть файлов не загрузилась"
         private const val UPLOAD_QUEUED = "Загрузка поставлена в очередь"
 
