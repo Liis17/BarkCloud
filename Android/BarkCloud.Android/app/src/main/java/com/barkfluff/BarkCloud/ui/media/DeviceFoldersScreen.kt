@@ -391,20 +391,24 @@ fun DeviceFoldersScreen(onNavigateUp: () -> Unit) {
                             stringResource(R.string.device_confirm_device_only, plan.devicePhotos.size)
                         },
                     )
-                    Row(
-                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
-                            .clickable { viewModel.setDeleteInCloud(!confirmation.deleteInCloud) },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(checked = confirmation.deleteInCloud, onCheckedChange = viewModel::setDeleteInCloud)
-                        Text(stringResource(R.string.device_delete_in_cloud))
+                    if (confirmation.hasCloudCopies) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                                .clickable { viewModel.setDeleteInCloud(!confirmation.deleteInCloud) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = confirmation.deleteInCloud, onCheckedChange = viewModel::setDeleteInCloud)
+                            Text(stringResource(R.string.device_delete_in_cloud))
+                        }
                     }
                     if (!confirmation.deleteInCloud) {
-                        Text(
-                            stringResource(R.string.device_delete_cloud_kept),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (confirmation.hasCloudCopies) {
+                            Text(
+                                stringResource(R.string.device_delete_cloud_kept),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (plan.withoutCloudCopy.isNotEmpty()) {
                             Text(
                                 stringResource(R.string.device_delete_not_in_cloud_warning, plan.withoutCloudCopy.size),

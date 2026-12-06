@@ -61,6 +61,9 @@ internal data class DeleteConfirmation(
 ) {
     val mode: DeviceDeleteMode get() = if (deleteInCloud) DeviceDeleteMode.EVERYWHERE else DeviceDeleteMode.DEVICE_ONLY
     val plan: DeviceDeletePlan = planDeviceDelete(mode, items)
+
+    /** Есть ли среди выбранных фото с облачной копией: без них галочка «удалить также в облаке» не нужна. */
+    val hasCloudCopies: Boolean get() = items.any { it.cloud is CloudCopy.Present }
 }
 
 /** Действие, ожидающее разблокировки Vault. */
