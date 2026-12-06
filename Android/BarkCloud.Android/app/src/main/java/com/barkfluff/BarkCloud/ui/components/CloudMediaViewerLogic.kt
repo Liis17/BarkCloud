@@ -1,5 +1,6 @@
 package com.barkfluff.BarkCloud.ui.components
 
+import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaOrigin
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,8 @@ internal fun shouldLoadMoreAtPagerEdge(settledIndex: Int, itemCount: Int, prefet
 internal enum class CloudMediaStoreCollection {
     IMAGES,
     VIDEOS,
+    AUDIO,
+    DOWNLOADS,
 }
 
 internal data class CloudMediaStoreTarget(
@@ -68,6 +71,13 @@ internal fun cloudMediaStoreTarget(isVideo: Boolean, mimeType: String): CloudMed
         mimeType = mimeType,
         relativePath = if (isVideo) "Movies/BarkCloud" else "Pictures/BarkCloud",
     )
+
+/** Куда сохранить скачанный облачный файл: фото и видео — в медиатеку, музыка — в «Music», остальное — в «Download». */
+internal fun cloudFileStoreTarget(kind: CloudMediaKind, mimeType: String): CloudMediaStoreTarget = when (kind) {
+    CloudMediaKind.PHOTO, CloudMediaKind.VIDEO -> cloudMediaStoreTarget(kind.isVideo, mimeType)
+    CloudMediaKind.AUDIO -> CloudMediaStoreTarget(CloudMediaStoreCollection.AUDIO, mimeType, "Music/BarkCloud")
+    else -> CloudMediaStoreTarget(CloudMediaStoreCollection.DOWNLOADS, mimeType, "Download/BarkCloud")
+}
 
 internal fun viewerIndexAfterAssetListChange(
     previousIds: List<String>,

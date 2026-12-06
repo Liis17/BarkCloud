@@ -567,7 +567,7 @@ private fun DeviceFolderSettingsDialog(
     )
     if (picking) {
         CloudMovePicker(
-            excludeId = null,
+            excludeIds = emptySet(),
             onPicked = {},
             onPickedNamed = { id, name ->
                 picking = false

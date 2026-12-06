@@ -5,6 +5,7 @@ import barkcloud.files.CloudApiGrpcKt
 import barkcloud.files.DynamicFolderApiGrpcKt
 import barkcloud.files.SearchApiGrpcKt
 import barkcloud.files.FilesApiGrpcKt
+import barkcloud.files.MusicApiGrpcKt
 import barkcloud.identity.IdentityApiGrpcKt
 import barkcloud.identity.IdentityApiOuterClass.CreateTokenRequest
 import barkcloud.users.UsersApiGrpcKt
@@ -67,6 +68,9 @@ class GrpcManager(
 
     fun albumStub(): AlbumApiGrpcKt.AlbumApiCoroutineStub =
         AlbumApiGrpcKt.AlbumApiCoroutineStub(channelFor(ServerSettings.filesAddress))
+
+    fun musicStub(): MusicApiGrpcKt.MusicApiCoroutineStub =
+        MusicApiGrpcKt.MusicApiCoroutineStub(channelFor(ServerSettings.filesAddress))
 
     fun dynamicFolderStub(): DynamicFolderApiGrpcKt.DynamicFolderApiCoroutineStub =
         DynamicFolderApiGrpcKt.DynamicFolderApiCoroutineStub(channelFor(ServerSettings.filesAddress))

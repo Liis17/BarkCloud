@@ -40,6 +40,7 @@ import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChange
 import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChanges
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderRepository
+import com.barkfluff.BarkCloud.data.cloud.MusicRepository
 import com.barkfluff.BarkCloud.data.cloud.SharedRepository
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadSettings
@@ -108,6 +109,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var albumRepository: AlbumRepository
+    lateinit var musicRepository: MusicRepository
         private set
 
     lateinit var dynamicFolderRepository: DynamicFolderRepository
@@ -171,6 +173,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         )
         cloudRepository = CloudRepository(grpcManager, fileTransfer, listings)
         albumRepository = AlbumRepository(grpcManager, listings)
+        musicRepository = MusicRepository(grpcManager)
         dynamicFolderRepository = DynamicFolderRepository(grpcManager, listings)
         sharedRepository = SharedRepository(grpcManager)
         userRepository = UserRepository(grpcManager, fileTransfer, globalParam = globalParam)

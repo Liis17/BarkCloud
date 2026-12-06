@@ -349,7 +349,7 @@ private fun CloudMediaActionButton(
     }
 }
 
-private suspend fun saveToMediaStore(
+internal suspend fun saveToMediaStore(
     context: Context,
     source: File,
     fileName: String,
@@ -358,6 +358,8 @@ private suspend fun saveToMediaStore(
     val collection = when (target.collection) {
         CloudMediaStoreCollection.IMAGES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         CloudMediaStoreCollection.VIDEOS -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        CloudMediaStoreCollection.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        CloudMediaStoreCollection.DOWNLOADS -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
     }
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)

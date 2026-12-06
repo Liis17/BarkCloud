@@ -616,4 +616,27 @@
     <string name="local_copy_delete_cancelled_title">Удаление отменено</string>
     <string name="local_copy_delete_cancelled_message">Вы отменили удаление копий на устройстве, поэтому файлы не удалены ни в облаке, ни на устройстве.</string>
     <string name="local_copy_delete_ack">Понятно</string>
+    <string name="cloud_action_playlist">В плейлист</string>
+    <string name="cloud_playlist_pick_title">Добавить в плейлист</string>
+    <string name="cloud_playlist_new">Новый плейлист</string>
+    <string name="cloud_playlist_name_hint">Название плейлиста</string>
+    <string name="cloud_playlist_empty">Плейлистов пока нет</string>
+    <string name="cloud_playlist_tracks">Треков: %1$d</string>
+    <string name="cloud_playlist_added">Добавлено в плейлист: %1$d</string>
+    <string name="cloud_album_added_count">Добавлено в альбом: %1$d</string>
+    <string name="cloud_download_saved">Сохранено в %1$s</string>
+    <string name="cloud_selected_count">Выбрано: %1$d</string>
+    <string name="cloud_batch_partial">Выполнено %1$d из %2$d</string>
+    <string name="cloud_delete_selected_message">Удалить выбранные элементы (%1$d)? Копии файлов на устройстве тоже будут удалены.</string>
+    <string name="cloud_props_title">Свойства</string>
+    <string name="cloud_props_type">Тип</string>
+    <string name="cloud_props_type_folder">Папка</string>
+    <string name="cloud_props_selected">Выбрано</string>
+    <string name="cloud_props_total_size">Общий размер файлов</string>
+    <string name="cloud_props_folders">Папки</string>
+    <string name="cloud_props_photos">Фото</string>
+    <string name="cloud_props_videos">Видео</string>
+    <string name="cloud_props_audio">Музыка</string>
+    <string name="cloud_props_documents">Документы</string>
+    <string name="cloud_props_other">Другие файлы</string>
 </resources>

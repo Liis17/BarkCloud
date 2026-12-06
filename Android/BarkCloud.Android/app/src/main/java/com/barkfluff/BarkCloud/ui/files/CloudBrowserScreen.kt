@@ -1,55 +1,50 @@
 package com.barkfluff.BarkCloud.ui.files
 
-import kotlinx.coroutines.launch
-import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
-
-import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
-
+import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.background
-import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.automirrored.outlined.ViewList
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.platform.LocalContext
-import android.content.Context
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.PlaylistAdd
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.InsertDriveFile
-import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.LibraryAdd
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -57,8 +52,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -68,36 +62,58 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.cloud.AlbumCard
+import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
-import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
-import com.barkfluff.BarkCloud.files.data.MimeIcon
+import com.barkfluff.BarkCloud.data.cloud.PlaylistCard
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
 import com.barkfluff.BarkCloud.ui.components.FolderTile
-import com.barkfluff.BarkCloud.ui.components.ViewerPagination
-import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
-import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.TextInputDialog
+import com.barkfluff.BarkCloud.ui.components.ViewerPagination
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
+import com.barkfluff.BarkCloud.ui.selection.SelectionAction
+import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
+import com.barkfluff.BarkCloud.ui.selection.dragSelection
+import com.barkfluff.BarkCloud.ui.selection.rememberDragSelection
+import com.barkfluff.BarkCloud.ui.selection.toggled
+import com.barkfluff.BarkCloud.ui.selection.viewportBounds
+import com.barkfluff.BarkCloud.ui.selection.visibleCells
+import com.barkfluff.BarkCloud.ui.selection.visibleRows
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 private sealed interface CloudTarget {
     data class Dir(val id: String, val name: String) : CloudTarget
     data class File(val entryId: String, val name: String, val fileId: String) : CloudTarget
 }
+
+/** Ожидающий выбор назначения: альбомы или плейлист для файлов [fileIds]. */
+private data class AlbumPick(val albums: List<AlbumCard>, val fileIds: List<String>)
+private data class PlaylistPick(val playlists: List<PlaylistCard>, val fileIds: List<String>)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -109,11 +125,11 @@ fun CloudBrowserScreen(
     viewModel: CloudBrowserViewModel = viewModel(factory = CloudBrowserViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = rememberNoticeHostState()
+    val notices = rememberNoticeHostState()
     val openRemote = rememberRemoteOpener()
     var viewerAsset by remember { mutableStateOf<MediaAsset?>(null) }
     val viewerAssets = remember(state.files) {
-        state.files.map { it.asset }.filter { it.kind == CloudMediaKind.PHOTO || it.isVideo }
+        state.files.filter { it.isGalleryMedia }.map { it.asset }
     }
     CloudMediaViewer(
         assets = viewerAssets,
@@ -123,10 +139,11 @@ fun CloudBrowserScreen(
         onPageNearEnd = { viewModel.loadMore() },
     )
     val listState = rememberLazyListState()
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val localCopies = rememberLocalCopyDeleter()
     val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val context = LocalContext.current
+    val app = context.applicationContext as BarkCloudApplication
     var gridView by remember { mutableStateOf(cloudBrowserGridView(context)) }
 
     var fabMenu by remember { mutableStateOf(false) }
@@ -134,6 +151,34 @@ fun CloudBrowserScreen(
     var renameTarget by remember { mutableStateOf<CloudTarget?>(null) }
     var deleteTarget by remember { mutableStateOf<CloudTarget?>(null) }
     var moveTarget by remember { mutableStateOf<CloudTarget?>(null) }
+    var moveSelection by remember { mutableStateOf(false) }
+    var deleteSelection by remember { mutableStateOf(false) }
+    var albumPick by remember { mutableStateOf<AlbumPick?>(null) }
+    var playlistPick by remember { mutableStateOf<PlaylistPick?>(null) }
+    var properties by remember { mutableStateOf<CloudSelectionTargets?>(null) }
+
+    val selecting = state.selecting
+    val targets = remember(state.selected, state.subdirs, state.files) {
+        cloudSelectionTargets(state.selected, state.subdirs, state.files)
+    }
+    var dragging by remember { mutableStateOf(false) }
+    var actionBarHeightPx by remember { mutableIntStateOf(0) }
+    BackHandler(enabled = selecting) { if (!state.isProcessing) viewModel.clearSelection() }
+    val orderedKeys = remember(state.subdirs, state.files) {
+        state.subdirs.map { cloudDirKey(it.id) } + state.files.map { cloudFileKey(it.id) }
+    }
+    val dragController = rememberDragSelection(
+        orderedKeys = orderedKeys,
+        selected = state.selected,
+        onSelectionChange = { if (!state.isProcessing) viewModel.setSelection(it) },
+        visibleCells = { if (gridView) gridState.visibleCells() else listState.visibleRows() },
+        viewport = {
+            if (gridView) gridState.viewportBounds(bottomInsetPx = actionBarHeightPx.toFloat())
+            else listState.viewportBounds(bottomInsetPx = actionBarHeightPx.toFloat())
+        },
+        scrollBy = { if (gridView) gridState.scrollBy(it) else listState.scrollBy(it) },
+        onDragActiveChange = { dragging = it },
+    )
 
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(),
@@ -145,7 +190,7 @@ fun CloudBrowserScreen(
     LaunchedEffect(directoryId) { viewModel.start(directoryId) }
     LaunchedEffect(state.snackbar) {
         val msg = state.snackbar ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        notices.showSnackbar(msg)
         viewModel.snackbarShown()
     }
     val shouldLoadMore by remember {
@@ -160,32 +205,94 @@ fun CloudBrowserScreen(
         if (shouldLoadMore) viewModel.loadMore()
     }
 
+    fun openFile(file: CloudFileEntry) {
+        if (file.isGalleryMedia) viewerAsset = file.asset else openRemote(file.fileId, file.name) { }
+    }
+
+    fun onItemTap(key: String) {
+        if (selecting) {
+            if (!state.isProcessing) viewModel.setSelection(state.selected.toggled(key))
+            return
+        }
+        state.subdirs.firstOrNull { cloudDirKey(it.id) == key }?.let { onOpenFolder(it.id, it.name); return }
+        state.files.firstOrNull { cloudFileKey(it.id) == key }?.let(::openFile)
+    }
+
+    fun pickAlbums(fileIds: List<String>) {
+        scope.launch {
+            loadAllAlbumsOrShowError(app.albumRepository, context, notices)?.let { albumPick = AlbumPick(it, fileIds) }
+        }
+    }
+
+    fun pickPlaylist(fileIds: List<String>) {
+        scope.launch {
+            try {
+                playlistPick = PlaylistPick(app.musicRepository.listAllPlaylists(), fileIds)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notices.showSnackbar(cloudErrorMessage(context, e, app.networkStatus.hasNetwork))
+            }
+        }
+    }
+
+    val labels = CloudMenuLabels.current()
+    fun dirMenu(dir: CloudDirectory): List<List<CloudMenuAction>> = listOf(
+        listOf(CloudMenuAction(Icons.Outlined.Info, labels.info) { properties = CloudSelectionTargets(listOf(dir), emptyList()) }),
+        listOf(
+            CloudMenuAction(Icons.Outlined.Edit, labels.rename) { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
+            CloudMenuAction(Icons.Outlined.DriveFileMove, labels.move) { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
+        ),
+        listOf(CloudMenuAction(Icons.Outlined.Delete, labels.delete, destructive = true) { deleteTarget = CloudTarget.Dir(dir.id, dir.name) }),
+    )
+
+    fun fileMenu(file: CloudFileEntry): List<List<CloudMenuAction>> = listOf(
+        buildList {
+            add(CloudMenuAction(Icons.Outlined.Download, labels.download) { viewModel.download(file) })
+            if (file.isGalleryMedia) {
+                add(CloudMenuAction(Icons.Outlined.FavoriteBorder, labels.favorite) { viewModel.addToFavorites(listOf(file.fileId)) })
+                add(CloudMenuAction(Icons.Outlined.LibraryAdd, labels.album) { pickAlbums(listOf(file.fileId)) })
+            }
+            if (file.isAudio) {
+                add(CloudMenuAction(Icons.AutoMirrored.Outlined.PlaylistAdd, labels.playlist) { pickPlaylist(listOf(file.fileId)) })
+            }
+            add(CloudMenuAction(Icons.Outlined.Info, labels.info) { properties = CloudSelectionTargets(emptyList(), listOf(file)) })
+        },
+        listOf(
+            CloudMenuAction(Icons.Outlined.Edit, labels.rename) { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+            CloudMenuAction(Icons.Outlined.DriveFileMove, labels.move) { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+        ),
+        listOf(CloudMenuAction(Icons.Outlined.Delete, labels.delete, destructive = true) { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) }),
+    )
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         floatingActionButton = {
-            Box {
-                FloatingActionButton(onClick = { fabMenu = true }) {
-                    Icon(Icons.Filled.Add, contentDescription = null)
-                }
-                DropdownMenu(expanded = fabMenu, onDismissRequest = { fabMenu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.files_action_create_folder)) },
-                        leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, contentDescription = null) },
-                        onClick = { fabMenu = false; showCreate = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.cloud_upload_media)) },
-                        leadingIcon = { Icon(Icons.Outlined.UploadFile, contentDescription = null) },
-                        onClick = {
-                            fabMenu = false
-                            mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.cloud_upload_document)) },
-                        leadingIcon = { Icon(Icons.Outlined.InsertDriveFile, contentDescription = null) },
-                        onClick = { fabMenu = false; docPicker.launch(arrayOf("*/*")) },
-                    )
+            if (!selecting) {
+                Box {
+                    FloatingActionButton(onClick = { fabMenu = true }) {
+                        Icon(Icons.Filled.Add, contentDescription = null)
+                    }
+                    DropdownMenu(expanded = fabMenu, onDismissRequest = { fabMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.files_action_create_folder)) },
+                            leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, contentDescription = null) },
+                            onClick = { fabMenu = false; showCreate = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.cloud_upload_media)) },
+                            leadingIcon = { Icon(Icons.Outlined.UploadFile, contentDescription = null) },
+                            onClick = {
+                                fabMenu = false
+                                mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.cloud_upload_document)) },
+                            leadingIcon = { Icon(Icons.Outlined.InsertDriveFile, contentDescription = null) },
+                            onClick = { fabMenu = false; docPicker.launch(arrayOf("*/*")) },
+                        )
+                    }
                 }
             }
         },
@@ -195,67 +302,82 @@ fun CloudBrowserScreen(
                 onRefresh = viewModel::reloadAndWait,
                 header = {
                     TopAppBar(
-                        title = { Text(title, maxLines = 1) },
+                        title = {
+                            if (selecting) {
+                                Text(stringResource(R.string.cloud_selected_count, state.selected.size), maxLines = 1)
+                            } else {
+                                Text(title, maxLines = 1)
+                            }
+                        },
                         windowInsets = WindowInsets(0, 0, 0, 0),
                         navigationIcon = {
-                            IconButton(onClick = onNavigateUp) {
-                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
+                            if (selecting) {
+                                IconButton(onClick = { if (!state.isProcessing) viewModel.clearSelection() }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.files_action_clear_selection))
+                                }
+                            } else {
+                                IconButton(onClick = onNavigateUp) {
+                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
+                                }
                             }
                         },
                         actions = {
-                            IconButton(onClick = {
-                                gridView = !gridView
-                                setCloudBrowserGridView(context, gridView)
-                            }) {
-                                Icon(
-                                    if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
-                                    contentDescription = stringResource(if (gridView) R.string.cloud_view_list else R.string.cloud_view_grid),
-                                )
+                            if (selecting) {
+                                IconButton(
+                                    enabled = !state.isProcessing,
+                                    onClick = { viewModel.setSelection(orderedKeys.toSet()) },
+                                ) {
+                                    Icon(Icons.Outlined.SelectAll, contentDescription = stringResource(R.string.files_action_select_all))
+                                }
+                            } else {
+                                IconButton(onClick = {
+                                    gridView = !gridView
+                                    setCloudBrowserGridView(context, gridView)
+                                }) {
+                                    Icon(
+                                        if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
+                                        contentDescription = stringResource(if (gridView) R.string.cloud_view_list else R.string.cloud_view_grid),
+                                    )
+                                }
                             }
                         },
                     )
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val bottomPadding = if (selecting) 120.dp else 96.dp
                 if (gridView) {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(112.dp),
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().dragSelection(dragController, ::onItemTap),
                         state = gridState,
-                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
+                        userScrollEnabled = !dragging,
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = bottomPadding),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (state.crumbs.isNotEmpty()) {
                             item(span = { GridItemSpan(maxLineSpan) }) { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
                         }
-                        gridItems(state.subdirs, key = { "d-${it.id}" }) { dir ->
-                            GridCell(
+                        items(state.subdirs.size, key = { cloudDirKey(state.subdirs[it].id) }) { index ->
+                            val dir = state.subdirs[index]
+                            CloudFolderGridTile(
                                 name = dir.name,
-                                onOpen = { onOpenFolder(dir.id, dir.name) },
-                                onRename = { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                onMove = { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                onDelete = { deleteTarget = CloudTarget.Dir(dir.id, dir.name) },
-                            ) {
-                                FolderTile(dir.iconKey, dir.iconColor, Modifier.fillMaxSize(), size = androidx.compose.ui.unit.Dp.Unspecified, glyphSize = 40.dp)
-                            }
+                                iconKey = dir.iconKey,
+                                iconColor = dir.iconColor,
+                                selecting = selecting,
+                                selected = cloudDirKey(dir.id) in state.selected,
+                                menu = dirMenu(dir),
+                            )
                         }
-                        gridItems(state.files, key = { "f-${it.id}" }) { file ->
-                            GridCell(
-                                name = file.name,
-                                onOpen = {
-                                    if (file.asset.kind == CloudMediaKind.PHOTO || file.asset.isVideo) {
-                                        viewerAsset = file.asset
-                                    } else {
-                                        openRemote(file.fileId, file.name) { }
-                                    }
-                                },
-                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
-                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
-                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
-                            ) {
-                                FileGridPreview(file)
-                            }
+                        items(state.files.size, key = { cloudFileKey(state.files[it].id) }) { index ->
+                            val file = state.files[index]
+                            CloudFileGridTile(
+                                file = file,
+                                selecting = selecting,
+                                selected = cloudFileKey(file.id) in state.selected,
+                                menu = fileMenu(file),
+                            )
                         }
                         if (state.isLoadingMore) {
                             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -266,38 +388,31 @@ fun CloudBrowserScreen(
                         }
                     }
                 } else {
-                    LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                    LazyColumn(
+                        Modifier.fillMaxSize().dragSelection(dragController, ::onItemTap),
+                        state = listState,
+                        userScrollEnabled = !dragging,
+                        contentPadding = PaddingValues(bottom = bottomPadding),
+                    ) {
                         if (state.crumbs.isNotEmpty()) {
                             item { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
                         }
-                        items(state.subdirs, key = { "d-${it.id}" }) { dir ->
-                            ListItem(
-                                headlineContent = { Text(dir.name) },
-                                leadingContent = { FolderTile(dir.iconKey, dir.iconColor) },
-                                trailingContent = {
-                                    ItemMenu(
-                                        onRename = { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                        onMove = { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                        onDelete = { deleteTarget = CloudTarget.Dir(dir.id, dir.name) },
-                                    )
-                                },
-                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                                modifier = Modifier.clickable { onOpenFolder(dir.id, dir.name) },
+                        items(state.subdirs, key = { cloudDirKey(it.id) }) { dir ->
+                            CloudListRow(
+                                name = dir.name,
+                                selecting = selecting,
+                                selected = cloudDirKey(dir.id) in state.selected,
+                                menu = dirMenu(dir),
+                                leading = { FolderTile(dir.iconKey, dir.iconColor) },
                             )
                         }
-                        items(state.files, key = { "f-${it.id}" }) { file ->
-                            FileRow(
-                                file = file,
-                                onOpen = {
-                                    if (file.asset.kind == CloudMediaKind.PHOTO || file.asset.isVideo) {
-                                        viewerAsset = file.asset
-                                    } else {
-                                        openRemote(file.fileId, file.name) { }
-                                    }
-                                },
-                                onRename = { renameTarget = CloudTarget.File(file.id, file.name, file.fileId) },
-                                onMove = { moveTarget = CloudTarget.File(file.id, file.name, file.fileId) },
-                                onDelete = { deleteTarget = CloudTarget.File(file.id, file.name, file.fileId) },
+                        items(state.files, key = { cloudFileKey(it.id) }) { file ->
+                            CloudListRow(
+                                name = file.name,
+                                selecting = selecting,
+                                selected = cloudFileKey(file.id) in state.selected,
+                                menu = fileMenu(file),
+                                leading = { CloudFileListLeading(file) },
                             )
                         }
                         if (state.isLoadingMore) {
@@ -332,6 +447,28 @@ fun CloudBrowserScreen(
             }
             if (state.isLoading || state.isUploading) {
                 LoadingIndicator(Modifier.align(Alignment.Center))
+            }
+            if (selecting) {
+                val busy = state.isProcessing
+                SelectionActionBar(
+                    modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { actionBarHeightPx = it.height },
+                    actions = buildList {
+                        add(SelectionAction(Icons.Outlined.DriveFileMove, labels.move, enabled = !busy) { moveSelection = true })
+                        if (targets.mediaFileIds.isNotEmpty()) {
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, labels.album, enabled = !busy) { pickAlbums(targets.mediaFileIds) })
+                            add(SelectionAction(Icons.Outlined.FavoriteBorder, labels.favorite, enabled = !busy) {
+                                viewModel.addToFavorites(targets.mediaFileIds)
+                            })
+                        }
+                        if (targets.audioFileIds.isNotEmpty()) {
+                            add(SelectionAction(Icons.AutoMirrored.Outlined.PlaylistAdd, labels.playlist, enabled = !busy) {
+                                pickPlaylist(targets.audioFileIds)
+                            })
+                        }
+                        add(SelectionAction(Icons.Outlined.Info, labels.info, enabled = targets.count > 0) { properties = targets })
+                        add(SelectionAction(Icons.Outlined.Delete, labels.delete, enabled = !busy, loading = busy) { deleteSelection = true })
+                    },
+                )
             }
         }
     }
@@ -386,9 +523,29 @@ fun CloudBrowserScreen(
             },
         )
     }
+    if (deleteSelection) {
+        AlertDialog(
+            onDismissRequest = { deleteSelection = false },
+            title = { Text(stringResource(R.string.files_dialog_delete_title)) },
+            text = { Text(stringResource(R.string.cloud_delete_selected_message, targets.count)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteSelection = false
+                    val fileIds = targets.files.map { it.fileId }
+                    scope.launch {
+                        // Копии на устройстве удаляются первыми; отказ в системном диалоге отменяет удаление.
+                        if (localCopies.deleteLocalCopiesFirst(fileIds)) viewModel.deleteSelected()
+                    }
+                }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteSelection = false }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
+    }
     moveTarget?.let { target ->
         CloudMovePicker(
-            excludeId = (target as? CloudTarget.Dir)?.id,
+            excludeIds = setOfNotNull((target as? CloudTarget.Dir)?.id),
             onPicked = { dest ->
                 moveTarget = null
                 when (target) {
@@ -397,6 +554,70 @@ fun CloudBrowserScreen(
                 }
             },
             onDismiss = { moveTarget = null },
+        )
+    }
+    if (moveSelection) {
+        CloudMovePicker(
+            excludeIds = targets.directories.mapTo(mutableSetOf()) { it.id },
+            onPicked = { dest ->
+                moveSelection = false
+                viewModel.moveSelected(dest)
+            },
+            onDismiss = { moveSelection = false },
+        )
+    }
+    albumPick?.let { pick ->
+        CloudAlbumPickerDialog(
+            albums = pick.albums,
+            enabled = !state.isProcessing,
+            onPick = { picked ->
+                albumPick = null
+                viewModel.addToAlbums(picked.map { it.id }, pick.fileIds)
+            },
+            onDismiss = { albumPick = null },
+        )
+    }
+    playlistPick?.let { pick ->
+        CloudPlaylistPickerSheet(
+            playlists = pick.playlists,
+            onPick = { playlist ->
+                playlistPick = null
+                viewModel.addToPlaylist(playlist.id, pick.fileIds)
+            },
+            onCreate = { name ->
+                playlistPick = null
+                viewModel.createPlaylistAndAdd(name, pick.fileIds)
+            },
+            onDismiss = { playlistPick = null },
+        )
+    }
+    properties?.let { target ->
+        CloudPropertiesSheet(targets = target, onDismiss = { properties = null })
+    }
+}
+
+/** Подписи действий меню и панели выбора. */
+private data class CloudMenuLabels(
+    val download: String,
+    val favorite: String,
+    val album: String,
+    val playlist: String,
+    val info: String,
+    val rename: String,
+    val move: String,
+    val delete: String,
+) {
+    companion object {
+        @Composable
+        fun current() = CloudMenuLabels(
+            download = stringResource(R.string.viewer_action_download),
+            favorite = stringResource(R.string.media_add_favorite),
+            album = stringResource(R.string.viewer_action_album),
+            playlist = stringResource(R.string.cloud_action_playlist),
+            info = stringResource(R.string.viewer_action_info),
+            rename = stringResource(R.string.files_action_rename),
+            move = stringResource(R.string.files_action_move),
+            delete = stringResource(R.string.files_action_delete),
         )
     }
 }
@@ -421,68 +642,6 @@ private fun Breadcrumbs(crumbs: List<Pair<String, String>>, onOpen: (String, Str
     }
 }
 
-@Composable
-private fun FileRow(
-    file: CloudFileEntry,
-    onOpen: () -> Unit,
-    onRename: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val hasPreview = file.asset.previews.isNotEmpty()
-    ListItem(
-        headlineContent = { Text(file.name, maxLines = 1) },
-        leadingContent = {
-            if (hasPreview) {
-                MediaThumb(
-                    model = file.asset.previewModel(128),
-                    isVideo = file.asset.isVideo,
-                    contentDescription = file.name,
-                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)),
-                )
-            } else {
-                Icon(MimeIcon.iconFor(MimeIcon.mimeFor(file.name), file.name), contentDescription = null)
-            }
-        },
-        trailingContent = {
-            ItemMenu(onRename = onRename, onMove = onMove, onDelete = onDelete)
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onOpen),
-    )
-}
-
-@Composable
-private fun ItemMenu(
-    onRename: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { open = true }) {
-            Icon(Icons.Outlined.MoreVert, contentDescription = null)
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.files_action_rename)) },
-                leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
-                onClick = { open = false; onRename() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.files_action_move)) },
-                leadingIcon = { Icon(Icons.Outlined.DriveFileMove, contentDescription = null) },
-                onClick = { open = false; onMove() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.files_action_delete)) },
-                leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
-                onClick = { open = false; onDelete() },
-            )
-        }
-    }
-}
-
 private const val CLOUD_BROWSER_PREFS = "barkcloud_cloud_browser"
 private const val KEY_GRID_VIEW = "grid_view"
 
@@ -492,51 +651,3 @@ private fun cloudBrowserGridView(context: Context): Boolean =
 
 private fun setCloudBrowserGridView(context: Context, enabled: Boolean) =
     context.getSharedPreferences(CLOUD_BROWSER_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_GRID_VIEW, enabled).apply()
-
-@Composable
-private fun GridCell(
-    name: String,
-    onOpen: () -> Unit,
-    onRename: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit,
-    preview: @Composable () -> Unit,
-) {
-    Column(Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onOpen)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.medium)) { preview() }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                name,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(start = 4.dp, top = 4.dp),
-            )
-            ItemMenu(onRename = onRename, onMove = onMove, onDelete = onDelete)
-        }
-    }
-}
-
-@Composable
-private fun FileGridPreview(file: CloudFileEntry) {
-    if (file.asset.previews.isNotEmpty()) {
-        MediaThumb(
-            model = file.asset.previewModel(256),
-            isVideo = file.asset.isVideo,
-            contentDescription = file.name,
-            modifier = Modifier.fillMaxSize(),
-        )
-    } else {
-        Box(
-            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                MimeIcon.iconFor(MimeIcon.mimeFor(file.name), file.name),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(40.dp),
-            )
-        }
-    }
-}
