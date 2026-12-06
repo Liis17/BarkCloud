@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.trash
 
 import android.view.HapticFeedbackConstants
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
@@ -29,8 +30,6 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
@@ -78,7 +77,7 @@ fun TrashScreen(
     viewModel: TrashViewModel = viewModel(factory = TrashViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val listState = rememberLazyListState()
     var showEmptyConfirm by remember { mutableStateOf(false) }
     var showDeleteSelected by remember { mutableStateOf(false) }
@@ -112,7 +111,6 @@ fun TrashScreen(
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             RefreshableContentSurface(

@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.settings
 
 import androidx.compose.foundation.clickable
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,8 +33,6 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -62,7 +61,7 @@ fun SettingsScreen(
     viewModel: ProfileViewModel = viewModel(factory = ProfileViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     LaunchedEffectOnce { viewModel.load() }
 
     androidx.compose.runtime.LaunchedEffect(state.snackbar) {
@@ -84,7 +83,6 @@ fun SettingsScreen(
                 windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             Column(

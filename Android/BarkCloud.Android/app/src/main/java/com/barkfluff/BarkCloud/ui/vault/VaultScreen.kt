@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.vault
 
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -34,8 +35,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -100,7 +99,7 @@ fun VaultScreen(
     val unlockTitle = stringResource(R.string.vault_unlock_button)
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     val gridState = rememberLazyGridState()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
     var showDeleteSelected by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
@@ -158,7 +157,6 @@ fun VaultScreen(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (state.lockState) {

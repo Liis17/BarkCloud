@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
 import android.animation.ValueAnimator
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import android.app.Activity
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,8 +36,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -90,7 +89,7 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
     val deletion by viewModel.deletionState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val snackbar = remember { SnackbarHostState() }
+    val snackbar = rememberNoticeHostState()
     var phase by rememberSaveable { mutableStateOf(CleanupPhase.Idle) }
     var freedBytes by rememberSaveable { mutableLongStateOf(0L) }
     var departing by remember { mutableStateOf<List<DeviceMedia>>(emptyList()) }
@@ -130,7 +129,6 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
             phase = CleanupPhase.Done
             departing = emptyList()
         },
-        snackbarHost = { SnackbarHost(snackbar) },
         onClean = {
             phase = CleanupPhase.Checking
             scope.launch {

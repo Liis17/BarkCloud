@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.favorites
 
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -29,8 +30,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -84,7 +83,7 @@ fun FavoritesScreen(
     viewModel: FavoritesViewModel = viewModel(factory = FavoritesViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
@@ -125,7 +124,6 @@ fun FavoritesScreen(
     CloudMediaTransitionLayout(viewer?.id) {
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 RefreshableContentSurface(

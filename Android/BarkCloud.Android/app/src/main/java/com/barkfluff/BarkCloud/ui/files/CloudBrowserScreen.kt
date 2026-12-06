@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.files
 
 import kotlinx.coroutines.launch
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
 
@@ -60,8 +61,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -110,7 +109,7 @@ fun CloudBrowserScreen(
     viewModel: CloudBrowserViewModel = viewModel(factory = CloudBrowserViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val openRemote = rememberRemoteOpener()
     var viewerAsset by remember { mutableStateOf<MediaAsset?>(null) }
     val viewerAssets = remember(state.files) {
@@ -163,7 +162,6 @@ fun CloudBrowserScreen(
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             Box {
                 FloatingActionButton(onClick = { fabMenu = true }) {

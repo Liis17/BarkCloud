@@ -347,30 +347,32 @@ fun CloudMediaViewer(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         HideStatusBarInDialog()
-        AnimatedVisibility(
-            visibleState = visibility,
-            modifier = Modifier.fillMaxSize().zIndex(1f),
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-        ) {
-            val asset = retainedAsset ?: selectedAsset
-            if (asset != null) {
-                if (assets.isEmpty() && !listWasEmptyAtOpen) {
-                    LaunchedEffect(asset.viewerId) { onDismiss() }
-                } else {
-                    val viewerAssets = if (assets.isEmpty()) listOf(asset) else distinctViewerAssets(assets)
-                    val initialIndex = viewerAssets.indexOfFirst { it.viewerId == asset.viewerId }.coerceAtLeast(0)
-                    key(asset.viewerId) {
-                        CloudMediaViewerContent(
-                            assets = viewerAssets,
-                            initialIndex = initialIndex,
-                            isOpen = selectedAsset?.viewerId == asset.viewerId,
-                            onDismiss = onDismiss,
-                            infoEnabled = infoEnabled,
-                            onDelete = onDelete,
-                            pagination = pagination,
-                            onPageNearEnd = onPageNearEnd,
-                        )
+        NoticeHost {
+            AnimatedVisibility(
+                visibleState = visibility,
+                modifier = Modifier.fillMaxSize().zIndex(1f),
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+            ) {
+                val asset = retainedAsset ?: selectedAsset
+                if (asset != null) {
+                    if (assets.isEmpty() && !listWasEmptyAtOpen) {
+                        LaunchedEffect(asset.viewerId) { onDismiss() }
+                    } else {
+                        val viewerAssets = if (assets.isEmpty()) listOf(asset) else distinctViewerAssets(assets)
+                        val initialIndex = viewerAssets.indexOfFirst { it.viewerId == asset.viewerId }.coerceAtLeast(0)
+                        key(asset.viewerId) {
+                            CloudMediaViewerContent(
+                                assets = viewerAssets,
+                                initialIndex = initialIndex,
+                                isOpen = selectedAsset?.viewerId == asset.viewerId,
+                                onDismiss = onDismiss,
+                                infoEnabled = infoEnabled,
+                                onDelete = onDelete,
+                                pagination = pagination,
+                                onPageNearEnd = onPageNearEnd,
+                            )
+                        }
                     }
                 }
             }
