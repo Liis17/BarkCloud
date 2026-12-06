@@ -190,8 +190,9 @@ fun CloudBrowserScreen(
     LaunchedEffect(directoryId) { viewModel.start(directoryId) }
     LaunchedEffect(state.snackbar) {
         val msg = state.snackbar ?: return@LaunchedEffect
-        notices.showSnackbar(msg)
         viewModel.snackbarShown()
+        // Показ живёт в области экрана: перезагрузка списка не обрывает уже показанное сообщение.
+        scope.launch { notices.showSnackbar(msg) }
     }
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -216,6 +217,10 @@ fun CloudBrowserScreen(
         }
         state.subdirs.firstOrNull { cloudDirKey(it.id) == key }?.let { onOpenFolder(it.id, it.name); return }
         state.files.firstOrNull { cloudFileKey(it.id) == key }?.let(::openFile)
+    }
+
+    fun onItemLongPress(key: String) {
+        if (!state.isProcessing) viewModel.setSelection(state.selected + key)
     }
 
     fun pickAlbums(fileIds: List<String>) {
@@ -361,22 +366,26 @@ fun CloudBrowserScreen(
                         }
                         items(state.subdirs.size, key = { cloudDirKey(state.subdirs[it].id) }) { index ->
                             val dir = state.subdirs[index]
+                            val key = cloudDirKey(dir.id)
                             CloudFolderGridTile(
+                                modifier = Modifier.cloudItemSemantics({ onItemTap(key) }, { onItemLongPress(key) }),
                                 name = dir.name,
                                 iconKey = dir.iconKey,
                                 iconColor = dir.iconColor,
                                 selecting = selecting,
                                 selected = cloudDirKey(dir.id) in state.selected,
-                                menu = dirMenu(dir),
+                                menu = remember(dir, labels) { dirMenu(dir) },
                             )
                         }
                         items(state.files.size, key = { cloudFileKey(state.files[it].id) }) { index ->
                             val file = state.files[index]
+                            val key = cloudFileKey(file.id)
                             CloudFileGridTile(
+                                modifier = Modifier.cloudItemSemantics({ onItemTap(key) }, { onItemLongPress(key) }),
                                 file = file,
                                 selecting = selecting,
                                 selected = cloudFileKey(file.id) in state.selected,
-                                menu = fileMenu(file),
+                                menu = remember(file, labels) { fileMenu(file) },
                             )
                         }
                         if (state.isLoadingMore) {
@@ -398,20 +407,24 @@ fun CloudBrowserScreen(
                             item { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
                         }
                         items(state.subdirs, key = { cloudDirKey(it.id) }) { dir ->
+                            val key = cloudDirKey(dir.id)
                             CloudListRow(
+                                modifier = Modifier.cloudItemSemantics({ onItemTap(key) }, { onItemLongPress(key) }),
                                 name = dir.name,
                                 selecting = selecting,
                                 selected = cloudDirKey(dir.id) in state.selected,
-                                menu = dirMenu(dir),
+                                menu = remember(dir, labels) { dirMenu(dir) },
                                 leading = { FolderTile(dir.iconKey, dir.iconColor) },
                             )
                         }
                         items(state.files, key = { cloudFileKey(it.id) }) { file ->
+                            val key = cloudFileKey(file.id)
                             CloudListRow(
+                                modifier = Modifier.cloudItemSemantics({ onItemTap(key) }, { onItemLongPress(key) }),
                                 name = file.name,
                                 selecting = selecting,
                                 selected = cloudFileKey(file.id) in state.selected,
-                                menu = fileMenu(file),
+                                menu = remember(file, labels) { fileMenu(file) },
                                 leading = { CloudFileListLeading(file) },
                             )
                         }

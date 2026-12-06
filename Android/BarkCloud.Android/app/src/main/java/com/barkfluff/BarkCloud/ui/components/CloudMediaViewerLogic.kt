@@ -72,10 +72,16 @@ internal fun cloudMediaStoreTarget(isVideo: Boolean, mimeType: String): CloudMed
         relativePath = if (isVideo) "Movies/BarkCloud" else "Pictures/BarkCloud",
     )
 
-/** Куда сохранить скачанный облачный файл: фото и видео — в медиатеку, музыка — в «Music», остальное — в «Download». */
-internal fun cloudFileStoreTarget(kind: CloudMediaKind, mimeType: String): CloudMediaStoreTarget = when (kind) {
-    CloudMediaKind.PHOTO, CloudMediaKind.VIDEO -> cloudMediaStoreTarget(kind.isVideo, mimeType)
-    CloudMediaKind.AUDIO -> CloudMediaStoreTarget(CloudMediaStoreCollection.AUDIO, mimeType, "Music/BarkCloud")
+/**
+ * Куда сохранить скачанный облачный файл: фото и видео — в медиатеку, музыка — в «Music», остальное —
+ * в «Download». Коллекции медиа принимают только свой MIME, поэтому файл с неизвестным расширением
+ * уходит в «Download».
+ */
+internal fun cloudFileStoreTarget(kind: CloudMediaKind, mimeType: String): CloudMediaStoreTarget = when {
+    kind == CloudMediaKind.PHOTO && mimeType.startsWith("image/") -> cloudMediaStoreTarget(isVideo = false, mimeType)
+    kind == CloudMediaKind.VIDEO && mimeType.startsWith("video/") -> cloudMediaStoreTarget(isVideo = true, mimeType)
+    kind == CloudMediaKind.AUDIO && mimeType.startsWith("audio/") ->
+        CloudMediaStoreTarget(CloudMediaStoreCollection.AUDIO, mimeType, "Music/BarkCloud")
     else -> CloudMediaStoreTarget(CloudMediaStoreCollection.DOWNLOADS, mimeType, "Download/BarkCloud")
 }
 

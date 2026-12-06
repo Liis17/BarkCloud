@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.navigation
 
 import androidx.compose.animation.AnimatedVisibility
+import com.barkfluff.BarkCloud.ui.components.NoticeHost
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -53,6 +54,12 @@ private const val ROUTE_RESET = "reset"
 
 @Composable
 fun RootNavGraph(deepLink: DeepLinkEvent? = null) {
+    // Очередь уведомлений-капсул общая для всех экранов окна (см. NoticeHost).
+    NoticeHost { RootNavGraphContent(deepLink) }
+}
+
+@Composable
+private fun RootNavGraphContent(deepLink: DeepLinkEvent?) {
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
     val sessionActive = app.globalParam.sessionActive.collectAsStateWithLifecycle()

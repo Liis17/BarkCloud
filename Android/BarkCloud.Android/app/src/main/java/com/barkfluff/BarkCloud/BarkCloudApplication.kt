@@ -109,6 +109,8 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var albumRepository: AlbumRepository
+        private set
+
     lateinit var musicRepository: MusicRepository
         private set
 

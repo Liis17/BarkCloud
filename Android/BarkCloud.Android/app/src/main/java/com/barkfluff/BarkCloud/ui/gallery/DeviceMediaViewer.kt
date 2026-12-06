@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
-import com.barkfluff.BarkCloud.ui.components.NoticeHost
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -109,23 +108,21 @@ fun DeviceMediaViewer(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         HideStatusBarInDialog()
-        NoticeHost {
-            AnimatedVisibility(
-                visibleState = visibility,
-                modifier = Modifier.fillMaxSize().zIndex(1f),
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(180)),
-            ) {
-                key(shown.mediaKey) {
-                    DeviceMediaPager(
-                        items = pagerItems,
-                        initialIndex = pagerItems.indexOfFirst { it.mediaKey == shown.mediaKey }.coerceAtLeast(0),
-                        isOpen = selected?.mediaKey == shown.mediaKey,
-                        onDismiss = onDismiss,
-                        onDelete = onDelete,
-                        onShare = onShare,
-                    )
-                }
+        AnimatedVisibility(
+            visibleState = visibility,
+            modifier = Modifier.fillMaxSize().zIndex(1f),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+        ) {
+            key(shown.mediaKey) {
+                DeviceMediaPager(
+                    items = pagerItems,
+                    initialIndex = pagerItems.indexOfFirst { it.mediaKey == shown.mediaKey }.coerceAtLeast(0),
+                    isOpen = selected?.mediaKey == shown.mediaKey,
+                    onDismiss = onDismiss,
+                    onDelete = onDelete,
+                    onShare = onShare,
+                )
             }
         }
     }

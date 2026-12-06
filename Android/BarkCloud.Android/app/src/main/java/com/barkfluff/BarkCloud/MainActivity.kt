@@ -21,7 +21,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.barkfluff.BarkCloud.ui.navigation.RootNavGraph
-import com.barkfluff.BarkCloud.ui.components.NoticeHost
 import com.barkfluff.BarkCloud.ui.theme.BarkCloudTheme
 
 data class DeepLinkEvent(val uri: Uri, val sequence: Int)
@@ -52,7 +51,7 @@ class MainActivity : ComponentActivity() {
         deepLink = initialDeepLinkEvent(intent?.data, restored = savedInstanceState != null, sequence = deepLinkSequence)
         setContent {
             BarkCloudTheme {
-                NoticeHost { RootNavGraph(deepLink = deepLink) }
+                RootNavGraph(deepLink = deepLink)
             }
         }
     }

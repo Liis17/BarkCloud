@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -155,11 +158,12 @@ private fun CloudGridTile(
     menuTitle: String,
     menu: List<List<CloudMenuAction>>,
     background: @Composable BoxScope.() -> Unit,
+    modifier: Modifier = Modifier,
     typeBadge: (@Composable () -> Unit)? = null,
 ) {
     val shape = MaterialTheme.shapes.medium
     Box(
-        Modifier
+        modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clip(shape)
@@ -200,9 +204,11 @@ internal fun CloudFolderGridTile(
     selecting: Boolean,
     selected: Boolean,
     menu: List<List<CloudMenuAction>>,
+    modifier: Modifier = Modifier,
 ) {
     CloudGridTile(
         name = name,
+        modifier = modifier,
         selecting = selecting,
         selected = selected,
         hasPreview = false,
@@ -226,6 +232,7 @@ internal fun CloudFileGridTile(
     selecting: Boolean,
     selected: Boolean,
     menu: List<List<CloudMenuAction>>,
+    modifier: Modifier = Modifier,
 ) {
     val typeKey = fileTypeIconKey(file.name, file.asset.kind)
     val fallbackIcon = MimeIcon.iconFor(MimeIcon.mimeFor(file.name), file.name)
@@ -233,6 +240,7 @@ internal fun CloudFileGridTile(
     if (!hasPreview) {
         CloudGridTile(
             name = file.name,
+            modifier = modifier,
             selecting = selecting,
             selected = selected,
             hasPreview = false,
@@ -249,6 +257,7 @@ internal fun CloudFileGridTile(
     val typeIcon = rememberFolderIcon(typeKey) ?: fallbackIcon
     CloudGridTile(
         name = file.name,
+        modifier = modifier,
         selecting = selecting,
         selected = selected,
         hasPreview = true,
@@ -313,8 +322,10 @@ internal fun CloudListRow(
     selected: Boolean,
     menu: List<List<CloudMenuAction>>,
     leading: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     ListItem(
+        modifier = modifier,
         headlineContent = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         leadingContent = leading,
         trailingContent = {
@@ -342,4 +353,13 @@ internal fun CloudFileListLeading(file: CloudFileEntry) {
     } else {
         Icon(MimeIcon.iconFor(MimeIcon.mimeFor(file.name), file.name), contentDescription = null)
     }
+}
+
+/**
+ * Действия элемента для TalkBack и Switch Access: касания обрабатывает контейнер (`dragSelection`),
+ * поэтому открытие и начало выбора объявляются в семантике явно.
+ */
+internal fun Modifier.cloudItemSemantics(onClick: () -> Unit, onLongClick: () -> Unit): Modifier = semantics {
+    onClick { onClick(); true }
+    onLongClick { onLongClick(); true }
 }

@@ -30,5 +30,10 @@ class FileTypeIconsTest {
             CloudMediaStoreTarget(CloudMediaStoreCollection.DOWNLOADS, "application/pdf", "Download/BarkCloud"),
             cloudFileStoreTarget(CloudMediaKind.DOCUMENT, "application/pdf"),
         )
+        // Коллекция медиа отвергает чужой MIME: файл с неизвестным расширением сохраняется в «Download».
+        assertEquals(
+            CloudMediaStoreCollection.DOWNLOADS,
+            cloudFileStoreTarget(CloudMediaKind.AUDIO, "application/octet-stream").collection,
+        )
     }
 }

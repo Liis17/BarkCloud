@@ -320,22 +320,22 @@ class CloudBrowserViewModel(
     }
 
     /** Добавляет в избранное фото и видео; выбор сохраняется, чтобы с ним можно было сделать что-то ещё. */
-    fun addToFavorites(fileIds: List<String>) = runAction {
+    fun addToFavorites(fileIds: List<String>) = runAction(exclusive = false) {
         val outcome = runCloudBatch(fileIds) { cloudRepository.addFavorite(it) }
         appContext.getString(R.string.gallery_favorite_result, outcome.succeeded.size, fileIds.size)
     }
 
-    fun addToAlbums(albumIds: List<String>, fileIds: List<String>) = runAction {
+    fun addToAlbums(albumIds: List<String>, fileIds: List<String>) = runAction(exclusive = false) {
         app.albumRepository.addItemsToAlbums(albumIds, fileIds)
         appContext.getString(R.string.cloud_album_added_count, fileIds.size)
     }
 
-    fun addToPlaylist(playlistId: String, fileIds: List<String>) = runAction {
+    fun addToPlaylist(playlistId: String, fileIds: List<String>) = runAction(exclusive = false) {
         app.musicRepository.addTracks(playlistId, fileIds)
         appContext.getString(R.string.cloud_playlist_added, fileIds.size)
     }
 
-    fun createPlaylistAndAdd(name: String, fileIds: List<String>) = runAction {
+    fun createPlaylistAndAdd(name: String, fileIds: List<String>) = runAction(exclusive = false) {
         val playlist = app.musicRepository.createPlaylist(name.trim())
         app.musicRepository.addTracks(playlist.id, fileIds)
         appContext.getString(R.string.cloud_playlist_added, fileIds.size)
@@ -353,8 +353,8 @@ class CloudBrowserViewModel(
     private val app: BarkCloudApplication get() = appContext as BarkCloudApplication
 
     /**
-     * Действие над выбором. [exclusive] блокирует панель выбора на время выполнения; скачивание
-     * идёт в фоне и панель не занимает. Ошибка превращается в сообщение.
+     * Действие над выбором. [exclusive] (удаление и перемещение выбора) блокирует панель выбора на время
+     * выполнения; добавления и скачивание идут в фоне и ничего не блокируют. Ошибка превращается в сообщение.
      */
     private fun runAction(exclusive: Boolean = true, action: suspend () -> String?) {
         if (exclusive && _state.value.isProcessing) return
