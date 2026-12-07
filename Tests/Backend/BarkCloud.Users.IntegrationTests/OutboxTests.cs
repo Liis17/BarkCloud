@@ -1,6 +1,7 @@
 using BarkCloud.GrpcServer;
 using BarkCloud.GrpcServer.Metrics;
 using BarkCloud.Shared.Queue.Users;
+using BarkCloud.Users.Features.ChangeBio;
 using BarkCloud.Users.Features.DeleteAccount;
 using BarkCloud.Users.Infrastructure;
 using BarkCloud.Users.Persistence.Contexts;
@@ -22,6 +23,37 @@ namespace BarkCloud.Users.IntegrationTests;
 
 public class OutboxTests
 {
+    [Fact]
+    public async Task ChangeBio_RabbitUnavailable_DeliversWhenConnectionRecovers()
+    {
+        await using var database = await PostgresUsersDatabase.CreateAsync();
+        await using var observer = new RabbitObserver();
+        await observer.StartAsync();
+        await using var proxy = new RabbitConnectionProxy(OutboxTestHost.RabbitAddress);
+        await using var producer = new OutboxTestHost(database, address: proxy.Address);
+        await producer.StartAsync();
+        using var scope = producer.Services.CreateScope();
+        var storage = scope.ServiceProvider.GetRequiredService<IUsersStorage>();
+        var user = await storage.CreateUser("alice", "Alice", "Smith", "alice@example.test");
+        var context = scope.ServiceProvider.GetRequiredService<UsersContext>();
+        var handler = new ChangeBioCommandHandler(DeleteAccountTests.CreateUserContext(user.Id), storage,
+            scope.ServiceProvider.GetRequiredService<UserInfoQueueSender>(),
+            NullLogger<ChangeBioCommandHandler>.Instance, context);
+
+        await handler.Handle(new ChangeBioCommand { Bio = "new bio" }, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        await using (var reader = database.CreateContext())
+        {
+            (await new UsersStorage(reader).GetById(user.Id))!.Bio.Should().Be("new bio");
+            (await reader.Set<OutboxMessage>().CountAsync()).Should().Be(1);
+        }
+
+        proxy.Enable();
+        (await observer.ReceiveAsync(1)).Should().ContainSingle().Which
+            .Should().BeOfType<UserChangedBio>().Which.NewBio.Should().Be("new bio");
+        await AssertDrained(database);
+    }
+
     [Fact]
     public async Task DeleteAccount_RabbitUnavailable_DeliversWhenConnectionRecovers()
     {

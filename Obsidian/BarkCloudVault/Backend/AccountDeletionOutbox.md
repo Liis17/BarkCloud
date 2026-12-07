@@ -4,13 +4,17 @@ Parent: [[Backend/Users]] · See also: [[Backend/Identity]], [[Backend/SessionRe
 
 ## Назначение
 
-Обеспечивает атомарное сохранение удаления профиля Users вместе с сообщением `UserDeleted`, а также фиксирует локальные транзакционные границы связанных операций Identity.
+Обеспечивает атомарное сохранение удаления профиля Users вместе с сообщением `UserDeleted` и профильных изменений вместе с `UserChanged*`, а также фиксирует локальные транзакционные границы связанных операций Identity.
 
 ## Источники
 
 | Файл | Символ | Роль |
 |---|---|---|
 | `Backend/BarkCloud.Users/Features/DeleteAccount/DeleteAccountCommandHandler.cs` | `DeleteAccountCommandHandler` | Транзакция удаления и публикации |
+| `Backend/BarkCloud.Users/Features/ChangeName/ChangeNameCommandHandler.cs` | `ChangeNameCommandHandler` | Транзакция изменения имени и события |
+| `Backend/BarkCloud.Users/Features/ChangeUsername/ChangeUsernameCommandHandler.cs` | `ChangeUsernameCommandHandler` | Транзакция изменения username и события |
+| `Backend/BarkCloud.Users/Features/ChangeBio/ChangeBioCommandHandler.cs` | `ChangeBioCommandHandler` | Транзакция изменения bio и события |
+| `Backend/BarkCloud.Users/Features/SetProfilePicture/SetProfilePictureCommandHandler.cs`, `Backend/BarkCloud.Users/Features/SetProfilePictureServer/SetProfilePictureServerCommandHandler.cs` | `SetProfilePictureCommandHandler`, `SetProfilePictureServerCommandHandler` | Транзакция пользовательского и серверного изменения аватара с событием |
 | `Backend/BarkCloud.Users/Infrastructure/UserInfoQueueSender.cs` | `UserDeletedEvent` | Публикация через MassTransit Bus Outbox |
 | `Backend/BarkCloud.Users/Program.cs` | `AddEntityFrameworkOutbox` | PostgreSQL Bus Outbox |
 | `Backend/BarkCloud.Users/Persistence/Contexts/UsersContext.cs` | `UsersContext` | Inbox/outbox модели и каскадные связи |
@@ -19,7 +23,7 @@ Parent: [[Backend/Users]] · See also: [[Backend/Identity]], [[Backend/SessionRe
 
 ## Поведение
 
-`DeleteAccountCommandHandler` открывает транзакцию `UsersContext`, удаляет пользователя с каскадными контактами, устройствами и privacy, публикует `UserDeleted` через scoped `IPublishEndpoint` и коммитит. Bus Outbox сохраняет событие в PostgreSQL; доставку в RabbitMQ выполняет MassTransit. Отказ до фиксации транзакции откатывает и удаление, и событие. Имена и другие профильные события тоже проходят через Bus Outbox, но обновление профиля и запись outbox не объединены общим явным transaction scope.
+`DeleteAccountCommandHandler` открывает транзакцию `UsersContext`, удаляет пользователя с каскадными контактами, устройствами и privacy, публикует `UserDeleted` через scoped `IPublishEndpoint` и коммитит. Команды изменения имени, username, bio и аватара (включая серверный путь установки аватара) так же оборачивают сохранение профиля и запись соответствующего `UserChanged*` в одну транзакцию `UsersContext`. Bus Outbox сохраняет событие в PostgreSQL; доставку в RabbitMQ выполняет MassTransit. Ошибка сохранения события откатывает изменение профиля.
 
 `UserDeleted` независимо обрабатывают Identity и Files. В Identity consumer в одной транзакции отзывает сессии и удаляет пароль, свойства аутентификации, reset-запросы и коды подтверждения. Очистка других сервисов происходит асинхронно после публикации события.
 

@@ -1,6 +1,7 @@
 using BarkCloud.GrpcServer.XAuth;
 using BarkCloud.Shared.Exceptions.Identity;
 using BarkCloud.Users.Infrastructure;
+using BarkCloud.Users.Persistence.Contexts;
 using BarkCloud.Users.Persistence.Services;
 using BarkCloud.Users.Services;
 
@@ -16,16 +17,18 @@ public class ChangeUsernameCommandHandler : IRequestHandler<ChangeUsernameComman
     private readonly ReservedUsernamesService _reservedUsernamesService;
     private readonly UserInfoQueueSender _userInfoQueueSender;
     private readonly ILogger<ChangeUsernameCommandHandler> _logger;
+    private readonly UsersContext _context;
 
 
     public ChangeUsernameCommandHandler(UserContext userContext, IUsersStorage usersStorage, ReservedUsernamesService reservedUsernamesService,
-        UserInfoQueueSender userInfoQueueSender, ILogger<ChangeUsernameCommandHandler> logger)
+        UserInfoQueueSender userInfoQueueSender, ILogger<ChangeUsernameCommandHandler> logger, UsersContext context)
     {
         _userContext = userContext;
         _usersStorage = usersStorage;
         _reservedUsernamesService = reservedUsernamesService;
         _userInfoQueueSender = userInfoQueueSender;
         _logger = logger;
+        _context = context;
     }
 
     public async Task Handle(ChangeUsernameCommand request, CancellationToken cancellationToken)
@@ -44,6 +47,7 @@ public class ChangeUsernameCommandHandler : IRequestHandler<ChangeUsernameComman
             throw new UsernameReservedException();
         }
 
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
         await _usersStorage.ChangeUsername(_userContext.UserId, username);
 
         _logger.LogDebug(
@@ -52,6 +56,7 @@ public class ChangeUsernameCommandHandler : IRequestHandler<ChangeUsernameComman
         );
 
         await _userInfoQueueSender.UsernameChangedEvent(_userContext.UserId, username);
+        await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation(
             "Username успешно изменен для пользователя {UserId}",
