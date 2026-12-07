@@ -59,25 +59,55 @@ public class WebAuthnStorage : IWebAuthnStorage
 
         if (props is null)
         {
+            var userHandle = Guid.NewGuid().ToByteArray();
             props = new AuthUserProperty
             {
                 UserId = userId,
-                WebAuthnUserHandle = Guid.NewGuid().ToByteArray()
+                WebAuthnUserHandle = userHandle
             };
 
             await _context.AuthUserProperties.AddAsync(props);
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+                return userHandle;
+            }
+            catch (DbUpdateException exception) when (AuthUserPropertyInsertConflict.IsUserIdConflict(exception))
+            {
+                _context.Entry(props).State = EntityState.Detached;
+            }
 
-            return props.WebAuthnUserHandle!;
+            return await GetOrAssignUserHandle(userId, null);
         }
 
-        if (props.WebAuthnUserHandle is null || props.WebAuthnUserHandle.Length == 0)
+        if (props.WebAuthnUserHandle is not { Length: > 0 })
         {
-            props.WebAuthnUserHandle = Guid.NewGuid().ToByteArray();
-            await _context.SaveChangesAsync();
+            return await GetOrAssignUserHandle(userId, props.WebAuthnUserHandle);
         }
 
         return props.WebAuthnUserHandle!;
+    }
+
+    private async Task<byte[]> GetOrAssignUserHandle(long userId, byte[]? existingHandle)
+    {
+        var userHandle = Guid.NewGuid().ToByteArray();
+        var emptyHandle = Array.Empty<byte>();
+        var updated = await _context.AuthUserProperties
+            .Where(x => x.UserId == userId
+                        && (x.WebAuthnUserHandle == null
+                            || x.WebAuthnUserHandle == emptyHandle
+                            || x.WebAuthnUserHandle == existingHandle))
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.WebAuthnUserHandle, userHandle));
+
+        if (updated == 1)
+        {
+            return userHandle;
+        }
+
+        return await _context.AuthUserProperties.AsNoTracking()
+            .Where(x => x.UserId == userId)
+            .Select(x => x.WebAuthnUserHandle!)
+            .SingleAsync();
     }
 
     public async Task<long?> GetUserIdByUserHandle(byte[] userHandle, CancellationToken cancellationToken = default)

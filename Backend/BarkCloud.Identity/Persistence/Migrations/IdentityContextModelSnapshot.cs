@@ -106,6 +106,9 @@ namespace BarkCloud.Identity.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("UserId")
+                        .IsUnique();
+
                     b.ToTable("AuthUserProperties");
                 });
 

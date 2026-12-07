@@ -31,6 +31,8 @@ Android unit-тесты запускаются из `Android/BarkCloud.Android` 
 | `npm test` в `Backend/BarkCloud.Web/ClientApp` | Запускает Vitest |
 | `dotnet test <project.csproj> -c Release` | Запуск указанного .NET test-проекта |
 
+`Tests/Backend/BarkCloud.Identity.IntegrationTests/AuthPropertiesStorageUniqueUserIdTests.cs` использует PostgreSQL для проверки одновременного первого создания TOTP/email/reauth/WebAuthn состояния и отказа миграции при дубликатах без потери строк. Для него, как и для остальных Identity integration tests, задавай `BARKCLOUD_TEST_POSTGRES` только на изолированный тестовый сервер.
+
 ## Релизы приложений и версии образов
 
 Релизы клиентов, версии backend-образов и перенос образов в master описаны в [[Platform/CI]].
