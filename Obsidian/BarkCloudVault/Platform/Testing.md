@@ -46,7 +46,7 @@ Android Gradle принимает `androidReleaseVersionName` в формате 
 
 `BarkCloud.GrpcServer.Tests` проверяет нативные trace/span ID в HTTP payload Seq и Lognara, fallback для событий вне Activity, независимость sinks и shutdown. `BarkCloud.Files.Tests/Tracing/` проверяет реальную цепочку localhost HTTP → gRPC → MassTransit in-memory для sampled/unsampled контекста и сохранение заголовков Files bus outbox в SQLite без доставки. Тесты Identity покрывают сохранение контекста писем и отдельные spans повторных попыток; тесты Web — перенос контекста приватных очередей обслуживания и миграции.
 
-Проверки восстановления Users outbox и Quartz redelivery после перезапуска хостов находятся в соответствующих `BarkCloud.Users.IntegrationTests/OutboxTests.cs` и `BarkCloud.Files.IntegrationTests/UploadRedeliveryTests.cs`. Они требуют отдельных `BARKCLOUD_TEST_POSTGRES` и `BARKCLOUD_TEST_RABBITMQ`; in-memory транспорт и SQLite не заменяют эти проверки durable-доставки. Подробности контракта — [[Backend/GrpcServer]].
+Проверки атомарности профильного изменения и события через EF Bus Outbox находятся в `BarkCloud.Users.IntegrationTests/ProfileMutationOutboxTests.cs` и используют изолированную SQLite in-memory базу. Проверки восстановления Users outbox и Quartz redelivery после перезапуска хостов находятся в `BarkCloud.Users.IntegrationTests/OutboxTests.cs` и `BarkCloud.Files.IntegrationTests/UploadRedeliveryTests.cs`. Они требуют отдельных `BARKCLOUD_TEST_POSTGRES` и `BARKCLOUD_TEST_RABBITMQ`; in-memory транспорт и SQLite не заменяют проверки durable-доставки. Подробности контракта — [[Backend/GrpcServer]].
 
 ## BarkCloud Builder
 

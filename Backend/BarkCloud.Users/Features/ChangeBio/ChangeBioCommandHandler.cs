@@ -1,6 +1,7 @@
 using BarkCloud.GrpcServer.XAuth;
 using BarkCloud.Shared.Exceptions.Users;
 using BarkCloud.Users.Infrastructure;
+using BarkCloud.Users.Persistence.Contexts;
 using BarkCloud.Users.Persistence.Services;
 
 using MediatR;
@@ -15,14 +16,16 @@ public class ChangeBioCommandHandler : IRequestHandler<ChangeBioCommand>
     private readonly IUsersStorage _usersStorage;
     private readonly UserInfoQueueSender _userInfoQueueSender;
     private readonly ILogger<ChangeBioCommandHandler> _logger;
+    private readonly UsersContext _context;
 
     public ChangeBioCommandHandler(UserContext userContext, IUsersStorage usersStorage,
-        UserInfoQueueSender userInfoQueueSender, ILogger<ChangeBioCommandHandler> logger)
+        UserInfoQueueSender userInfoQueueSender, ILogger<ChangeBioCommandHandler> logger, UsersContext context)
     {
         _userContext = userContext;
         _usersStorage = usersStorage;
         _userInfoQueueSender = userInfoQueueSender;
         _logger = logger;
+        _context = context;
     }
 
     public async Task Handle(ChangeBioCommand request, CancellationToken cancellationToken)
@@ -42,6 +45,7 @@ public class ChangeBioCommandHandler : IRequestHandler<ChangeBioCommand>
 
         var stored = string.IsNullOrEmpty(bio) ? null : bio;
 
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
         await _usersStorage.ChangeBio(_userContext.UserId, stored);
 
         _logger.LogDebug(
@@ -50,6 +54,7 @@ public class ChangeBioCommandHandler : IRequestHandler<ChangeBioCommand>
         );
 
         await _userInfoQueueSender.BioChangedEvent(_userContext.UserId, stored ?? string.Empty);
+        await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation(
             "Bio успешно изменено для пользователя {UserId}",

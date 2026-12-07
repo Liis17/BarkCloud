@@ -28,7 +28,8 @@ public class ChangeBioCommandHandlerTests
         UserContextFactory.Create(userId),
         _usersStorage.Object,
         _queueSender.Object,
-        NullLogger<ChangeBioCommandHandler>.Instance);
+        NullLogger<ChangeBioCommandHandler>.Instance,
+        UsersContextFactory.Create());
 
     [Fact]
     public async Task Handle_BioTooLong_Throws()

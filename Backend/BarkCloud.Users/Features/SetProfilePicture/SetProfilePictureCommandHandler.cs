@@ -4,6 +4,7 @@ using BarkCloud.Proto.Files;
 using BarkCloud.Proto.Users;
 using BarkCloud.Shared.Exceptions.Users;
 using BarkCloud.Users.Infrastructure;
+using BarkCloud.Users.Persistence.Contexts;
 using BarkCloud.Users.Persistence.Services;
 
 using MediatR;
@@ -18,12 +19,13 @@ public class SetProfilePictureCommandHandler : IRequestHandler<SetProfilePicture
     private readonly UserInfoQueueSender _userInfoQueueSender;
     private readonly MetricsCollector _metrics;
     private readonly ILogger<SetProfilePictureCommandHandler> _logger;
+    private readonly UsersContext _context;
 
     public SetProfilePictureCommandHandler(
         FilesServerApi.FilesServerApiClient filesServerApiClient,
         IUsersStorage usersStorage, UserContext userContext, UserInfoQueueSender userInfoQueueSender,
         MetricsCollector metrics,
-        ILogger<SetProfilePictureCommandHandler> logger)
+        ILogger<SetProfilePictureCommandHandler> logger, UsersContext context)
     {
         _filesServerApiClient = filesServerApiClient;
         _usersStorage = usersStorage;
@@ -31,6 +33,7 @@ public class SetProfilePictureCommandHandler : IRequestHandler<SetProfilePicture
         _userInfoQueueSender = userInfoQueueSender;
         _metrics = metrics;
         _logger = logger;
+        _context = context;
     }
 
     public async Task<SetProfilePictureResponse> Handle(SetProfilePictureCommand request, CancellationToken cancellationToken)
@@ -88,6 +91,7 @@ public class SetProfilePictureCommandHandler : IRequestHandler<SetProfilePicture
         }
 
         // Обновляем профильное изображение пользователя
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
         await _usersStorage.UpdateProfilePicture(_userContext.UserId, fileUrl, previewUrl);
 
         _logger.LogDebug(
@@ -96,6 +100,7 @@ public class SetProfilePictureCommandHandler : IRequestHandler<SetProfilePicture
         );
 
         await _userInfoQueueSender.UserChangedAvatarEvent(_userContext.UserId, fileUrl, previewUrl);
+        await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation(
             "Аватар успешно установлен для пользователя {UserId}",

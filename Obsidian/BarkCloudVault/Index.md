@@ -20,7 +20,7 @@
 | [[Backend/SessionRevocation]] | Долговечный отзыв сессий и синхронизация реплик |
 | [[Backend/Notification]] | RabbitMQ → SMTP |
 | [[Backend/Users]] | Профили, устройства, контакты |
-| [[Backend/AccountDeletionOutbox]] | Надёжная доставка удаления аккаунта |
+| [[Backend/AccountDeletionOutbox]] | Атомарность профиля и доставка удаления аккаунта |
 | [[Backend/GrpcServer]] | Общий хостинг gRPC-сервисов |
 | [[Backend/Files]] | Файлы, медиа, альбомы, API Files |
 | [[Backend/VideoVariants]] | AV1/WebM-варианты, очередь транскодирования и выбор качества |

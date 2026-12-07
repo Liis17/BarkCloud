@@ -29,7 +29,8 @@ public class ChangeUsernameCommandHandlerTests
         _usersStorage.Object,
         ReservedUsernamesFactory.Create(reserved),
         _queueSender.Object,
-        NullLogger<ChangeUsernameCommandHandler>.Instance);
+        NullLogger<ChangeUsernameCommandHandler>.Instance,
+        UsersContextFactory.Create());
 
     [Fact]
     public async Task Handle_ReservedUsername_ThrowsAndDoesNotUpdate()
