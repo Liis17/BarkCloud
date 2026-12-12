@@ -70,6 +70,8 @@ fun UploadQueueScreen(
     )
 }
 
+private const val QueueColumns = 3
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun UploadQueueContent(
@@ -95,11 +97,14 @@ internal fun UploadQueueContent(
             } else {
                 val anchor = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
                     val id = item.key as? String
-                    id != null && currentPhasesById.containsKey(id) && previousPhasesById[id] == currentPhasesById[id]
+                    item.index >= gridState.firstVisibleItemIndex && id != null && currentPhasesById.containsKey(id) && previousPhasesById[id] == currentPhasesById[id]
                 }
                 val anchorIndex = anchor?.key?.let { currentIndicesById[it] } ?: -1
                 if (anchorIndex >= 0 && anchor != null) {
-                    gridState.requestScrollToItem(anchorIndex, -anchor.offset.y)
+                    // Сохраняем номер видимого ряда даже при переходе элемента в другую колонку.
+                    val rowsAbove = (anchor.index - gridState.firstVisibleItemIndex) / QueueColumns
+                    val firstRow = (anchorIndex / QueueColumns - rowsAbove).coerceAtLeast(0)
+                    gridState.requestScrollToItem(firstRow * QueueColumns, gridState.firstVisibleItemScrollOffset)
                 } else {
                     gridState.requestScrollToItem(
                         gridState.firstVisibleItemIndex.coerceAtMost(state.pendingJobs.lastIndex),
@@ -177,7 +182,7 @@ internal fun UploadQueueContent(
                     )
                 }
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = GridCells.Fixed(QueueColumns),
                     state = gridState,
                     modifier = Modifier.fillMaxSize().testTag("upload-queue-grid"),
                     contentPadding = PaddingValues(8.dp),

@@ -136,10 +136,10 @@ class SearchScreenUiTest {
         compose.waitUntil(timeoutMillis = 5_000) {
             viewModel.state.value.sections.any { it.section == photos && it.hitsCount == 2 }
         }
-        compose.onNodeWithTag("search-thumbnail-photo-preview").assertExists()
+        compose.onNodeWithTag("search-thumbnail-photo-preview", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Document preview").performScrollTo()
-        compose.onNodeWithTag("search-thumbnail-file-preview").assertExists()
-        compose.onNodeWithTag("search-placeholder-photo-no-preview").assertExists()
+        compose.onNodeWithTag("search-thumbnail-file-preview", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("search-placeholder-photo-no-preview", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Folder result").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("folder-1" to "Folder result"), openedFolder) }
         compose.waitUntil(timeoutMillis = 5_000) { history.values == listOf("cats") }
