@@ -15,6 +15,11 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
@@ -47,6 +52,7 @@ class UploadQueueContentUiTest {
             }
         }
 
+        compose.onNodeWithText("В очереди: 4", substring = true).assertIsDisplayed()
         val bounds = (0..3).map { index ->
             compose.onNodeWithContentDescription("Загрузка job-$index, статус: В очереди").getBoundsInRoot()
         }
@@ -139,7 +145,7 @@ class UploadQueueContentUiTest {
         }
 
         compose.onNodeWithContentDescription("Загрузка very-long-file-name-photo.jpg, статус: Ошибка").performClick()
-        compose.onNodeWithText("very-long-file-name-photo.jpg").assertIsDisplayed()
+        compose.onNode(hasText("very-long-file-name-photo.jpg") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         compose.onNodeWithText("Сервер не принял файл").assertIsDisplayed()
         compose.onNodeWithText("Повторить").performClick()
         compose.runOnIdle { assertEquals("failed-id", retryId.get()) }
@@ -173,7 +179,7 @@ class UploadQueueContentUiTest {
         }
 
         compose.onNodeWithContentDescription("Загрузка $fileName, статус: Ошибка").performClick()
-        compose.onNodeWithText(fileName).assertExists()
+        compose.onNode(hasText(fileName) and hasAnyAncestor(isDialog())).assertExists()
         compose.onNodeWithText(error).assertExists()
         compose.onNodeWithText("Повторить").performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals("long-error", retryId.get()) }
@@ -199,7 +205,7 @@ class UploadQueueContentUiTest {
             }
         }
 
-        compose.onNodeWithContentDescription("Загрузка job-15, статус: В очереди").performScrollTo()
+        compose.onNodeWithTag("upload-queue-grid").performScrollToIndex(15)
         val anchorBefore = compose.onNodeWithContentDescription("Загрузка job-16, статус: В очереди").getBoundsInRoot()
         compose.runOnIdle {
             state.value = UploadQueueUiState(

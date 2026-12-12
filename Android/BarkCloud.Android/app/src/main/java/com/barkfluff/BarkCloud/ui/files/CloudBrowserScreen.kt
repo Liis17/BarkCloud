@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -637,10 +639,13 @@ private data class CloudMenuLabels(
 
 @Composable
 private fun Breadcrumbs(crumbs: List<Pair<String, String>>, onOpen: (String, String) -> Unit) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(crumbs.lastOrNull()?.first, scroll.maxValue) {
+        scroll.scrollTo(scroll.maxValue)
+    }
     Row(
-        modifier = Modifier
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.horizontalScroll(scroll).padding(horizontal = 8.dp),
     ) {
         crumbs.forEachIndexed { index, (id, name) ->
             Text(
@@ -648,7 +653,8 @@ private fun Breadcrumbs(crumbs: List<Pair<String, String>>, onOpen: (String, Str
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (index == crumbs.lastIndex) FontWeight.Bold else FontWeight.Normal,
                 color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.clickable { onOpen(id, name) }.padding(end = 4.dp),
+                modifier = Modifier.clickable { onOpen(id, name) }
+                    .heightIn(min = 48.dp).wrapContentHeight().padding(horizontal = 8.dp),
             )
             if (index != crumbs.lastIndex) Text(" / ", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }

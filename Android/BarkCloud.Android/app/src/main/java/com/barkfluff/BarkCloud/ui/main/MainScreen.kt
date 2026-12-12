@@ -6,6 +6,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -50,6 +53,7 @@ import com.barkfluff.BarkCloud.ui.albums.AlbumDetailScreen
 import com.barkfluff.BarkCloud.ui.components.OfflineBadge
 import com.barkfluff.BarkCloud.ui.favorites.FavoritesScreen
 import com.barkfluff.BarkCloud.ui.files.CloudBrowserScreen
+import barkcloud.users.UsersApiOuterClass.User
 import com.barkfluff.BarkCloud.ui.gallery.GalleryScreen
 import com.barkfluff.BarkCloud.ui.gallery.GalleryViewModel
 import com.barkfluff.BarkCloud.ui.gallery.DeviceCleanupScreen
@@ -94,6 +98,7 @@ fun MainScreen(
     val currentRoute = navBackStackEntry?.destination?.route
     val isRootScreen = currentRoute in setOf("gallery/root", "files/root", "albums/root", "search/root")
     val isGalleryRoot = currentRoute == "gallery/root"
+    var galleryScrollRequest by remember { mutableStateOf(0) }
     var gallerySelecting by remember { mutableStateOf(false) }
 
     LaunchedEffect(deepLink) {
@@ -119,29 +124,24 @@ fun MainScreen(
     }
 
     var recordedPromptTag by remember { mutableStateOf<String?>(null) }
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            if (!isOnline) {
-                Box(
-                    Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) { OfflineBadge() }
-            }
-        },
-        bottomBar = {
-            if (isRootScreen) {
-                // В «Фото» при выделении вкладки уезжают вниз, их место занимает панель действий галереи.
-                AnimatedVisibility(
-                    visible = !(isGalleryRoot && gallerySelecting),
-                    enter = expandVertically(BarkMotion.spatial(), expandFrom = Alignment.Top),
-                    exit = shrinkVertically(BarkMotion.spatial(), shrinkTowards = Alignment.Top),
-                ) {
-                    MainBottomBar(navController)
-                }
-            }
-        },
-    ) { padding ->
+    val configuration = LocalConfiguration.current
+    val useRail = isRootScreen && configuration.screenWidthDp >= 600 && configuration.screenHeightDp >= 480
+    var profile by remember { mutableStateOf<User?>(null) }
+    LaunchedEffect(isRootScreen) {
+        if (isRootScreen) runCatching { app.userRepository.getUser() }.onSuccess { profile = it }
+    }
+    val account: @Composable () -> Unit = {
+        val galleryEntry = remember(navController) { navController.getBackStackEntry("gallery/root") }
+        MainMenu(
+            profile = profile,
+            viewModel = viewModel(galleryEntry, factory = GalleryViewModel.factory()),
+            uploadState = uploadState,
+            onOpenSettings = { navController.navigate("settings") },
+            onOpenUploads = { navController.navigate("uploads/root") },
+            onOpenCleanup = { navController.navigate("gallery/cleanup") },
+        )
+    }
+    val content: @Composable (PaddingValues) -> Unit = { padding ->
         val shellInsets = when {
             isGalleryRoot -> WindowInsets(0, 0, 0, 0)
             isRootScreen -> WindowInsets.statusBars
@@ -159,11 +159,9 @@ fun MainScreen(
             navigation(startDestination = "gallery/root", route = MainDestination.Gallery.route) {
                 composable("gallery/root") {
                     GalleryScreen(
-                        uploadState = uploadState,
+                        scrollRequest = galleryScrollRequest,
+                        account = account,
                         statusBarInsetConsumed = !isOnline,
-                        onOpenSettings = { navController.navigate("settings") },
-                        onOpenUploads = { navController.navigate("uploads/root") },
-                        onOpenCleanup = { navController.navigate("gallery/cleanup") },
                         onSelectingChange = { gallerySelecting = it },
                     )
                 }
@@ -180,7 +178,7 @@ fun MainScreen(
             navigation(startDestination = "files/root", route = MainDestination.Files.route) {
                 composable("files/root") {
                     FilesRootScreen(
-                        menu = { MainMenu(onSettings = { navController.navigate("settings") }, onTrash = { navController.navigate("trash") }) },
+                        menu = account,
                         onOpenLocal = { path ->
                             navController.navigate("files/local?path=${Uri.encode(path)}")
                         },
@@ -260,6 +258,7 @@ fun MainScreen(
             navigation(startDestination = "albums/root", route = MainDestination.Albums.route) {
                 composable("albums/root") {
                     MediaTabScreen(
+                        menu = account,
                         onOpenTrash = { navController.navigate("trash") },
                         onOpenDevice = { navController.navigate("albums/device") },
                         onOpenAlbum = { id, name ->
@@ -295,7 +294,7 @@ fun MainScreen(
                         onOpenAlbum = { id, name -> navController.navigate("albums/detail/$id?name=${Uri.encode(name)}") },
                         onOpenFolder = { id, name -> navController.navigate("files/cloud?dir=$id&title=${Uri.encode(name)}") },
                         onOpenSmartFolder = { id, name -> navController.navigate("files/smart/$id?title=${Uri.encode(name)}") },
-                        menu = { MainMenu(onSettings = { navController.navigate("settings") }, onTrash = { navController.navigate("trash") }) },
+                        menu = account,
                     )
                 }
             }
@@ -350,6 +349,33 @@ fun MainScreen(
                 UploadQueueScreen(onNavigateUp = { navController.popBackStack() })
             }
         }
+    }
+    Row {
+        if (useRail) MainNavigation(navController, rail = true) { galleryScrollRequest++ }
+        Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                if (!isOnline) {
+                    Box(
+                        Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { OfflineBadge() }
+                }
+            },
+            bottomBar = {
+                if (isRootScreen && !useRail) {
+                    // В «Фото» при выделении вкладки уезжают вниз, их место занимает панель действий галереи.
+                    AnimatedVisibility(
+                        visible = !(isGalleryRoot && gallerySelecting),
+                        enter = expandVertically(BarkMotion.spatial(), expandFrom = Alignment.Top),
+                        exit = shrinkVertically(BarkMotion.spatial(), shrinkTowards = Alignment.Top),
+                    ) {
+                        MainNavigation(navController, rail = false) { galleryScrollRequest++ }
+                    }
+                }
+            },
+            content = content,
+        )
     }
 
     startupUpdatePrompt?.let { release ->

@@ -13,12 +13,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.Clear
@@ -28,7 +31,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoLibrary
-import androidx.compose.material3.CenterAlignedTopAppBar
+import com.barkfluff.BarkCloud.ui.components.RootTopBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -37,7 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,7 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -109,17 +112,21 @@ fun SearchScreen(
     )
     Scaffold(
         topBar = {
-            CenterAlignedTopAppBar(
-                title = { Text(stringResource(R.string.tab_search)) },
-                actions = { menu() },
-            )
+            RootTopBar(stringResource(R.string.tab_search), menu)
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            OutlinedTextField(
-                value = state.query,
-                onValueChange = viewModel::setQuery,
-                label = { Text(stringResource(R.string.search_hint)) },
+            val focusManager = LocalFocusManager.current
+            SearchBarDefaults.InputField(
+                query = state.query,
+                onQueryChange = viewModel::setQuery,
+                onSearch = {
+                    viewModel.submitSearch()
+                    focusManager.clearFocus()
+                },
+                expanded = false,
+                onExpandedChange = {},
+                placeholder = { Text(stringResource(R.string.search_hint)) },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                 trailingIcon = if (state.query.isNotEmpty()) {
                     {
@@ -128,9 +135,6 @@ fun SearchScreen(
                         }
                     }
                 } else null,
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             )
             LazyRow(
@@ -148,9 +152,9 @@ fun SearchScreen(
                 }
             }
             if (state.isInitialLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            LazyColumn(Modifier.fillMaxSize()) {
+            LazyVerticalGrid(columns = GridCells.Adaptive(112.dp), modifier = Modifier.fillMaxSize()) {
                 if (state.query.isBlank()) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Row(
                             Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -166,9 +170,9 @@ fun SearchScreen(
                         }
                     }
                     if (state.history.isEmpty()) {
-                        item { Text(stringResource(R.string.search_history_empty), Modifier.padding(24.dp)) }
+                        item(span = { GridItemSpan(maxLineSpan) }) { Text(stringResource(R.string.search_history_empty), Modifier.padding(24.dp)) }
                     } else {
-                        items(state.history, key = { it }) { query ->
+                        items(state.history, span = { GridItemSpan(maxLineSpan) }, key = { it }) { query ->
                             ListItem(
                                 headlineContent = { Text(query) },
                                 leadingContent = { Icon(Icons.Outlined.Search, contentDescription = null) },
@@ -190,9 +194,9 @@ fun SearchScreen(
                         }
                     }
                 } else if (state.query.trim().length < MIN_QUERY_LENGTH) {
-                    item { Text(stringResource(R.string.search_prompt), Modifier.padding(24.dp)) }
+                    item(span = { GridItemSpan(maxLineSpan) }) { Text(stringResource(R.string.search_prompt), Modifier.padding(24.dp)) }
                 } else if (initialErrorRes != null) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         CloudRetryMessage(
                             messageRes = initialErrorRes,
                             onRetry = viewModel::retryInitial,
@@ -200,19 +204,29 @@ fun SearchScreen(
                         )
                     }
                 } else if (!state.isInitialLoading && state.sections.all { it.hitsCount == 0 }) {
-                    item { Text(stringResource(R.string.search_empty), Modifier.padding(24.dp)) }
+                    item(span = { GridItemSpan(maxLineSpan) }) { Text(stringResource(R.string.search_empty), Modifier.padding(24.dp)) }
                 }
 
-                state.sections.forEach { section ->
+                state.sections.sortedBy { section ->
+                    when (section.section) {
+                        SearchSection.SEARCH_SECTION_PHOTOS -> 0
+                        SearchSection.SEARCH_SECTION_VIDEOS -> 1
+                        else -> 2
+                    }
+                }.forEach { section ->
                     if (section.hitsCount > 0) {
-                        item(key = "heading-${section.section}") {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "heading-${section.section}") {
                             Text(
                                 stringResource(sectionLabel(section.section)),
                                 Modifier.padding(start = 16.dp, top = 20.dp, bottom = 4.dp),
                                 style = MaterialTheme.typography.titleSmall,
                             )
                         }
-                        items(section.hitsList, key = { "${section.section}:${it.kind}:${it.id}" }) { hit ->
+                        items(
+                            section.hitsList,
+                            key = { "${section.section}:${it.kind}:${it.id}" },
+                            span = { GridItemSpan(if (it.isViewerMediaHit) 1 else maxLineSpan) },
+                        ) { hit ->
                             SearchResultRow(
                                 hit = hit,
                                 onClick = {
@@ -246,7 +260,7 @@ fun SearchScreen(
                     }
                     val appendError = state.appendErrors[section.section]
                     if (appendError != null) {
-                        item(key = "retry-${section.section}") {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "retry-${section.section}") {
                             CloudRetryMessage(
                                 messageRes = appendError,
                                 onRetry = { viewModel.retryMore(section.section) },
@@ -255,7 +269,7 @@ fun SearchScreen(
                         }
                     }
                     if (section.hasMore) {
-                        item(key = "load-more-${section.section}") {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "load-more-${section.section}") {
                             if (section.section in state.loadingMore) {
                                 CircularProgressIndicator(
                                     Modifier.padding(16.dp).size(24.dp).testTag("search-loading-${section.section}"),
@@ -276,44 +290,56 @@ fun SearchScreen(
 
 @Composable
 private fun SearchResultRow(hit: SearchHit, onClick: () -> Unit) {
-    val mediaHit = hit.isViewerMediaHit
-    val hasPreview = hit.previewUrl.isNotBlank()
+    if (hit.isViewerMediaHit) {
+        SearchThumbnail(
+            hit,
+            Modifier.padding(2.dp).fillMaxWidth().clickable(onClick = onClick)
+                .semantics { contentDescription = hit.title },
+        )
+        return
+    }
     ListItem(
         headlineContent = { Text(hit.title) },
         supportingContent = {
             Text(listOf(hit.subtitle, hit.matchValue).filter(String::isNotBlank).distinct().joinToString(" · "))
         },
         leadingContent = {
-            Box(
-                Modifier.width(56.dp).aspectRatio(1f).clip(RoundedCornerShape(8.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    hit.placeholderIcon(),
-                    contentDescription = null,
-                    modifier = if (hasPreview) Modifier else Modifier.testTag("search-placeholder-${hit.id}"),
-                )
-                if (hasPreview) {
-                    RemoteImage(
-                        url = hit.previewUrl,
-                        fileId = hit.fileId.takeIf(String::isNotBlank),
-                        contentDescription = hit.title,
-                        modifier = Modifier.fillMaxSize().testTag("search-thumbnail-${hit.id}"),
-                    )
-                }
-                if (hit.kind == SearchHitKind.SEARCH_HIT_KIND_VIDEO) {
-                    Icon(
-                        Icons.Outlined.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(2.dp)
-                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(50)),
-                    )
-                }
-            }
+            SearchThumbnail(hit, Modifier.width(56.dp))
         },
         modifier = Modifier.clickable(onClick = onClick),
     )
+}
+
+@Composable
+private fun SearchThumbnail(hit: SearchHit, modifier: Modifier) {
+    val hasPreview = hit.previewUrl.isNotBlank()
+    Box(
+        modifier.aspectRatio(1f).clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            hit.placeholderIcon(),
+            contentDescription = null,
+            modifier = if (hasPreview) Modifier else Modifier.testTag("search-placeholder-${hit.id}"),
+        )
+        if (hasPreview) {
+            RemoteImage(
+                url = hit.previewUrl,
+                fileId = hit.fileId.takeIf(String::isNotBlank),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().testTag("search-thumbnail-${hit.id}"),
+            )
+        }
+        if (hit.kind == SearchHitKind.SEARCH_HIT_KIND_VIDEO) {
+            Icon(
+                Icons.Outlined.PlayArrow,
+                contentDescription = null,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(2.dp)
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), RoundedCornerShape(50)),
+            )
+        }
+    }
 }
 
 @Composable

@@ -41,18 +41,25 @@ internal object CleanupWave {
         return 1f
     }
 
+    // Для длинных списков растягиваем прокрутку, чтобы последние ряды не пролетали за один кадр.
+    fun scrollSeconds(rows: Int) = max(1f, rows / 14f)
+
+    /** Доля пути до конца сетки с учётом длины списка. */
+    fun position(seconds: Float, rows: Int) = scrollFraction(seconds / scrollSeconds(rows))
+
     /**
      * Старт распада ряда [row] из [rows]: чётный ряд — когда доезжает до верха,
      * второй ряд пары — на середине полёта первого.
      */
     fun rowStart(row: Int, rows: Int): Float {
+        if (rows > 12) return timeAtFraction(row.toFloat() / rows) * scrollSeconds(rows)
         val lead = row - row % 2
         val leadStart = timeAtFraction(lead.toFloat() / rows.coerceAtLeast(1))
         return if (row % 2 == 0) leadStart else leadStart + flightAfter(leadStart) / 2f
     }
 
     fun rowFlight(row: Int, rows: Int): Float =
-        flightAfter(rowStart(row - row % 2, rows))
+        flightAfter(rowStart(row - row % 2, rows) / scrollSeconds(rows))
 
     /** Длительность всей анимации: до последней частицы, но не меньше [DONE_SECONDS]. */
     fun totalSeconds(rows: Int): Float =

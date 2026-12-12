@@ -34,7 +34,7 @@ import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
+import com.barkfluff.BarkCloud.ui.components.RootTopBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -120,11 +120,7 @@ fun FilesRootScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
             onRefresh = { viewModel.reloadAndWait(context) },
             header = {
-                CenterAlignedTopAppBar(
-                    title = { Text(stringResource(R.string.files_root_title)) },
-                    actions = { menu() },
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                )
+                RootTopBar(stringResource(R.string.files_root_title), menu)
             },
         ) {
             LazyColumn(

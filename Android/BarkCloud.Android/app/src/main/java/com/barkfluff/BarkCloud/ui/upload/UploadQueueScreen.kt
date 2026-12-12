@@ -43,6 +43,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
+import com.barkfluff.BarkCloud.files.ui.formatSize
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
@@ -67,6 +69,8 @@ fun UploadQueueScreen(
         onCancel = { viewModel.cancel(it) },
     )
 }
+
+private const val QueueColumns = 3
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -93,11 +97,14 @@ internal fun UploadQueueContent(
             } else {
                 val anchor = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
                     val id = item.key as? String
-                    id != null && currentPhasesById.containsKey(id) && previousPhasesById[id] == currentPhasesById[id]
+                    item.index >= gridState.firstVisibleItemIndex && id != null && currentPhasesById.containsKey(id) && previousPhasesById[id] == currentPhasesById[id]
                 }
                 val anchorIndex = anchor?.key?.let { currentIndicesById[it] } ?: -1
                 if (anchorIndex >= 0 && anchor != null) {
-                    gridState.requestScrollToItem(anchorIndex, -anchor.offset.y)
+                    // Сохраняем номер видимого ряда даже при переходе элемента в другую колонку.
+                    val rowsAbove = (anchor.index - gridState.firstVisibleItemIndex) / QueueColumns
+                    val firstRow = (anchorIndex / QueueColumns - rowsAbove).coerceAtLeast(0)
+                    gridState.requestScrollToItem(firstRow * QueueColumns, gridState.firstVisibleItemScrollOffset)
                 } else {
                     gridState.requestScrollToItem(
                         gridState.firstVisibleItemIndex.coerceAtMost(state.pendingJobs.lastIndex),
@@ -157,23 +164,41 @@ internal fun UploadQueueContent(
                 )
             }
         } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                state = gridState,
-                modifier = Modifier.fillMaxSize().padding(padding).testTag("upload-queue-grid"),
-                contentPadding = PaddingValues(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(
-                    items = state.pendingJobs,
-                    key = { job -> job.id },
-                ) { job ->
-                    UploadJobTile(
-                        job = job,
-                        modifier = Modifier.animateItem(),
-                        onClick = { selectedJobId = job.id },
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                val context = LocalContext.current
+                val sent = remember(state.pendingJobs) { state.pendingJobs.sumOf { it.bytesSent } }
+                val total = remember(state.pendingJobs) { state.pendingJobs.sumOf { it.bytesTotal } }
+                Text(
+                    stringResource(R.string.upload_queue_summary, state.pendingJobs.size,
+                        formatSize(context, sent), formatSize(context, total)),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (total > 0 && state.isActive) {
+                    LinearProgressIndicator(
+                        progress = { (sent.toFloat() / total).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     )
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(QueueColumns),
+                    state = gridState,
+                    modifier = Modifier.fillMaxSize().testTag("upload-queue-grid"),
+                    contentPadding = PaddingValues(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = state.pendingJobs,
+                        key = { job -> job.id },
+                    ) { job ->
+                        UploadJobTile(
+                            job = job,
+                            modifier = Modifier.animateItem(),
+                            onClick = { selectedJobId = job.id },
+                        )
+                    }
                 }
             }
         }

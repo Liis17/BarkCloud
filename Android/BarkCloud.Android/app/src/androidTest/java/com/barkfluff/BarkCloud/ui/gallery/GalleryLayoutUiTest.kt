@@ -22,10 +22,15 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -49,6 +54,50 @@ import kotlinx.coroutines.CompletableDeferred
 
 class GalleryLayoutUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun calendarOnlyAllowsLoadedDaysAndJumpsToHeading() {
+        val day = java.time.LocalDate.of(2026, 12, 12).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        var jumped = -1
+        compose.setContent {
+            GalleryCalendar(mapOf(day to 0, day - 86400000L to 7), 0, onDismiss = {}) { jumped = it }
+        }
+        compose.onNodeWithText("Готово").assertIsNotEnabled()
+        fun date(label: String) = compose.onNode(
+            hasText(label, substring = true) or hasContentDescription(label, substring = true),
+        )
+        date("10 декабря").assertIsNotEnabled()
+        date("11 декабря").assertIsEnabled().performClick()
+        compose.onNodeWithText("Готово").performClick()
+        compose.runOnIdle { assertEquals(7, jumped) }
+    }
+
+    @Test
+    fun pinchChangesColumnsAndIsIgnoredDuringSelection() {
+        var columns = 3
+        val selecting = mutableStateOf(false)
+        compose.setContent {
+            Box(Modifier.size(300.dp).testTag("zoom").galleryZoom(selecting.value, { columns }) { columns = it })
+        }
+        fun pinch(factor: Float) {
+            compose.onNodeWithTag("zoom").performTouchInput {
+                val delta = Offset(width / 4f, 0f)
+                down(0, center - delta)
+                down(1, center + delta)
+                updatePointerTo(0, center - delta * factor)
+                updatePointerTo(1, center + delta * factor)
+                move()
+                up(1)
+                up(0)
+            }
+        }
+        pinch(0.6f)
+        compose.runOnIdle { assertEquals(4, columns) }
+        pinch(1.5f)
+        compose.runOnIdle { assertEquals(3, columns); selecting.value = true }
+        pinch(0.6f)
+        compose.runOnIdle { assertEquals(3, columns) }
+    }
 
     @Test
     fun roundedSurfaceCollapsesToStatusBarAndTracksPullWhileReachingBottom() {
@@ -228,8 +277,7 @@ class GalleryLayoutUiTest {
                 GalleryHeader(
                     modifier = Modifier.align(Alignment.TopCenter),
                     height = 64.dp,
-                    avatarUrl = null,
-                    onAccount = {},
+                    account = {},
                     selecting = true,
                     selectedCount = 2,
                     onClearSelection = { closeClicked.set(true) },

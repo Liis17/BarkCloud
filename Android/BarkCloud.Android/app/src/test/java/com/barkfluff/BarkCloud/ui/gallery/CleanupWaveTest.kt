@@ -31,6 +31,20 @@ class CleanupWaveTest {
         assertEquals(CleanupWave.DONE_SECONDS, CleanupWave.totalSeconds(8), 0f)
     }
 
+    @Test fun longWaveReachesEveryRowBeforeCompletion() {
+        for (rows in listOf(13, 34, 667)) {
+            val total = CleanupWave.totalSeconds(rows)
+            var previous = -1f
+            for (row in 0 until rows) {
+                val start = CleanupWave.rowStart(row, rows)
+                assertTrue(start - previous > 1f / 30)
+                assertEquals(row.toFloat() / rows, CleanupWave.position(start, rows), 0.0001f)
+                assertTrue(start + CleanupWave.rowFlight(row, rows) <= total)
+                previous = start
+            }
+        }
+    }
+
     @Test fun rowsStartInOrderForAnyGridHeight() {
         for (rows in 1..12) {
             val starts = (0 until rows).map { CleanupWave.rowStart(it, rows) }

@@ -52,12 +52,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -66,9 +70,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.R
-import com.barkfluff.BarkCloud.data.gallery.DeviceMedia
 import com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus
 import com.barkfluff.BarkCloud.files.ui.formatSize
 import kotlinx.coroutines.CancellationException
@@ -83,6 +88,11 @@ private val PanelHeight = 176.dp
 private val cssEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
 private val barEasing = CubicBezierEasing(0.5f, 0f, 1f, 1f)
 
+// Живёт до выхода с экрана. При повороте сохраняем миниатюры, но не записываем их в Bundle.
+internal class CleanupPreviewViewModel : ViewModel() {
+    var previews by mutableStateOf<List<ImageBitmap?>>(emptyList())
+}
+
 @Composable
 internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -92,23 +102,24 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
     val snackbar = rememberNoticeHostState()
     var phase by rememberSaveable { mutableStateOf(CleanupPhase.Idle) }
     var freedBytes by rememberSaveable { mutableLongStateOf(0L) }
-    var departing by remember { mutableStateOf<List<DeviceMedia>>(emptyList()) }
+    val wave = viewModel<CleanupPreviewViewModel>()
     var pending by rememberSaveable(stateSaver = pendingPhotoDeleteSaver) { mutableStateOf<PendingPhotoDelete?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val approved = result.resultCode == Activity.RESULT_OK
         if (approved) {
-            val keys = pending?.deviceMediaKeys.orEmpty().toSet()
-            departing = state.items.filter { it.mediaKey in keys }
-            phase = CleanupPhase.Running
+            phase = if (wave.previews.isEmpty()) CleanupPhase.Done else CleanupPhase.Running
         } else {
+            wave.previews = emptyList()
             phase = CleanupPhase.Idle
         }
         pending?.let { viewModel.completeSystemDelete(it, approved) }
         pending = null
     }
-    LaunchedEffect(phase) {
+    LaunchedEffect(Unit) {
+        // При пересоздании экрана незавершённая проверка отменяется вместе с её coroutine scope.
+        if (phase == CleanupPhase.Checking && pending == null) phase = CleanupPhase.Idle
         // После пересоздания процесса снимок плиток потерян: удаление уже подтверждено, показываем итог.
-        if (phase == CleanupPhase.Running && departing.isEmpty()) phase = CleanupPhase.Done
+        if (phase == CleanupPhase.Running && wave.previews.isEmpty()) phase = CleanupPhase.Done
     }
     LaunchedEffect(deletion.results.firstOrNull()?.id) {
         val result = deletion.results.firstOrNull() ?: return@LaunchedEffect
@@ -123,11 +134,11 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
         phase = phase,
         busy = deletion.isBusy,
         freedBytes = freedBytes,
-        departing = departing,
+        departing = wave.previews,
         onClose = onNavigateUp,
         onAnimationFinished = {
             phase = CleanupPhase.Done
-            departing = emptyList()
+            wave.previews = emptyList()
         },
         onClean = {
             phase = CleanupPhase.Checking
@@ -144,12 +155,14 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
                         }
                         snackbar.showSnackbar(context.getString(message))
                     } else {
+                        val previews = cleanupPreviews(context.contentResolver, candidates)
                         val request = MediaStore.createDeleteRequest(context.contentResolver, candidates.map { it.uri })
                         val deletionRequest = PendingPhotoDelete(
                             candidates.map { it.mediaKey }, emptyList(), candidates.size, accountReclaim = true,
                         )
                         if (viewModel.beginSystemDelete(deletionRequest)) {
                             freedBytes = candidates.sumOf { it.sizeBytes.coerceAtLeast(0) }
+                            wave.previews = previews
                             pending = deletionRequest
                             launcher.launch(IntentSenderRequest.Builder(request.intentSender).build())
                         } else {
@@ -159,6 +172,7 @@ internal fun DeviceCleanupScreen(onNavigateUp: () -> Unit, viewModel: GalleryVie
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
+                    wave.previews = emptyList()
                     pending = null
                     viewModel.abortSystemDelete()
                     phase = CleanupPhase.Idle
@@ -179,26 +193,24 @@ internal fun DeviceCleanupContent(
     modifier: Modifier = Modifier,
     busy: Boolean = false,
     freedBytes: Long = 0L,
-    departing: List<DeviceMedia> = emptyList(),
+    departing: List<ImageBitmap?> = emptyList(),
     onAnimationFinished: () -> Unit = {},
     snackbarHost: @Composable () -> Unit = {},
 ) {
     val elapsed = remember { Animatable(0f) }
+    val density = LocalDensity.current
+    var panelHeight by remember { mutableStateOf(PanelHeight) }
     val reclaimable = remember(state.items, state.cloudStates) {
         state.items.filter { state.cloudStates[it.mediaKey] == MediaCloudStatus.IN_CLOUD }
     }
     val colors = MaterialTheme.colorScheme
     Box(modifier.fillMaxSize().background(colors.surface)) {
         val running = phase == CleanupPhase.Running
-        if (phase != CleanupPhase.Done) {
-            // Один вызов для idle и волны: плитки сохраняют записанные слои для снимков частиц.
-            CleanupWaveGrid(
-                items = if (running) departing else reclaimable,
-                running = running,
-                elapsed = elapsed,
-                onFinished = onAnimationFinished,
-                modifier = Modifier.fillMaxSize().padding(top = HeaderHeight),
-            )
+        val gridModifier = Modifier.fillMaxSize().padding(top = HeaderHeight)
+        if (running) {
+            CleanupWaveGrid(departing, elapsed, onAnimationFinished, gridModifier)
+        } else if (phase != CleanupPhase.Done) {
+            CleanupGrid(reclaimable, panelHeight, gridModifier)
         }
         if (!running && phase != CleanupPhase.Done && reclaimable.isEmpty() && !state.isLoading) {
             Text(
@@ -221,10 +233,11 @@ internal fun DeviceCleanupContent(
             phase = phase,
             busy = busy,
             freedBytes = freedBytes,
-            barProgress = { barEasing.transform(elapsed.value.coerceIn(0f, 1f)) },
+            barProgress = { barEasing.transform((elapsed.value / CleanupWave.scrollSeconds((departing.size + 2) / 3)).coerceIn(0f, 1f)) },
             onClean = onClean,
             onClose = onClose,
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).testTag("cleanup-panel")
+                .onSizeChanged { panelHeight = with(density) { it.height.toDp() } },
         )
     }
 }

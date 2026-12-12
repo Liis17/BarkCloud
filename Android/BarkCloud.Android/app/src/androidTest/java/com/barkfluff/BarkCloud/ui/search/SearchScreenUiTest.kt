@@ -1,7 +1,9 @@
 package com.barkfluff.BarkCloud.ui.search
 
-import androidx.compose.material3.MaterialTheme
+import com.barkfluff.BarkCloud.ui.components.NoticeHost
+import com.barkfluff.BarkCloud.ui.theme.BarkCloudTheme
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -31,8 +33,10 @@ class SearchScreenUiTest {
         val history = UiSearchHistory(listOf("saved query"))
         val viewModel = SearchViewModel(search = { _, _ -> emptyList() }, historyStore = history)
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+                }
             }
         }
 
@@ -60,8 +64,10 @@ class SearchScreenUiTest {
             historyStore = UiSearchHistory(),
         )
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+                }
             }
         }
         compose.runOnIdle {
@@ -112,13 +118,15 @@ class SearchScreenUiTest {
         )
         val openedFolder = mutableListOf<Pair<String, String>>()
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(
-                    onOpenAlbum = { _, _ -> },
-                    onOpenFolder = { id, title -> openedFolder += id to title },
-                    onOpenSmartFolder = { _, _ -> },
-                    viewModel = viewModel,
-                )
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(
+                        onOpenAlbum = { _, _ -> },
+                        onOpenFolder = { id, title -> openedFolder += id to title },
+                        onOpenSmartFolder = { _, _ -> },
+                        viewModel = viewModel,
+                    )
+                }
             }
         }
 
@@ -129,20 +137,24 @@ class SearchScreenUiTest {
         compose.waitUntil(timeoutMillis = 5_000) {
             viewModel.state.value.sections.any { it.section == photos && it.hitsCount == 2 }
         }
-        compose.onNodeWithTag("search-thumbnail-photo-preview").assertExists()
+        val first = compose.onNodeWithContentDescription("First photo").getBoundsInRoot()
+        val second = compose.onNodeWithContentDescription("Second photo").getBoundsInRoot()
+        assertEquals(first.top, second.top)
+        assertEquals((first.right - first.left).value, (first.bottom - first.top).value, 1f)
+        compose.onNodeWithTag("search-thumbnail-photo-preview", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Document preview").performScrollTo()
-        compose.onNodeWithTag("search-thumbnail-file-preview").assertExists()
-        compose.onNodeWithTag("search-placeholder-photo-no-preview").assertExists()
+        compose.onNodeWithTag("search-thumbnail-file-preview", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("search-placeholder-photo-no-preview", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("Folder result").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("folder-1" to "Folder result"), openedFolder) }
         compose.waitUntil(timeoutMillis = 5_000) { history.values == listOf("cats") }
 
-        compose.onNodeWithText("First photo").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("First photo").performScrollTo().performClick()
         compose.waitUntil(timeoutMillis = 5_000) {
             viewModel.state.value.sections.first { it.section == photos }.hitsCount == 3
         }
         compose.onNodeWithContentDescription("Назад").assertExists().performClick()
-        compose.onNodeWithText("Third photo").assertExists()
+        compose.onNodeWithContentDescription("Third photo").assertExists()
         compose.runOnIdle { assertEquals("photo-cursor", pagesRequested.last().cursor) }
     }
 
