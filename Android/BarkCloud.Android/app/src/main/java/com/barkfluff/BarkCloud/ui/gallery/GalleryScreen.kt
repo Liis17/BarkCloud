@@ -132,7 +132,12 @@ import com.barkfluff.BarkCloud.ui.theme.BarkMotion
 import com.barkfluff.BarkCloud.ui.upload.UploadQueueUiState
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.launch
 import kotlin.math.min
 
@@ -178,6 +183,7 @@ fun GalleryScreen(
     onSelectingChange: (Boolean) -> Unit = {},
     viewModel: GalleryViewModel = viewModel(factory = GalleryViewModel.factory()),
     statusBarInsetConsumed: Boolean = false,
+    scrollRequest: Int = 0,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val deletionState by viewModel.deletionState.collectAsStateWithLifecycle()
@@ -251,7 +257,6 @@ fun GalleryScreen(
                 do {
                     refreshQueued = false
                     coroutineScope {
-                        launch { delay(1_500) }
                         val local = async { if (state.permissionGranted) viewModel.reloadAndWait() }
                         val cloudPhotosReload = async { photos.reloadAndWait() }
                         val cloudVideosReload = async { videos.reloadAndWait() }
@@ -275,13 +280,23 @@ fun GalleryScreen(
     val pullThresholdPx = with(density) { PullToRefreshDefaults.PositionalThreshold.toPx() }
     var headerCollapsePx by rememberSaveable { mutableStateOf(0f) }
     LaunchedEffect(maxHeaderCollapsePx) { headerCollapsePx = headerCollapsePx.coerceAtMost(maxHeaderCollapsePx) }
+    var handledScroll by remember { mutableIntStateOf(scrollRequest) }
+    LaunchedEffect(scrollRequest) {
+        if (handledScroll != scrollRequest) {
+            handledScroll = scrollRequest
+            gridState.animateScrollToItem(0)
+            headerCollapsePx = 0f
+        }
+    }
+    var columnOverride by rememberSaveable { mutableIntStateOf(0) }
     val paginationSectionSizes by rememberUpdatedState(remember(dateSections) { dateSections.map { it.items.size } })
     var dateHeadingHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(gridState, photos, videos) {
         snapshotFlow {
             val layout = gridState.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()
-            val columns = (layout.viewportSize.width / with(density) { 120.dp.toPx() }).toInt().coerceAtLeast(1)
+            val columns = columnOverride.takeIf { it > 0 }
+                ?: (layout.viewportSize.width / with(density) { 120.dp.toPx() }).toInt().coerceAtLeast(1)
             val cellHeight = layout.visibleItemsInfo.firstOrNull { it.size.height == it.size.width }?.size?.height
                 ?: (layout.viewportSize.width / columns)
             val remaining = if (last != null) galleryRemainingPx(
@@ -517,8 +532,28 @@ fun GalleryScreen(
                 pullOffsetPx = { pullThresholdPx * pullToRefreshState.distanceFraction },
             ) {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 120.dp),
-                    modifier = Modifier.fillMaxSize().dragSelection(dragController) { key ->
+                    columns = if (columnOverride == 0) GridCells.Adaptive(120.dp) else GridCells.Fixed(columnOverride),
+                    modifier = Modifier.fillMaxSize().pointerInput(state.selecting) {
+                        if (state.selecting) return@pointerInput
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var zoom = 1f
+                            var pinching = false
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.changes.count { it.pressed } >= 2) {
+                                    pinching = true
+                                    zoom *= event.calculateZoom()
+                                    if (zoom > 1.25f || zoom < 0.8f) {
+                                        val current = columnOverride.takeIf { it > 0 } ?: (size.width / 120.dp.roundToPx())
+                                        columnOverride = (current + if (zoom > 1f) -1 else 1).coerceIn(2, 5)
+                                        zoom = 1f
+                                    }
+                                }
+                                if (pinching) event.changes.forEach { it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }.dragSelection(dragController) { key ->
                         if (!deletionState.isBusy) {
                             if (state.selecting) {
                                 viewModel.toggle(key)
@@ -546,8 +581,17 @@ fun GalleryScreen(
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Text(
                                 section.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.onSizeChanged { dateHeadingHeightPx = it.height }.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.fillMaxWidth()
+                                    .onSizeChanged { dateHeadingHeightPx = it.height }
+                                    .clickable(enabled = !deletionState.isBusy) {
+                                        val keys = section.items.map { it.key }
+                                        viewModel.setSelection(
+                                            if (state.selected.containsAll(keys)) state.selected - keys.toSet()
+                                            else state.selected + keys,
+                                        )
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
                             )
                         }
                         items(section.items, key = { it.key }) { item ->

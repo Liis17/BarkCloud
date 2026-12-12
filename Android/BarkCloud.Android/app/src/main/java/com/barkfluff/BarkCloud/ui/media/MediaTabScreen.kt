@@ -12,9 +12,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -22,7 +20,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -56,10 +53,7 @@ fun MediaTabScreen(
                             CollectionShortcut(stringResource(R.string.tab_favorites), Icons.Outlined.FavoriteBorder, onOpenFavorites, Modifier.weight(1f))
                             CollectionShortcut(stringResource(R.string.tab_trash), Icons.Outlined.DeleteOutline, onOpenTrash, Modifier.weight(1f))
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            CollectionShortcut(stringResource(R.string.collections_people), Icons.Outlined.PeopleOutline, {}, Modifier.weight(1f), enabled = false)
-                            CollectionShortcut(stringResource(R.string.collections_device), Icons.Outlined.PhoneAndroid, onOpenDevice, Modifier.weight(1f))
-                        }
+                        CollectionShortcut(stringResource(R.string.collections_device), Icons.Outlined.PhoneAndroid, onOpenDevice, Modifier.fillMaxWidth())
                     }
                 },
                 header = {
@@ -76,12 +70,10 @@ private fun CollectionShortcut(
     icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
 ) {
     FilledTonalButton(
         onClick = onClick,
-        enabled = enabled,
-        shape = CircleShape,
+        shape = MaterialTheme.shapes.large,
         modifier = modifier.heightIn(min = 64.dp),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
     ) {

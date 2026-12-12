@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.search
 
-import androidx.compose.material3.MaterialTheme
+import com.barkfluff.BarkCloud.ui.components.NoticeHost
+import com.barkfluff.BarkCloud.ui.theme.BarkCloudTheme
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -31,8 +32,10 @@ class SearchScreenUiTest {
         val history = UiSearchHistory(listOf("saved query"))
         val viewModel = SearchViewModel(search = { _, _ -> emptyList() }, historyStore = history)
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+                }
             }
         }
 
@@ -60,8 +63,10 @@ class SearchScreenUiTest {
             historyStore = UiSearchHistory(),
         )
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(onOpenAlbum = { _, _ -> }, onOpenFolder = { _, _ -> }, onOpenSmartFolder = { _, _ -> }, viewModel = viewModel)
+                }
             }
         }
         compose.runOnIdle {
@@ -112,13 +117,15 @@ class SearchScreenUiTest {
         )
         val openedFolder = mutableListOf<Pair<String, String>>()
         compose.setContent {
-            MaterialTheme {
-                SearchScreen(
-                    onOpenAlbum = { _, _ -> },
-                    onOpenFolder = { id, title -> openedFolder += id to title },
-                    onOpenSmartFolder = { _, _ -> },
-                    viewModel = viewModel,
-                )
+            BarkCloudTheme {
+                NoticeHost {
+                    SearchScreen(
+                        onOpenAlbum = { _, _ -> },
+                        onOpenFolder = { id, title -> openedFolder += id to title },
+                        onOpenSmartFolder = { _, _ -> },
+                        viewModel = viewModel,
+                    )
+                }
             }
         }
 

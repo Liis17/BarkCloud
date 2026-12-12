@@ -94,6 +94,7 @@ fun MainScreen(
     val currentRoute = navBackStackEntry?.destination?.route
     val isRootScreen = currentRoute in setOf("gallery/root", "files/root", "albums/root", "search/root")
     val isGalleryRoot = currentRoute == "gallery/root"
+    var galleryScrollRequest by remember { mutableStateOf(0) }
     var gallerySelecting by remember { mutableStateOf(false) }
 
     LaunchedEffect(deepLink) {
@@ -137,7 +138,7 @@ fun MainScreen(
                     enter = expandVertically(BarkMotion.spatial(), expandFrom = Alignment.Top),
                     exit = shrinkVertically(BarkMotion.spatial(), shrinkTowards = Alignment.Top),
                 ) {
-                    MainBottomBar(navController)
+                    MainBottomBar(navController) { galleryScrollRequest++ }
                 }
             }
         },
@@ -159,6 +160,7 @@ fun MainScreen(
             navigation(startDestination = "gallery/root", route = MainDestination.Gallery.route) {
                 composable("gallery/root") {
                     GalleryScreen(
+                        scrollRequest = galleryScrollRequest,
                         uploadState = uploadState,
                         statusBarInsetConsumed = !isOnline,
                         onOpenSettings = { navController.navigate("settings") },
