@@ -1,35 +1,35 @@
 <h1 align="center">BarkCloud</h1>
 
-<p align="center">Личное облако для файлов, фото и видео на вашем сервере.</p>
+<p align="center">A self-hosted cloud for your files, photos, and videos.</p>
 
 <p align="center">
-  <a href="#возможности">Возможности</a> ·
-  <a href="#клиенты">Клиенты</a> ·
-  <a href="#монорепозиторий">Монорепозиторий</a>
+  <a href="#features">Features</a> ·
+  <a href="#clients">Clients</a> ·
+  <a href="#monorepo">Monorepo</a>
 </p>
 
-## Возможности
+## Features
 
-- **Файлы и папки.** Организуйте файлы вручную или создайте динамическую папку, которая сама отбирает их по заданным условиям.
-- **Фото и видео.** Собирайте снимки и ролики в альбомы. Для видео можно выбрать качество воспроизведения.
-- **Общий доступ.** Отправьте ссылку на файл, папку или альбом. Когда доступ больше не нужен, отзовите ссылку.
-- **Загрузка по частям.** После обрыва связи можно продолжить загрузку с последней принятой части.
-- **Корзина.** Восстановите случайно удалённые файлы до автоматической очистки.
+- **Files and folders.** Organize files by hand or set up dynamic folders that automatically show files matching your criteria.
+- **Photos and videos.** Group photos and videos into albums and choose the playback quality when watching a video.
+- **Sharing.** Share a file, folder, or album with a public link. Revoke the link at any time.
+- **Resumable uploads.** If your connection drops, pick up where you left off without resending completed parts.
+- **Trash.** Restore accidentally deleted files before the trash is automatically emptied.
 
-## Клиенты
+## Clients
 
-| Платформа | Клиент |
+| Platform | Client |
 | --- | --- |
-| [Веб](Backend/BarkCloud.Web/) | Интерфейс на React и TypeScript |
-| [Android](Android/BarkCloud.Android/) | Приложение на Kotlin и Jetpack Compose |
-| [iOS](Ios/BarkCloud/) | Приложение на SwiftUI, виджеты и расширение «Поделиться» |
-| [Windows](Drive/README.md) | Облачный диск в Проводнике |
-| [macOS](Mac/README.md) | Папка в Finder с загрузкой файлов по запросу |
+| [Web](Backend/BarkCloud.Web/) | Browser app built with React and TypeScript |
+| [Android](Android/BarkCloud.Android/) | Native app built with Kotlin and Jetpack Compose |
+| [iOS](Ios/BarkCloud/) | SwiftUI app with widgets and a Share extension |
+| [Windows](Drive/README.md) | A drive in File Explorer |
+| [macOS](Mac/README.md) | A folder in Finder that downloads files on demand |
 
-## Монорепозиторий
+## Monorepo
 
-BarkCloud — монорепозиторий серверной части, пяти клиентов, общих библиотек и тестов.
+The BarkCloud monorepo contains the [backend services](Backend/), all five clients, [shared libraries](Shared/), and [tests](Tests/).
 
-[Сервисы](Backend/) на .NET 10 и клиенты используют общие [контракты gRPC](Shared/BarkCloud.Proto/). Содержимое файлов передаётся по HTTP. PostgreSQL хранит метаданные, MinIO — сами файлы, а RabbitMQ доставляет события между сервисами.
+The .NET 10 services and clients share [gRPC contracts](Shared/BarkCloud.Proto/). File contents travel over HTTP. PostgreSQL stores metadata, MinIO stores files, and RabbitMQ delivers events between services.
 
-[Архитектура](Obsidian/BarkCloudVault/Architecture.md) · [Инфраструктура](Obsidian/BarkCloudVault/Platform/Infrastructure.md) · [Тестирование](Obsidian/BarkCloudVault/Platform/Testing.md)
+[Architecture](Obsidian/BarkCloudVault/Architecture.md) · [Infrastructure](Obsidian/BarkCloudVault/Platform/Infrastructure.md) · [Testing](Obsidian/BarkCloudVault/Platform/Testing.md)
