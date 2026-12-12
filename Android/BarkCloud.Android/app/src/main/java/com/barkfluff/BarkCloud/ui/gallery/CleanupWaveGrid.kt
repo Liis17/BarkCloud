@@ -8,23 +8,23 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -50,7 +50,7 @@ private val particleDy = floatArrayOf(-260f, -300f, -230f, -290f, -250f, -310f, 
 private val cssEaseOut = CubicBezierEasing(0f, 0f, 0.58f, 1f)
 
 /**
- * Неинтерактивная сетка 3×N под шапкой экрана очистки. При [running] сетка едет вверх с ускорением,
+ * Прокручиваемая сетка 3×N под шапкой экрана очистки. При [running] сетка едет вверх с ускорением,
  * а каждый ряд у верхнего края рассыпается на частицы. Кадры читают [elapsed] только в фазе
  * отрисовки, без рекомпозиций.
  */
@@ -61,12 +61,15 @@ internal fun CleanupWaveGrid(
     elapsed: Animatable<Float, AnimationVector1D>,
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
 ) {
     val finished by rememberUpdatedState(onFinished)
     BoxWithConstraints(modifier.clipToBounds()) {
         val pitch = (maxWidth - 8.dp) / 3 + 2.dp
-        // Заполняем видимую область и ещё два ряда под нижней панелью, как в макете.
-        val rows = minOf((items.size + 2) / 3, ceil(maxHeight / pitch).toInt() + 2)
+        val grid = rememberLazyGridState()
+        // После удаления остаются только слои уже отрисованных плиток.
+        val firstRow = remember(running) { if (running) grid.firstVisibleItemIndex / 3 else 0 }
+        val rows = ((items.size + 2) / 3 - firstRow).coerceIn(1, ceil(maxHeight / pitch).toInt() + 1)
         val distancePx = with(LocalDensity.current) { (pitch * rows).toPx() }
         LaunchedEffect(running) {
             elapsed.snapTo(0f)
@@ -77,27 +80,22 @@ internal fun CleanupWaveGrid(
             }
             finished()
         }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .wrapContentHeight(Alignment.Top, unbounded = true)
-                .graphicsLayer {
-                    translationY = if (running) -CleanupWave.scrollFraction(elapsed.value) * distancePx else 0f
-                }
-                .padding(horizontal = 2.dp),
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            state = grid,
+            userScrollEnabled = !running,
+            modifier = Modifier.fillMaxWidth().testTag("cleanup-grid").graphicsLayer {
+                translationY = if (running) -CleanupWave.scrollFraction(elapsed.value) * distancePx else 0f
+            },
+            contentPadding = PaddingValues(start = 2.dp, end = 2.dp, bottom = bottomInset),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            items.take(rows * 3).chunked(3).forEachIndexed { row, cells ->
-                val start = CleanupWave.rowStart(row, rows)
-                val flight = CleanupWave.rowFlight(row, rows)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    cells.forEach { item ->
-                        key(item.mediaKey) {
-                            WaveTile(item, running, start, flight, { elapsed.value }, Modifier.weight(1f).aspectRatio(1f))
-                        }
-                    }
-                    repeat(3 - cells.size) { Spacer(Modifier.weight(1f)) }
-                }
+            itemsIndexed(items, key = { _, item -> item.mediaKey }) { index, item ->
+                val row = (index / 3 - firstRow).coerceAtLeast(0)
+                val start = if (running) CleanupWave.rowStart(row, rows) else 0f
+                val flight = if (running) CleanupWave.rowFlight(row, rows) else 0f
+                WaveTile(item, running, start, flight, { elapsed.value }, Modifier.aspectRatio(1f))
             }
         }
     }
@@ -121,7 +119,7 @@ private fun WaveTile(
     MediaThumb(
         model = item.localPreviewModel(512),
         isVideo = item.isVideo,
-        contentDescription = null,
+        contentDescription = item.name,
         modifier = modifier.drawWithContent {
             if (!running) layer.record { this@drawWithContent.drawContent() }
             val progress = if (running) (elapsed() - start) / flight else -1f

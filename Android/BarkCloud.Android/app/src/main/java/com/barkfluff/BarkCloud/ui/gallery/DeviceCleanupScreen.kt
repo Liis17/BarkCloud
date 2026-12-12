@@ -58,6 +58,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -184,6 +187,8 @@ internal fun DeviceCleanupContent(
     snackbarHost: @Composable () -> Unit = {},
 ) {
     val elapsed = remember { Animatable(0f) }
+    val density = LocalDensity.current
+    var panelHeight by remember { mutableStateOf(PanelHeight) }
     val reclaimable = remember(state.items, state.cloudStates) {
         state.items.filter { state.cloudStates[it.mediaKey] == MediaCloudStatus.IN_CLOUD }
     }
@@ -197,6 +202,7 @@ internal fun DeviceCleanupContent(
                 running = running,
                 elapsed = elapsed,
                 onFinished = onAnimationFinished,
+                bottomInset = panelHeight,
                 modifier = Modifier.fillMaxSize().padding(top = HeaderHeight),
             )
         }
@@ -224,7 +230,8 @@ internal fun DeviceCleanupContent(
             barProgress = { barEasing.transform(elapsed.value.coerceIn(0f, 1f)) },
             onClean = onClean,
             onClose = onClose,
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).testTag("cleanup-panel")
+                .onSizeChanged { panelHeight = with(density) { it.height.toDp() } },
         )
     }
 }

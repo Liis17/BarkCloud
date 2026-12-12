@@ -14,7 +14,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.getBoundsInRoot
+import org.junit.Assert.assertTrue
 import androidx.test.platform.app.InstrumentationRegistry
+import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.files.ui.formatSize
 import com.barkfluff.BarkCloud.data.gallery.DeviceMedia
 import com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus
 import com.barkfluff.BarkCloud.ui.theme.BarkCloudTheme
@@ -25,6 +31,23 @@ import org.junit.Test
 
 class DeviceCleanupTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test fun allCloudCopiesCanBeScrolledAboveTheCleanupPanel() {
+        val items = (1L..100L).map { media(it, 100) }
+        val state = GalleryUiState(
+            items = items,
+            cloudStates = items.associate { it.mediaKey to MediaCloudStatus.IN_CLOUD },
+        )
+        compose.setContent {
+            BarkCloudTheme { DeviceCleanupContent(state, CleanupPhase.Idle, onClean = {}, onClose = {}) }
+        }
+        val grid = compose.onNodeWithTag("cleanup-grid")
+        grid.performScrollToKey(items.last().mediaKey)
+        val last = compose.onNodeWithContentDescription("100.jpg").assertIsDisplayed()
+        assertTrue(last.getBoundsInRoot().bottom <= compose.onNodeWithTag("cleanup-panel").getBoundsInRoot().top)
+        grid.performScrollToKey(items.first().mediaKey)
+        compose.onNodeWithContentDescription("1.jpg").assertIsDisplayed()
+    }
 
     @Test fun waveAnimationFinishesWithoutDeletingFiles() {
         val running = androidx.compose.runtime.mutableStateOf(false)
@@ -101,7 +124,8 @@ class DeviceCleanupTest {
             }
         }
         compose.onNodeWithText("Готово!").assertIsDisplayed()
-        compose.onNodeWithText("освобождено", substring = true).assertIsDisplayed()
+        val size = formatSize(compose.activity, 256L * 1024 * 1024)
+        compose.onNodeWithText(compose.activity.getString(R.string.gallery_cleanup_done_title, size)).assertIsDisplayed()
         compose.onNodeWithText("Закрыть").performClick()
         compose.runOnIdle { assertEquals(1, closeCalls) }
     }
