@@ -6,6 +6,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -120,29 +123,9 @@ fun MainScreen(
     }
 
     var recordedPromptTag by remember { mutableStateOf<String?>(null) }
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            if (!isOnline) {
-                Box(
-                    Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) { OfflineBadge() }
-            }
-        },
-        bottomBar = {
-            if (isRootScreen) {
-                // В «Фото» при выделении вкладки уезжают вниз, их место занимает панель действий галереи.
-                AnimatedVisibility(
-                    visible = !(isGalleryRoot && gallerySelecting),
-                    enter = expandVertically(BarkMotion.spatial(), expandFrom = Alignment.Top),
-                    exit = shrinkVertically(BarkMotion.spatial(), shrinkTowards = Alignment.Top),
-                ) {
-                    MainBottomBar(navController) { galleryScrollRequest++ }
-                }
-            }
-        },
-    ) { padding ->
+    val configuration = LocalConfiguration.current
+    val useRail = isRootScreen && configuration.screenWidthDp >= 600 && configuration.screenHeightDp >= 480
+    val content: @Composable (PaddingValues) -> Unit = { padding ->
         val shellInsets = when {
             isGalleryRoot -> WindowInsets(0, 0, 0, 0)
             isRootScreen -> WindowInsets.statusBars
@@ -353,6 +336,33 @@ fun MainScreen(
                 UploadQueueScreen(onNavigateUp = { navController.popBackStack() })
             }
         }
+    }
+    Row {
+        if (useRail) MainNavigation(navController, rail = true) { galleryScrollRequest++ }
+        Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                if (!isOnline) {
+                    Box(
+                        Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { OfflineBadge() }
+                }
+            },
+            bottomBar = {
+                if (isRootScreen && !useRail) {
+                    // В «Фото» при выделении вкладки уезжают вниз, их место занимает панель действий галереи.
+                    AnimatedVisibility(
+                        visible = !(isGalleryRoot && gallerySelecting),
+                        enter = expandVertically(BarkMotion.spatial(), expandFrom = Alignment.Top),
+                        exit = shrinkVertically(BarkMotion.spatial(), shrinkTowards = Alignment.Top),
+                    ) {
+                        MainNavigation(navController, rail = false) { galleryScrollRequest++ }
+                    }
+                }
+            },
+            content = content,
+        )
     }
 
     startupUpdatePrompt?.let { release ->
