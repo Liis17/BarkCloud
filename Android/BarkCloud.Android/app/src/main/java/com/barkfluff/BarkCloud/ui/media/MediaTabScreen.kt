@@ -9,14 +9,12 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import com.barkfluff.BarkCloud.ui.components.RootTopBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.PeopleOutline
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
@@ -51,15 +49,14 @@ fun MediaTabScreen(
                 onOpenAlbum = onOpenAlbum,
                 onSnackbar = onSnackbar,
                 shortcuts = {
-                    val colors = MaterialTheme.colorScheme
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            CollectionShortcut(stringResource(R.string.tab_favorites), Icons.Outlined.FavoriteBorder, onOpenFavorites, colors.primary, colors.onPrimary, Modifier.weight(1f))
-                            CollectionShortcut(stringResource(R.string.tab_trash), Icons.Outlined.DeleteOutline, onOpenTrash, colors.errorContainer, colors.onErrorContainer, Modifier.weight(1f))
+                            CollectionShortcut(stringResource(R.string.tab_favorites), Icons.Outlined.FavoriteBorder, onOpenFavorites, Modifier.weight(1f))
+                            CollectionShortcut(stringResource(R.string.tab_trash), Icons.Outlined.DeleteOutline, onOpenTrash, Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            CollectionShortcut(stringResource(R.string.collections_people), Icons.Outlined.PeopleOutline, null, colors.surfaceContainerLowest, colors.onSurfaceVariant, Modifier.weight(1f))
-                            CollectionShortcut(stringResource(R.string.collections_device), Icons.Outlined.PhoneAndroid, onOpenDevice, colors.tertiaryContainer, colors.onTertiaryContainer, Modifier.weight(1f))
+                            CollectionShortcut(stringResource(R.string.collections_people), Icons.Outlined.PeopleOutline, null, Modifier.weight(1f))
+                            CollectionShortcut(stringResource(R.string.collections_device), Icons.Outlined.PhoneAndroid, onOpenDevice, Modifier.weight(1f))
                         }
                     }
                 },
@@ -76,19 +73,11 @@ private fun CollectionShortcut(
     label: String,
     icon: ImageVector,
     onClick: (() -> Unit)?,
-    container: Color,
-    content: Color,
     modifier: Modifier = Modifier,
 ) {
-    FilledTonalButton(
+    Button(
         onClick = onClick ?: {},
         enabled = onClick != null,
-        colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = container,
-            contentColor = content,
-            disabledContainerColor = container,
-            disabledContentColor = content.copy(alpha = 0.7f),
-        ),
         shape = MaterialTheme.shapes.large,
         modifier = modifier.heightIn(min = 64.dp),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
