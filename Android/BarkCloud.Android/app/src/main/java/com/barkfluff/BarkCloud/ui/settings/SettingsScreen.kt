@@ -25,10 +25,17 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -70,10 +77,13 @@ fun SettingsScreen(
         viewModel.snackbarShown()
     }
 
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
+            LargeTopAppBar(
+                scrollBehavior = scrollBehavior,
                 title = { Text(stringResource(R.string.settings_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateUp) {
@@ -96,22 +106,21 @@ fun SettingsScreen(
                     StorageCard(used = state.usedStorage, limit = state.storageLimit)
                 }
 
-                ElevatedCard(Modifier.fillMaxWidth()) {
-                    SettingsRow(Icons.Outlined.Person, stringResource(R.string.settings_edit_profile), onEditProfile)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.Lock, stringResource(R.string.settings_privacy), onPrivacy)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.Devices, stringResource(R.string.settings_devices), onDevices)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.CloudUpload, stringResource(R.string.settings_uploads_title), onUploadSettings)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.Storage, stringResource(R.string.cache_title), onCache)
-                    HorizontalDivider()
+                SettingsGroup(R.string.settings_group_account) {
+                    SettingsRow(Icons.Outlined.Person, stringResource(R.string.settings_edit_profile), onEditProfile, first = true)
+                    SettingsRow(Icons.Outlined.Devices, stringResource(R.string.settings_devices), onDevices, last = true)
+                }
+                SettingsGroup(R.string.settings_storage_title) {
+                    SettingsRow(Icons.Outlined.CloudUpload, stringResource(R.string.settings_uploads_title), onUploadSettings, first = true)
+                    SettingsRow(Icons.Outlined.Storage, stringResource(R.string.cache_title), onCache, last = true)
+                }
+                SettingsGroup(R.string.settings_group_security) {
+                    SettingsRow(Icons.Outlined.Lock, stringResource(R.string.settings_privacy), onPrivacy, first = true)
                     SettingsRow(Icons.Outlined.Fingerprint, stringResource(R.string.applock_title), onAppLock)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.Shield, stringResource(R.string.vault_title), onVault)
-                    HorizontalDivider()
-                    SettingsRow(Icons.Outlined.Refresh, stringResource(R.string.android_updates_title), onUpdates)
+                    SettingsRow(Icons.Outlined.Shield, stringResource(R.string.vault_title), onVault, last = true)
+                }
+                SettingsGroup(R.string.settings_group_app) {
+                    SettingsRow(Icons.Outlined.Refresh, stringResource(R.string.android_updates_title), onUpdates, first = true, last = true)
                 }
             }
         }
@@ -139,16 +148,42 @@ private fun StorageCard(used: Long, limit: Long) {
 }
 
 @Composable
+private fun SettingsGroup(title: Int, content: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            stringResource(title),
+            modifier = Modifier.padding(start = 16.dp, bottom = 6.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        content()
+    }
+}
+
+@Composable
 private fun SettingsRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     onClick: () -> Unit,
+    first: Boolean = false,
+    last: Boolean = false,
 ) {
+    val shapes = MaterialTheme.shapes
+    val top = if (first) shapes.large.topStart else shapes.extraSmall.topStart
+    val bottom = if (last) shapes.large.bottomStart else shapes.extraSmall.bottomStart
     ListItem(
+        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         headlineContent = { Text(title) },
-        leadingContent = { Icon(icon, contentDescription = null) },
+        leadingContent = {
+            Box(
+                Modifier.size(40.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+            }
+        },
         trailingContent = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier.clip(RoundedCornerShape(top, top, bottom, bottom)).clickable(onClick = onClick),
     )
 }
 

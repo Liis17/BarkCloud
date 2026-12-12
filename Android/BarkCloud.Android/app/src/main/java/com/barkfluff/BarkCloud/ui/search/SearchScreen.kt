@@ -28,7 +28,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoLibrary
-import androidx.compose.material3.CenterAlignedTopAppBar
+import com.barkfluff.BarkCloud.ui.components.RootTopBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -109,10 +109,7 @@ fun SearchScreen(
     )
     Scaffold(
         topBar = {
-            CenterAlignedTopAppBar(
-                title = { Text(stringResource(R.string.tab_search)) },
-                actions = { menu() },
-            )
+            RootTopBar(stringResource(R.string.tab_search), menu)
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {

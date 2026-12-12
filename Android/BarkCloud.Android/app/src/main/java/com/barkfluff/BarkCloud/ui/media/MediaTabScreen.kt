@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material3.CenterAlignedTopAppBar
+import com.barkfluff.BarkCloud.ui.components.RootTopBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.FilledTonalButton
@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaTabScreen(
+    menu: @Composable () -> Unit,
     onOpenAlbum: (id: String, name: String) -> Unit,
     onOpenFavorites: () -> Unit,
     onOpenTrash: () -> Unit,
@@ -62,10 +63,7 @@ fun MediaTabScreen(
                     }
                 },
                 header = {
-                    CenterAlignedTopAppBar(
-                        title = { Text(stringResource(R.string.tab_albums)) },
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                    )
+                    RootTopBar(stringResource(R.string.tab_albums), menu)
                 },
             )
         }

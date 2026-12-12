@@ -260,6 +260,7 @@ fun MainScreen(
             navigation(startDestination = "albums/root", route = MainDestination.Albums.route) {
                 composable("albums/root") {
                     MediaTabScreen(
+                        menu = { MainMenu(onSettings = { navController.navigate("settings") }, onTrash = { navController.navigate("trash") }) },
                         onOpenTrash = { navController.navigate("trash") },
                         onOpenDevice = { navController.navigate("albums/device") },
                         onOpenAlbum = { id, name ->

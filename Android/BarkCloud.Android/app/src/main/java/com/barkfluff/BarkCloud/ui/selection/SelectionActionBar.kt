@@ -4,7 +4,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalFloatingToolbar
@@ -37,16 +41,18 @@ internal fun SelectionActionBar(
 ) {
     Box(modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
         HorizontalFloatingToolbar(expanded = true) {
-            actions.forEach { action ->
-                IconButton(
-                    modifier = Modifier.width(56.dp),
-                    onClick = action.onClick,
-                    enabled = action.enabled,
-                ) {
-                    if (action.loading) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(action.icon, contentDescription = action.label)
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                actions.forEach { action ->
+                    IconButton(
+                        modifier = Modifier.size(48.dp).semantics { contentDescription = action.label },
+                        onClick = action.onClick,
+                        enabled = action.enabled && !action.loading,
+                    ) {
+                        if (action.loading) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(action.icon, contentDescription = null)
+                        }
                     }
                 }
             }
