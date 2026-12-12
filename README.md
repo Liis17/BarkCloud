@@ -1,17 +1,35 @@
-# BarkCloud
+<h1 align="center">BarkCloud</h1>
 
-Самохостируемое облако для файлов, фото и видео. В Windows облако подключается как диск, в macOS открывается как папка в Finder.
+<p align="center">Личное облако для файлов, фото и видео на вашем сервере.</p>
+
+<p align="center">
+  <a href="#возможности">Возможности</a> ·
+  <a href="#клиенты">Клиенты</a> ·
+  <a href="#монорепозиторий">Монорепозиторий</a>
+</p>
+
+## Возможности
+
+- **Файлы и папки.** Организуйте файлы вручную или создайте динамическую папку, которая сама отбирает их по заданным условиям.
+- **Фото и видео.** Собирайте снимки и ролики в альбомы. Для видео можно выбрать качество воспроизведения.
+- **Общий доступ.** Отправьте ссылку на файл, папку или альбом. Когда доступ больше не нужен, отзовите ссылку.
+- **Загрузка по частям.** После обрыва связи можно продолжить загрузку с последней принятой части.
+- **Корзина.** Восстановите случайно удалённые файлы до автоматической очистки.
 
 ## Клиенты
 
-[Веб](Backend/BarkCloud.Web/) · [Android](Android/) · [iOS](Ios/) · [Windows](Drive/README.md) · [macOS](Mac/README.md)
-
-## Разработка
-
-| Раздел | Содержание |
+| Платформа | Клиент |
 | --- | --- |
-| [Backend](Backend/) | Микросервисы на .NET 10 и веб-клиент на React |
-| [Shared](Shared/) | Общие библиотеки и [контракты gRPC](Shared/BarkCloud.Proto/) |
-| [Tests](Tests/) | Тесты .NET |
+| [Веб](Backend/BarkCloud.Web/) | Интерфейс на React и TypeScript |
+| [Android](Android/BarkCloud.Android/) | Приложение на Kotlin и Jetpack Compose |
+| [iOS](Ios/BarkCloud/) | Приложение на SwiftUI, виджеты и расширение «Поделиться» |
+| [Windows](Drive/README.md) | Облачный диск в Проводнике |
+| [macOS](Mac/README.md) | Папка в Finder с загрузкой файлов по запросу |
 
-[Архитектура](Obsidian/BarkCloudVault/Architecture.md) · [Инфраструктура](Obsidian/BarkCloudVault/Platform/Infrastructure.md) · [Docker Compose](Backend/docker-compose.yml)
+## Монорепозиторий
+
+BarkCloud — монорепозиторий серверной части, пяти клиентов, общих библиотек и тестов.
+
+[Сервисы](Backend/) на .NET 10 и клиенты используют общие [контракты gRPC](Shared/BarkCloud.Proto/). Содержимое файлов передаётся по HTTP. PostgreSQL хранит метаданные, MinIO — сами файлы, а RabbitMQ доставляет события между сервисами.
+
+[Архитектура](Obsidian/BarkCloudVault/Architecture.md) · [Инфраструктура](Obsidian/BarkCloudVault/Platform/Infrastructure.md) · [Тестирование](Obsidian/BarkCloudVault/Platform/Testing.md)
