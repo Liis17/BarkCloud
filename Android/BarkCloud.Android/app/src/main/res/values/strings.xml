@@ -208,6 +208,7 @@
     <string name="photos_auto_upload_wifi">Только Wi-Fi</string>
     <string name="photos_auto_upload_any">Любая сеть</string>
     <string name="gallery_uploads_title">Загрузки</string>
+    <string name="upload_queue_summary">В очереди: %1$d · Передано %2$s из %3$s</string>
     <string name="gallery_uploads_empty">Нет ожидающих загрузок</string>
     <string name="gallery_open_uploads">Открыть очередь загрузок</string>
     <string name="gallery_open_uploads_error_count">Открыть очередь загрузок, ошибок: %1$d</string>

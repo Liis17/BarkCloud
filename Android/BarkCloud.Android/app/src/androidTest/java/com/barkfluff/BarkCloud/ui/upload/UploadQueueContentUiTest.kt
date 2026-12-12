@@ -47,6 +47,7 @@ class UploadQueueContentUiTest {
             }
         }
 
+        compose.onNodeWithText("В очереди: 4", substring = true).assertIsDisplayed()
         val bounds = (0..3).map { index ->
             compose.onNodeWithContentDescription("Загрузка job-$index, статус: В очереди").getBoundsInRoot()
         }
