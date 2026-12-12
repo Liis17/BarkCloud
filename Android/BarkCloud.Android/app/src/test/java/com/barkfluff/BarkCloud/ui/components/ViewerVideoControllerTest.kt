@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -44,6 +45,24 @@ class ViewerVideoControllerTest {
 
     private fun TestScope.controller(engine: FakeEngine, gate: CompletableDeferred<Unit>? = null) =
         ViewerVideoController(engine, scope = this, releaseScope = this, resolve = resolver(gate))
+
+    @Test
+    fun previewStaysUntilFirstFrameAndReturnsForTheNextVideo() = runTest {
+        val engine = FakeEngine()
+        val controller = controller(engine)
+
+        controller.open("a", playWhenReady = true)
+        advanceUntilIdle()
+        engine.emit(VideoEngineEvent.Ready)
+        assertFalse(controller.state.value.firstFrameRendered)
+        engine.emit(VideoEngineEvent.FirstFrame)
+        assertTrue(controller.state.value.firstFrameRendered)
+
+        controller.open("b", playWhenReady = true)
+        advanceUntilIdle()
+        assertEquals("b", controller.state.value.itemId)
+        assertFalse(controller.state.value.firstFrameRendered)
+    }
 
     @Test
     fun sameIdDoesNotReloadTheSource() = runTest {

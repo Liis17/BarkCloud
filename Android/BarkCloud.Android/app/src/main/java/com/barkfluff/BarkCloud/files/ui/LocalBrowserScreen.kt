@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.files.ui
 
 import com.barkfluff.BarkCloud.ui.components.SelectionHaptics
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -42,8 +43,6 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -84,7 +83,7 @@ fun LocalBrowserScreen(
     )
     val state by viewModel.state.collectAsState()
     SelectionHaptics(state.selection)
-    val snackbarHost = remember { SnackbarHostState() }
+    val snackbarHost = rememberNoticeHostState()
 
     val errorNoApp = stringResource(R.string.files_op_error_no_app)
     var viewerEntry by remember { mutableStateOf<FsEntry.File?>(null) }
@@ -225,7 +224,6 @@ fun LocalBrowserScreen(
                 )
             }
         },
-        snackbarHost = { SnackbarHost(snackbarHost) },
         floatingActionButton = {
             if (!state.selectionActive) {
                 ExtendedFloatingActionButton(

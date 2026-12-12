@@ -69,7 +69,14 @@ data class MediaAsset(
     }
 
     fun previewModel(preferredWidth: Int): CloudImageModel? = selectedPreview(preferredWidth)?.let { preview ->
-        CloudImageModel(url = preview.url, fileId = id, previewFileId = preview.previewFileId)
+        CloudImageModel(
+            url = preview.url,
+            fileId = id,
+            previewFileId = preview.previewFileId,
+            cachedAlternatives = previews.sortedByDescending { it.width }
+                .filterNot { it == preview }
+                .map { CloudImageModel(url = it.url, fileId = id, previewFileId = it.previewFileId) },
+        )
     }
 
     fun jpegViewModel(): CloudImageModel? = jpegViewUrl?.let { url ->
@@ -112,9 +119,16 @@ data class MediaPage(
 }
 
 /** Папка облака (зеркалит `DirectoryInfo`). */
-data class CloudDirectory(val id: String, val parentId: String, val name: String) {
+data class CloudDirectory(
+    val id: String,
+    val parentId: String,
+    val name: String,
+    /** Ключ иконки пака FolderIcons и цвет подложки `#RRGGBB`, заданные в вебе; пусто — обычная папка. */
+    val iconKey: String = "",
+    val iconColor: String = "",
+) {
     companion object {
-        fun from(d: DirectoryInfo): CloudDirectory = CloudDirectory(d.id, d.parentId, d.name)
+        fun from(d: DirectoryInfo): CloudDirectory = CloudDirectory(d.id, d.parentId, d.name, d.iconKey, d.iconColor)
     }
 }
 

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Icon } from '../Icon';
 import { MediaThumb } from '../media/MediaThumb';
+import { VideoBadge } from '../media/VideoBadge';
 import { Lightbox } from '../media/Lightbox';
 import { Loading, EmptyState } from '../ui/EmptyState';
 import { AlbumFormModal } from './AlbumFormModal';
@@ -257,11 +258,7 @@ export function AlbumDetail({ album, candidates, albums, gridSizes = GRID_SIZES,
                 <button className="selbox" onClick={(e) => { e.stopPropagation(); sel.select(m.id, orderedIds, e.shiftKey); }} title="Выбрать">
                   {checked ? <Icon.check size={14} /> : null}
                 </button>
-                {m.kind === 'video' && (
-                  <div className="vbadge">
-                    <Icon.play size={10} /> видео
-                  </div>
-                )}
+                {m.kind === 'video' && <VideoBadge media={m} />}
                 <div className="item-tools">
                   <button title="Сделать обложкой" onClick={(e) => { e.stopPropagation(); setCover(m.id); }}>
                     <Icon.star size={15} />

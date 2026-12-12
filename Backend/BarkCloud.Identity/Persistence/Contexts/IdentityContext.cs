@@ -44,6 +44,10 @@ public class IdentityContext : DbContext
         modelBuilder.Entity<RevokedSession>()
             .HasIndex(x => x.RevokedAt);
 
+        modelBuilder.Entity<AuthUserProperty>()
+            .HasIndex(x => x.UserId)
+            .IsUnique();
+
         modelBuilder.Entity<WebAuthnCredential>()
             .HasIndex(x => x.CredentialId)
             .IsUnique();

@@ -2,6 +2,7 @@ import React from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Icon } from '../components/Icon';
 import { MediaThumb } from '../components/media/MediaThumb';
+import { VideoBadge } from '../components/media/VideoBadge';
 import { Lightbox } from '../components/media/Lightbox';
 import { Modal } from '../components/ui/Modal';
 import { TextField } from '../components/ui/TextField';
@@ -13,7 +14,7 @@ import { FolderIconEditorModal, type FolderAppearance } from '../components/ui/F
 import { PropertiesModal } from '../components/ui/PropertiesModal';
 import { ShareWithUserModal } from '../components/ui/ShareWithUserModal';
 import { PlaylistPickerModal } from '../components/music/PlaylistPickerModal';
-import { MoveToFolderModal } from '../components/ui/MoveToFolderModal';
+import { MoveProgressModal, MoveToFolderModal } from '../components/ui/MoveToFolderModal';
 import { EmptyState, Loading } from '../components/ui/EmptyState';
 import { FileDropOverlay } from '../components/ui/FileDropOverlay';
 import { useContextMenu, type ContextItem } from '../components/ui/ContextMenu';
@@ -231,7 +232,7 @@ function FileTile({ entry, nav, selected, bulkChecked, onBulkToggle, onSelect, o
           <FileTypeIcon media={m} size={48} className="big" />
         )}
         <TileSelbox checked={bulkChecked} onToggle={(shift) => onBulkToggle(entry, shift)} />
-        {m?.kind === 'video' && hasPreview && <div className="vbadge"><Icon.play size={10} /> видео</div>}
+        {m?.kind === 'video' && hasPreview && <VideoBadge media={m} />}
       </div>
       <div className="tile-name" title={entry.name}>{entry.name}</div>
     </div>
@@ -350,7 +351,8 @@ export function FilesPage() {
   const [shareDirWith, setShareDirWith] = React.useState<DirInfo | null>(null);
   const [confirmDel, setConfirmDel] = React.useState<RenameTarget | null>(null);
   const [bulkConfirm, setBulkConfirm] = React.useState(false);
-  const [bulkMoving, setBulkMoving] = React.useState(false);
+  // Ключи выбора, для которых открыт выбор папки назначения (весь выбор или одна запись из меню).
+  const [moveKeys, setMoveKeys] = React.useState<string[] | null>(null);
   const [movingDir, setMovingDir] = React.useState<DirInfo | null>(null);
   const [moveProgress, setMoveProgress] = React.useState<{ done: number; total: number } | null>(null);
   const [archiving, setArchiving] = React.useState(false);
@@ -661,6 +663,7 @@ export function FilesPage() {
       { label: 'Создать публичную ссылку', icon: 'share', onClick: () => createShare(entry.fileId, entry.name, toast) },
       { label: 'Поделиться с пользователем', icon: 'user', onClick: () => setShareWith(entry) },
       { label: 'Переименовать', icon: 'pencil', onClick: () => startRename(entry, false) },
+      { label: 'Переместить', icon: 'folder', onClick: () => setMoveKeys([entry.entryId]) },
     ];
     if (isMedia) {
       out.push({
@@ -779,7 +782,7 @@ export function FilesPage() {
       }
     } finally {
       setMoveProgress(null);
-      setBulkMoving(false);
+      setMoveKeys(null);
       fsel.clear();
     }
     if (ok) {
@@ -1059,7 +1062,7 @@ export function FilesPage() {
         count={fsel.count}
         onClear={fsel.clear}
         actions={[
-          { label: 'Переместить', icon: 'folder', onClick: () => setBulkMoving(true) },
+          { label: 'Переместить', icon: 'folder', onClick: () => setMoveKeys(orderedKeys.filter((k) => fsel.has(k))) },
           {
             label: archiving ? 'Архивирую…' : 'Скачать архивом',
             icon: 'download',
@@ -1367,16 +1370,18 @@ export function FilesPage() {
         <ShareWithUserModal folderId={shareDirWith.id} fileName={shareDirWith.name} onClose={() => setShareDirWith(null)} toast={toast} />
       )}
 
-      {bulkMoving && (
+      {moveKeys && (
         <MoveToFolderModal
-          count={fsel.count}
+          count={moveKeys.length}
+          name={moveKeys.length === 1 ? itemOf(moveKeys[0])?.target.name : undefined}
           currentDir={currentDir}
           progress={moveProgress ?? undefined}
-          excludeDirs={selectedDirs}
-          onPick={bulkMove}
-          onClose={() => setBulkMoving(false)}
+          excludeDirs={dirs.filter((d) => moveKeys.includes(dirKey(d.id)))}
+          onPick={(targetDir) => bulkMove(targetDir, moveKeys)}
+          onClose={() => setMoveKeys(null)}
         />
       )}
+      {moveProgress && !moveKeys && <MoveProgressModal progress={moveProgress} />}
 
       {movingDir && (
         <MoveToFolderModal

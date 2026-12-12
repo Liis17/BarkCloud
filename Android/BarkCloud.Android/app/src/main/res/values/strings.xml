@@ -1,4 +1,5 @@
 <resources>
+    <string name="offline_badge">Нет сети</string>
     <string name="device_folder_sync">Загружать в облако</string>
     <string name="device_folder_sync_enabled">Синхронизация включена</string>
     <string name="app_name">BarkCloud</string>
@@ -170,7 +171,7 @@
     <string name="viewer_action_download_complete">Сохранено в галерею</string>
     <string name="viewer_action_failed">Не удалось выполнить действие</string>
     <string name="viewer_action_delete_title">Переместить файл в корзину?</string>
-    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину.</string>
+    <string name="viewer_action_delete_message">Файл «%1$s» будет перемещён в корзину и удалён с устройства, если там есть копия.</string>
     <string name="viewer_action_cancel">Отмена</string>
     <string name="gallery_auto_upload">Автозагрузка</string>
     <string name="gallery_free_device_space">Освободить место</string>
@@ -217,7 +218,7 @@
     <string name="gallery_delete_selected">Удалить (%1$d)</string>
     <string name="gallery_delete_selected_title">Удалить выбранные элементы?</string>
     <string name="gallery_delete_device_count">С устройства (%1$d)</string>
-    <string name="gallery_delete_cloud_count">Из облака (%1$d)</string>
+    <string name="gallery_delete_cloud_count">Из облака и с устройства (%1$d)</string>
     <string name="gallery_delete_both_count">Из обоих источников (%1$d)</string>
     <string name="gallery_delete_result">Удалено %1$d из %2$d</string>
     <string name="gallery_favorite_result">Добавлено в избранное %1$d из %2$d</string>
@@ -231,6 +232,17 @@
     <string name="common_done">Готово</string>
     <string name="common_error_generic">Что-то пошло не так</string>
     <string name="common_retry">Повторить</string>
+    <string name="cloud_error_no_network">Нет подключения к сети</string>
+    <string name="cloud_error_server_unavailable">Сервер временно недоступен</string>
+    <string name="cloud_error_timeout">Сервер не ответил вовремя</string>
+    <string name="cloud_error_access_denied">Нет доступа к этому объекту в облаке</string>
+    <string name="cloud_error_not_found">Объект не найден или уже удалён</string>
+    <string name="cloud_error_session">Сессия истекла. Войдите снова</string>
+    <string name="cloud_error_quota">Недостаточно места в хранилище</string>
+    <string name="cloud_error_server_limit">Сервер отклонил запрос из-за ограничения</string>
+    <string name="cloud_error_conflict">Объект изменился или конфликтует с другим</string>
+    <string name="cloud_error_invalid">Не удалось выполнить запрос с такими данными</string>
+    <string name="cloud_error_generic">Не удалось выполнить операцию</string>
 
     <!-- Share target -->
     <string name="share_no_files">Нет файлов для загрузки</string>
@@ -457,6 +469,15 @@
     <string name="search_hint">Имена файлов, теги, описания</string>
     <string name="search_prompt">Поиск по облаку: фото, видео, файлы, папки и альбомы. Введите хотя бы два символа.</string>
     <string name="search_empty">Ничего не найдено</string>
+    <string name="search_type_all">Все</string>
+    <string name="search_type_photos">Фото</string>
+    <string name="search_type_videos">Видео</string>
+    <string name="search_type_files">Файлы</string>
+    <string name="search_history_title">Недавние запросы</string>
+    <string name="search_history_empty">История поиска пуста</string>
+    <string name="search_history_clear">Очистить</string>
+    <string name="search_history_remove">Удалить запрос «%1$s» из истории</string>
+    <string name="search_clear_query">Очистить поисковый запрос</string>
     <string name="search_folders">Папки</string>
     <string name="search_albums">Альбомы</string>
     <string name="photos_upload">Загрузить фото и видео</string>
@@ -548,7 +569,7 @@
     <string name="viewer_favorite_added">Добавлено в избранное</string>
     <string name="album_remove_selected">Убрать из альбома (%1$d)</string>
     <string name="album_add_selected">В альбом (%1$d)</string>
-    <string name="album_delete_selected_message">Удалить %1$d файлов из облака? Они попадут в корзину.</string>
+    <string name="album_delete_selected_message">Удалить %1$d файлов из облака и с устройства? В облаке они попадут в корзину.</string>
     <string name="batch_failed_count">Не удалось обработать: %1$d</string>
     <string name="favorites_remove_selected">Убрать из избранного (%1$d)</string>
     <string name="vault_remove_selected">Убрать из vault (%1$d)</string>
@@ -562,8 +583,7 @@
     <string name="device_delete_result">С устройства удалено: %1$d, облачных копий удалено: %2$d, повтор очистки: %3$d</string>
     <string name="device_cleanup_done">Облачная очистка завершена</string>
     <string name="device_cleanup_pending">Облачная очистка не завершена для фото: %1$d</string>
-    <string name="device_keep_cloud_count">Удалить с устройства (%1$d)</string>
-    <string name="device_delete_everywhere_count">Удалить везде (%1$d)</string>
+    <string name="device_delete_count">Удалить (%1$d)</string>
     <string name="device_upload_selected_count">Загрузить (%1$d)</string>
     <string name="device_confirm_keep_cloud">Удалить %1$d фото с устройства? Облачные копии сохранятся.</string>
     <string name="device_confirm_everywhere">Удалить %1$d фото с устройства и %2$d облачных копий? Облачные копии уйдут в корзину.</string>
@@ -578,4 +598,45 @@
     <string name="device_op_title">Незавершённое удаление: %1$d фото</string>
     <string name="device_op_resume">Продолжить</string>
     <string name="device_op_discard">Отменить</string>
+    <string name="album_picker_hint">Нажмите на альбом, чтобы добавить. Удерживайте, чтобы выбрать несколько</string>
+    <string name="album_picker_selected">Выбрано альбомов: %1$d</string>
+    <string name="album_picker_add">Добавить (%1$d)</string>
+    <string name="album_picker_clear">Сбросить</string>
+    <string name="device_folder_settings">Настройки папки</string>
+    <string name="device_folder_default_target">Загружать в папки по умолчанию</string>
+    <string name="device_folder_default_target_hint">Фото и видео попадают в общие папки облака по типу медиа</string>
+    <string name="device_folder_cloud_target">Папка в облаке</string>
+    <string name="device_folder_change_target">Изменить</string>
+    <string name="device_confirm_device_only">Удалить %1$d фото и видео с устройства?</string>
+    <string name="device_delete_in_cloud">Удалить также в облаке</string>
+    <string name="device_delete_cloud_kept">Фото и видео останутся в облаке</string>
+    <string name="device_delete_not_in_cloud_warning">%1$d из них нет в облаке — они будут удалены безвозвратно</string>
+    <string name="cloud_view_grid">Показать сеткой</string>
+    <string name="cloud_view_list">Показать списком</string>
+    <string name="local_copy_delete_cancelled_title">Удаление отменено</string>
+    <string name="local_copy_delete_cancelled_message">Вы отменили удаление копий на устройстве, поэтому файлы не удалены ни в облаке, ни на устройстве.</string>
+    <string name="local_copy_delete_ack">Понятно</string>
+    <string name="cloud_action_playlist">В плейлист</string>
+    <string name="cloud_playlist_pick_title">Добавить в плейлист</string>
+    <string name="cloud_playlist_new">Новый плейлист</string>
+    <string name="cloud_playlist_name_hint">Название плейлиста</string>
+    <string name="cloud_playlist_empty">Плейлистов пока нет</string>
+    <string name="cloud_playlist_tracks">Треков: %1$d</string>
+    <string name="cloud_playlist_added">Добавлено в плейлист: %1$d</string>
+    <string name="cloud_album_added_count">Добавлено в альбом: %1$d</string>
+    <string name="cloud_download_saved">Сохранено в %1$s</string>
+    <string name="cloud_selected_count">Выбрано: %1$d</string>
+    <string name="cloud_batch_partial">Выполнено %1$d из %2$d</string>
+    <string name="cloud_delete_selected_message">Удалить выбранные элементы (%1$d)? Копии файлов на устройстве тоже будут удалены.</string>
+    <string name="cloud_props_title">Свойства</string>
+    <string name="cloud_props_type">Тип</string>
+    <string name="cloud_props_type_folder">Папка</string>
+    <string name="cloud_props_selected">Выбрано</string>
+    <string name="cloud_props_total_size">Общий размер файлов</string>
+    <string name="cloud_props_folders">Папки</string>
+    <string name="cloud_props_photos">Фото</string>
+    <string name="cloud_props_videos">Видео</string>
+    <string name="cloud_props_audio">Музыка</string>
+    <string name="cloud_props_documents">Документы</string>
+    <string name="cloud_props_other">Другие файлы</string>
 </resources>

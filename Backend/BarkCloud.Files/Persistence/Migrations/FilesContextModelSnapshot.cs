@@ -103,6 +103,9 @@ namespace BarkCloud.Files.Persistence.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("text");
@@ -617,6 +620,29 @@ namespace BarkCloud.Files.Persistence.Migrations
                     b.ToTable("FilePreviews");
                 });
 
+            modelBuilder.Entity("BarkCloud.Files.Domain.FileRating", b =>
+                {
+                    b.Property<long>("OwnerId")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Value")
+                        .HasColumnType("integer");
+
+                    b.HasKey("OwnerId", "FileId");
+
+                    b.HasIndex("FileId");
+
+                    b.HasIndex("OwnerId", "Value", "FileId");
+
+                    b.ToTable("FileRatings", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_FileRatings_Value", "\"Value\" >= 1 AND \"Value\" <= 5");
+                        });
+                });
+
             modelBuilder.Entity("BarkCloud.Files.Domain.FileSearchAlias", b =>
                 {
                     b.Property<long>("OwnerId")
@@ -690,6 +716,9 @@ namespace BarkCloud.Files.Persistence.Migrations
 
                     b.Property<Guid>("DirectoryId")
                         .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -825,6 +854,9 @@ namespace BarkCloud.Files.Persistence.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("text");
@@ -862,6 +894,9 @@ namespace BarkCloud.Files.Persistence.Migrations
                         .HasColumnType("bigint");
 
                     b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("ExpiresAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid>("FileId")
@@ -1482,6 +1517,15 @@ namespace BarkCloud.Files.Persistence.Migrations
                     b.HasOne("BarkCloud.Files.Domain.FilePreview", null)
                         .WithMany()
                         .HasForeignKey("SourceFilePreviewId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("BarkCloud.Files.Domain.FileRating", b =>
+                {
+                    b.HasOne("BarkCloud.Files.Domain.UploadFile", null)
+                        .WithMany()
+                        .HasForeignKey("FileId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

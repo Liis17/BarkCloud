@@ -27,6 +27,9 @@ public static class CloudJson
         card["entryNames"] = i.EntryNames.ToArray();
         card["entryIds"] = i.EntryIds.ToArray();
         card["duplicateGroupKey"] = i.DuplicateGroupKey;
+        // Пути папок записей (параллельно entryIds) приходят только в папках дубликатов.
+        if (i.EntryDirPaths.Count > 0)
+            card["entryPaths"] = i.EntryDirPaths.ToArray();
         return card;
     }
 

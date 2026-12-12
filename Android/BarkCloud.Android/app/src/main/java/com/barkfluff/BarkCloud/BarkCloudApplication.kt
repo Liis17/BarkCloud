@@ -21,11 +21,14 @@ import com.barkfluff.BarkCloud.data.AuthRepository
 import com.barkfluff.BarkCloud.data.AuthFlowRepository
 import com.barkfluff.BarkCloud.data.PendingRegistrationStore
 import com.barkfluff.BarkCloud.data.GlobalParam
+import com.barkfluff.BarkCloud.data.NetworkStatus
 import com.barkfluff.BarkCloud.data.SessionManager
 import com.barkfluff.BarkCloud.data.SessionForegroundObserver
+import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.cache.FileCacheSettings
 import com.barkfluff.BarkCloud.data.cache.CacheScope
+import com.barkfluff.BarkCloud.data.cache.CloudListingCache
 import com.barkfluff.BarkCloud.data.cache.CloudImageFetcherFactory
 import com.barkfluff.BarkCloud.data.cache.CloudImageKeyer
 import com.barkfluff.BarkCloud.data.cache.AndroidLocalMediaThumbnailLoader
@@ -37,6 +40,7 @@ import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChange
 import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChanges
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderRepository
+import com.barkfluff.BarkCloud.data.cloud.MusicRepository
 import com.barkfluff.BarkCloud.data.cloud.SharedRepository
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadSettings
@@ -80,6 +84,12 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
     lateinit var globalParam: GlobalParam
         private set
 
+    lateinit var searchHistoryStore: SearchHistoryStore
+        private set
+
+    internal lateinit var networkStatus: NetworkStatus
+        private set
+
     lateinit var grpcManager: GrpcManager
         private set
 
@@ -99,6 +109,9 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var albumRepository: AlbumRepository
+        private set
+
+    lateinit var musicRepository: MusicRepository
         private set
 
     lateinit var dynamicFolderRepository: DynamicFolderRepository
@@ -145,14 +158,25 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         ServerSettings.init(this)
         globalParam = GlobalParam(this)
-        grpcManager = GrpcManager(globalParam, ClientMetadataInterceptor.create(this))
+        searchHistoryStore = SearchHistoryStore(this, globalParam, { ServerSettings.serverKey }, appScope)
+        networkStatus = NetworkStatus(this)
+        grpcManager = GrpcManager(globalParam, ClientMetadataInterceptor.create(this)) { networkStatus.hasNetwork }
         authRepository = AuthRepository(grpcManager, globalParam)
         authFlowRepository = AuthFlowRepository(grpcManager, globalParam, PendingRegistrationStore(this))
         localFileRepository = LocalFileRepository()
         fileTransfer = FileTransferService(this, grpcManager, InsecureHttp.client)
-        cloudRepository = CloudRepository(grpcManager, fileTransfer)
-        albumRepository = AlbumRepository(grpcManager)
-        dynamicFolderRepository = DynamicFolderRepository(grpcManager)
+        val listings = CloudListingCache(
+            disk = DiskCache.Builder()
+                .directory(File(cacheDir, "cloud-listings").toOkioPath())
+                .maxSizeBytes(32L * 1024 * 1024)
+                .build(),
+            currentScope = { globalParam.refreshToken?.let { CacheScope(ServerSettings.serverKey, it) } },
+            hasNetwork = { networkStatus.hasNetwork },
+        )
+        cloudRepository = CloudRepository(grpcManager, fileTransfer, listings)
+        albumRepository = AlbumRepository(grpcManager, listings)
+        musicRepository = MusicRepository(grpcManager)
+        dynamicFolderRepository = DynamicFolderRepository(grpcManager, listings)
         sharedRepository = SharedRepository(grpcManager)
         userRepository = UserRepository(grpcManager, fileTransfer, globalParam = globalParam)
         fileCacheSettings = FileCacheSettings(this)
@@ -194,13 +218,22 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
         }
-        sessionManager = SessionManager(this, authRepository, globalParam, grpcManager, fileCache, uploadQueue, vaultStore)
+        sessionManager = SessionManager(
+            this,
+            authRepository,
+            globalParam,
+            grpcManager,
+            fileCache,
+            uploadQueue,
+            vaultStore,
+            searchHistoryStore,
+        )
         appLockStore = AppLockStore(this)
         appLockManager = AppLockManager(appLockStore)
         androidUpdateRepository = AndroidUpdateRepository(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(appLockManager)
         ProcessLifecycleOwner.get().lifecycle.addObserver(SessionForegroundObserver(appScope) {
-            grpcManager.validAccessToken()
+            if (networkStatus.hasNetwork) grpcManager.validAccessToken()
             Unit
         })
         // Открытие приложения обновляет виджеты, чтобы после входа они не ждали периодического прохода.

@@ -1,5 +1,8 @@
 package com.barkfluff.BarkCloud.ui.favorites
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
@@ -17,7 +20,7 @@ import androidx.compose.material.icons.outlined.HeartBroken
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -27,8 +30,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -62,8 +63,9 @@ import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.LocalCloudMediaViewerAssetId
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.cloudMediaSharedElement
-import com.barkfluff.BarkCloud.ui.components.loadAllAlbums
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
 import com.barkfluff.BarkCloud.ui.selection.rememberSelectionSharer
@@ -81,13 +83,15 @@ fun FavoritesScreen(
     viewModel: FavoritesViewModel = viewModel(factory = FavoritesViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
+    val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
+    var loadingAlbums by remember { mutableStateOf(false) }
     var showDeleteSelected by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var actionBarHeightPx by remember { mutableIntStateOf(0) }
@@ -120,7 +124,6 @@ fun FavoritesScreen(
     CloudMediaTransitionLayout(viewer?.id) {
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 RefreshableContentSurface(
@@ -163,6 +166,13 @@ fun FavoritesScreen(
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
+                state.listErrorRes?.let { errorRes ->
+                    CloudRetryMessage(
+                        messageRes = errorRes,
+                        onRetry = viewModel::retry,
+                        modifier = Modifier.align(if (state.items.isEmpty()) Alignment.Center else Alignment.BottomCenter).padding(16.dp),
+                    )
+                }
                 if (selecting) {
                     val count = state.selected.size
                     SelectionActionBar(
@@ -174,8 +184,12 @@ fun FavoritesScreen(
                             add(SelectionAction(Icons.Outlined.HeartBroken, stringResource(R.string.favorites_remove_selected, count), enabled = !state.busy) {
                                 viewModel.removeSelectedFavorites()
                             })
-                            add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, count), enabled = !state.busy) {
-                                scope.launch { pickAlbums = loadAllAlbums(app.albumRepository) }
+                            add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy && !loadingAlbums, loading = loadingAlbums) {
+                                scope.launch {
+                                    loadingAlbums = true
+                                    try { pickAlbums = loadAllAlbumsOrShowError(app.albumRepository, app, snackbarHostState) }
+                                    finally { loadingAlbums = false }
+                                }
                             })
                             add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, count), enabled = !state.busy) {
                                 showDeleteSelected = true
@@ -202,9 +216,9 @@ fun FavoritesScreen(
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !state.busy,
-            onPick = { album ->
+            onPick = { picked ->
                 pickAlbums = null
-                viewModel.addSelectedToAlbum(album.id)
+                viewModel.addSelectedToAlbums(picked.map { it.id })
             },
             onDismiss = { pickAlbums = null },
         )
@@ -216,7 +230,11 @@ fun FavoritesScreen(
             title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
             text = { Text(stringResource(R.string.album_delete_selected_message, count)) },
             confirmButton = {
-                TextButton(onClick = { showDeleteSelected = false; viewModel.deleteSelected() }) {
+                TextButton(onClick = {
+                    showDeleteSelected = false
+                    val ids = state.selected.toList()
+                    scope.launch { if (localCopies.deleteLocalCopiesFirst(ids)) viewModel.deleteSelected() }
+                }) {
                     Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },

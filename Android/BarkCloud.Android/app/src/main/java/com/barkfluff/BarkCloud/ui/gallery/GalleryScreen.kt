@@ -1,5 +1,8 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
+import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
+
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -46,7 +49,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -62,8 +65,6 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import com.barkfluff.BarkCloud.ui.components.PullRefreshHaptics
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -107,8 +108,9 @@ import com.barkfluff.BarkCloud.data.gallery.DeviceDeletePlan
 import com.barkfluff.BarkCloud.data.gallery.DeviceMedia
 import com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
-import com.barkfluff.BarkCloud.ui.components.loadAllAlbums
+import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.CloudMediaTransitionLayout
 import com.barkfluff.BarkCloud.ui.components.RefreshContentSurface
@@ -175,6 +177,7 @@ fun GalleryScreen(
     onOpenCleanup: () -> Unit,
     onSelectingChange: (Boolean) -> Unit = {},
     viewModel: GalleryViewModel = viewModel(factory = GalleryViewModel.factory()),
+    statusBarInsetConsumed: Boolean = false,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val deletionState by viewModel.deletionState.collectAsStateWithLifecycle()
@@ -184,10 +187,11 @@ fun GalleryScreen(
     val cloudVideos by videos.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
+    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val permissions = remember { requiredMediaPermissions() }
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
     val pullToRefreshState = rememberPullToRefreshState()
     var viewer by remember { mutableStateOf<DeviceMedia?>(null) }
@@ -195,6 +199,7 @@ fun GalleryScreen(
     var deleteDialogOpen by remember { mutableStateOf(false) }
     var deviceConfirm by remember { mutableStateOf<DeviceDeleteConfirm?>(null) }
     var albumPick by remember { mutableStateOf<List<AlbumCard>?>(null) }
+    var loadingAlbums by remember { mutableStateOf(false) }
     var pendingDelete by rememberSaveable(stateSaver = pendingPhotoDeleteSaver) {
         mutableStateOf<PendingPhotoDelete?>(null)
     }
@@ -210,7 +215,7 @@ fun GalleryScreen(
     val sharer = rememberSelectionSharer()
 
     val timeline = remember(cloudPhotos.items, cloudVideos.items) {
-        (cloudPhotos.items + cloudVideos.items).map { PhotoTimelineItem.Cloud(it) }
+        (cloudPhotos.items + cloudVideos.items).distinctBy { it.id }.map { PhotoTimelineItem.Cloud(it) }
             .sortedByDescending { it.dateMillis }
     }
     val dateSections = remember(timeline) { mediaDateSections(timeline) { it.dateMillis } }
@@ -261,13 +266,15 @@ fun GalleryScreen(
         }
     }
 
-    val statusBarHeight = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val statusBarHeight = if (statusBarInsetConsumed) 0.dp
+        else androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val statusBarHeightPx = with(density) { statusBarHeight.toPx() }
     val headerHeight = statusBarHeight + 64.dp
     val headerHeightPx = with(density) { headerHeight.toPx() }
     val maxHeaderCollapsePx = headerHeightPx
     val pullThresholdPx = with(density) { PullToRefreshDefaults.PositionalThreshold.toPx() }
     var headerCollapsePx by rememberSaveable { mutableStateOf(0f) }
+    LaunchedEffect(maxHeaderCollapsePx) { headerCollapsePx = headerCollapsePx.coerceAtMost(maxHeaderCollapsePx) }
     val paginationSectionSizes by rememberUpdatedState(remember(dateSections) { dateSections.map { it.items.size } })
     var dateHeadingHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(gridState, photos, videos) {
@@ -356,7 +363,15 @@ fun GalleryScreen(
             }
         }
     }
-    LaunchedEffect(Unit) { photos.loadIfNeeded(); videos.loadIfNeeded() }
+    LaunchedEffect(isOnline) {
+        if (isOnline) {
+            photos.reload()
+            videos.reload()
+        } else {
+            photos.loadIfNeeded()
+            videos.loadIfNeeded()
+        }
+    }
     LaunchedEffect(cloudPhotos.snackbar) {
         cloudPhotos.snackbar?.let { snackbarHostState.showSnackbar(it); photos.snackbarShown() }
     }
@@ -427,8 +442,11 @@ fun GalleryScreen(
         }
     }
 
+    val localCopies = rememberLocalCopyDeleter()
+
+    /** Облачное удаление сначала удаляет копии на устройстве, иначе автозагрузка вернёт их в облако. */
     fun deleteCloudOnly(fileIds: List<String>) {
-        viewModel.deleteCloudOnly(fileIds)
+        scope.launch { if (localCopies.deleteLocalCopiesFirst(fileIds)) viewModel.deleteCloudOnly(fileIds) }
     }
 
     LaunchedEffect(Unit) {
@@ -450,20 +468,25 @@ fun GalleryScreen(
         Modifier.fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        GalleryHeader(
-            height = headerHeight,
-            avatarUrl = avatarUrl,
-            uploadActive = uploadState.isActive,
-            uploadProgress = uploadState.progress,
-            onAccount = { accountDialogOpen = true },
-            selecting = state.selecting,
-            selectedCount = state.selected.size,
-            onClearSelection = viewModel::clearSelection,
-            enabled = !deletionState.isBusy,
-            modifier = Modifier.align(Alignment.TopCenter).graphicsLayer {
-                translationY = if (state.selecting) 0f else -headerCollapsePx
-            },
-        )
+        // Шапка выбора рисуется поверх сетки: подложка не сдвигается при входе в выбор, иначе ряды
+        // уезжают из-под пальца и протягивание захватывает лишний ряд.
+        val header: @Composable () -> Unit = {
+            GalleryHeader(
+                height = headerHeight,
+                avatarUrl = avatarUrl,
+                uploadActive = uploadState.isActive,
+                uploadProgress = uploadState.progress,
+                onAccount = { accountDialogOpen = true },
+                selecting = state.selecting,
+                selectedCount = state.selected.size,
+                onClearSelection = viewModel::clearSelection,
+                enabled = !deletionState.isBusy,
+                modifier = Modifier.align(Alignment.TopCenter).graphicsLayer {
+                    translationY = if (state.selecting) 0f else -headerCollapsePx
+                },
+            )
+        }
+        if (!state.selecting) header()
 
         PullRefreshHaptics(pullToRefreshState, refreshing)
         PullToRefreshBox(
@@ -477,7 +500,7 @@ fun GalleryScreen(
                     isRefreshing = refreshing,
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = statusBarHeight),
                     gapHeightPx = {
-                        headerHeightPx - statusBarHeightPx - (if (state.selecting) 0f else headerCollapsePx) +
+                        headerHeightPx - statusBarHeightPx - headerCollapsePx +
                             pullThresholdPx * pullToRefreshState.distanceFraction
                     },
                 )
@@ -488,7 +511,7 @@ fun GalleryScreen(
                 topOffsetPx = {
                     contentSurfaceTopPx(
                         headerHeightPx = headerHeightPx,
-                        collapsedHeaderPx = if (state.selecting) 0f else headerCollapsePx,
+                        collapsedHeaderPx = headerCollapsePx,
                     )
                 },
                 pullOffsetPx = { pullThresholdPx * pullToRefreshState.distanceFraction },
@@ -544,7 +567,19 @@ fun GalleryScreen(
                             }
                         }
                     }
-                    if (timeline.isEmpty() && !cloudPhotos.isLoading && !cloudVideos.isLoading) {
+                    cloudPhotos.listErrorRes?.let { errorRes ->
+                        item(key = "cloud-photos-error", span = { GridItemSpan(maxLineSpan) }) {
+                            CloudRetryMessage(errorRes, photos::retry, Modifier.fillMaxWidth().padding(8.dp))
+                        }
+                    }
+                    cloudVideos.listErrorRes?.let { errorRes ->
+                        item(key = "cloud-videos-error", span = { GridItemSpan(maxLineSpan) }) {
+                            CloudRetryMessage(errorRes, videos::retry, Modifier.fillMaxWidth().padding(8.dp))
+                        }
+                    }
+                    if (timeline.isEmpty() && !cloudPhotos.isLoading && !cloudVideos.isLoading &&
+                        cloudPhotos.listErrorRes == null && cloudVideos.listErrorRes == null
+                    ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
                         }
@@ -553,6 +588,8 @@ fun GalleryScreen(
                 }
             }
         }
+
+        if (state.selecting) header()
 
         AnimatedVisibility(
             visible = state.selecting,
@@ -564,9 +601,10 @@ fun GalleryScreen(
                 modifier = Modifier.onSizeChanged { selectionToolbarHeightPx = it.height }
                     .windowInsetsPadding(WindowInsets.navigationBars),
                 actions = state.selectionActions,
-                isBusy = deletionState.isBusy || state.isQueueing,
+                isBusy = deletionState.isBusy || state.isQueueing || loadingAlbums,
                 isQueueing = state.isQueueing,
                 isSharing = sharer.isPreparing,
+                isLoadingAlbums = loadingAlbums,
                 onShare = {
                     sharer.share(
                         cloud = selectedCloudIds.mapNotNull { id -> (timelineByKey["$CLOUD_SELECTION_PREFIX$id"] as? PhotoTimelineItem.Cloud)?.asset },
@@ -575,7 +613,11 @@ fun GalleryScreen(
                 },
                 onUpload = viewModel::uploadSelected,
                 onAlbum = {
-                    scope.launch { albumPick = loadAllAlbums(app.albumRepository) }
+                    scope.launch {
+                        loadingAlbums = true
+                        try { albumPick = loadAllAlbumsOrShowError(app.albumRepository, app, snackbarHostState) }
+                        finally { loadingAlbums = false }
+                    }
                 },
                 onFavorite = {
                     scope.launch {
@@ -605,23 +647,16 @@ fun GalleryScreen(
                 }
             }
         }
-
-        SnackbarHost(
-            snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(
-                bottom = if (state.selecting) with(density) { selectionToolbarHeightPx.toDp() } else 0.dp,
-            ),
-        )
     }
 
     albumPick?.let { choices ->
         CloudAlbumPickerDialog(
             albums = choices,
             enabled = !deletionState.isBusy,
-            onPick = { album ->
+            onPick = { picked ->
                 albumPick = null
                 scope.launch {
-                    val added = viewModel.addCloudSelectionToAlbum(album.id, selectedCloudIds)
+                    val added = viewModel.addCloudSelectionToAlbums(picked.map { it.id }, selectedCloudIds)
                     if (added > 0) snackbarHostState.showSnackbar(context.getString(R.string.viewer_album_added))
                 }
             },
@@ -829,6 +864,7 @@ internal fun GallerySelectionToolbar(
     isBusy: Boolean,
     isQueueing: Boolean,
     isSharing: Boolean,
+    isLoadingAlbums: Boolean = false,
     onShare: () -> Unit,
     onUpload: () -> Unit,
     onFavorite: () -> Unit,
@@ -843,7 +879,7 @@ internal fun GallerySelectionToolbar(
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }
             if (actions.cloudCount > 0) {
-                add(SelectionAction(Icons.Outlined.PhotoAlbum, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, onClick = onAlbum))
+                add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, loading = isLoadingAlbums, onClick = onAlbum))
             }
             if (actions.favoriteCount > 0) {
                 add(SelectionAction(Icons.Outlined.FavoriteBorder, stringResource(R.string.gallery_favorite_selected, actions.favoriteCount), enabled = !isBusy, onClick = onFavorite))

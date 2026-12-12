@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.vault
 
+import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
+
 import android.content.Context
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
@@ -103,8 +105,8 @@ class VaultViewModel(
         _state.update { it.copy(items = it.items.filterNot { item -> item.fileId in ids }, selected = emptySet()) }
     }
 
-    fun addSelectedToAlbum(albumId: String) = runBatch {
-        albumRepository.addItems(albumId, _state.value.selected.toList())
+    fun addSelectedToAlbums(albumIds: List<String>) = runBatch {
+        albumRepository.addItemsToAlbums(albumIds, _state.value.selected.toList())
         _state.update { it.copy(selected = emptySet()) }
     }
 

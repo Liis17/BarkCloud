@@ -5,6 +5,7 @@ Parent: [[Architecture]] · See also: [[Platform/CI]] · [[Web/WebApp]] · [[Bac
 ## Назначение
 
 Автоматические проверки сгруппированы по backend-сервисам, общим библиотекам и Windows Drive; часть проверок использует настоящие PostgreSQL или RabbitMQ. GitHub Actions выбирает наборы по изменённым путям PR в `dev`; сборка и публикация описаны в [[Platform/CI]].
+Android unit-тесты запускаются из `Android/BarkCloud.Android` задачей `:app:testDebugUnitTest`; среди них проверки `SearchViewModel` и scoped/logout-поведения `SearchHistoryStore`. `:app:assembleDebugAndroidTest` компилирует Room migration suites и Compose `SearchScreenUiTest`. `:app:connectedDebugAndroidTest` запускает migration и UI проверки только на доступном Android-устройстве или эмуляторе.
 
 ## Источники
 
@@ -30,6 +31,8 @@ Parent: [[Architecture]] · See also: [[Platform/CI]] · [[Web/WebApp]] · [[Bac
 | `npm test` в `Backend/BarkCloud.Web/ClientApp` | Запускает Vitest |
 | `dotnet test <project.csproj> -c Release` | Запуск указанного .NET test-проекта |
 
+`Tests/Backend/BarkCloud.Identity.IntegrationTests/AuthPropertiesStorageUniqueUserIdTests.cs` использует PostgreSQL для проверки одновременного первого создания TOTP/email/reauth/WebAuthn состояния и отказа миграции при дубликатах без потери строк. Для него, как и для остальных Identity integration tests, задавай `BARKCLOUD_TEST_POSTGRES` только на изолированный тестовый сервер.
+
 ## Релизы приложений и версии образов
 
 Релизы клиентов, версии backend-образов и перенос образов в master описаны в [[Platform/CI]].
@@ -43,7 +46,7 @@ Android Gradle принимает `androidReleaseVersionName` в формате 
 
 `BarkCloud.GrpcServer.Tests` проверяет нативные trace/span ID в HTTP payload Seq и Lognara, fallback для событий вне Activity, независимость sinks и shutdown. `BarkCloud.Files.Tests/Tracing/` проверяет реальную цепочку localhost HTTP → gRPC → MassTransit in-memory для sampled/unsampled контекста и сохранение заголовков Files bus outbox в SQLite без доставки. Тесты Identity покрывают сохранение контекста писем и отдельные spans повторных попыток; тесты Web — перенос контекста приватных очередей обслуживания и миграции.
 
-Проверки восстановления Users outbox и Quartz redelivery после перезапуска хостов находятся в соответствующих `BarkCloud.Users.IntegrationTests/OutboxTests.cs` и `BarkCloud.Files.IntegrationTests/UploadRedeliveryTests.cs`. Они требуют отдельных `BARKCLOUD_TEST_POSTGRES` и `BARKCLOUD_TEST_RABBITMQ`; in-memory транспорт и SQLite не заменяют эти проверки durable-доставки. Подробности контракта — [[Backend/GrpcServer]].
+Проверки атомарности профильного изменения и события через EF Bus Outbox находятся в `BarkCloud.Users.IntegrationTests/ProfileMutationOutboxTests.cs` и используют изолированную SQLite in-memory базу. Проверки восстановления Users outbox и Quartz redelivery после перезапуска хостов находятся в `BarkCloud.Users.IntegrationTests/OutboxTests.cs` и `BarkCloud.Files.IntegrationTests/UploadRedeliveryTests.cs`. Они требуют отдельных `BARKCLOUD_TEST_POSTGRES` и `BARKCLOUD_TEST_RABBITMQ`; in-memory транспорт и SQLite не заменяют проверки durable-доставки. Подробности контракта — [[Backend/GrpcServer]].
 
 ## BarkCloud Builder
 

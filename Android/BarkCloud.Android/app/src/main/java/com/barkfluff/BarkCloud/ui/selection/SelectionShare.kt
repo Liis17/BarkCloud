@@ -3,7 +3,8 @@ package com.barkfluff.BarkCloud.ui.selection
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
+import androidx.compose.material3.SnackbarHostState
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -39,6 +40,7 @@ internal class SelectionSharer(
     private val context: Context,
     private val app: BarkCloudApplication,
     private val scope: CoroutineScope,
+    private val notices: SnackbarHostState,
 ) {
     private var job: Job? by mutableStateOf(null)
 
@@ -81,7 +83,9 @@ internal class SelectionSharer(
         launched.start()
     }
 
-    private fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    private fun toast(message: String) {
+        scope.launch { notices.showSnackbar(message) }
+    }
 
     private fun buildShareIntent(items: List<Pair<Uri, String>>): Intent {
         val mime = shareMimeType(items.map { it.second })
@@ -98,8 +102,9 @@ internal class SelectionSharer(
 internal fun rememberSelectionSharer(): SelectionSharer {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    return remember(context, scope) {
-        SelectionSharer(context, context.applicationContext as BarkCloudApplication, scope)
+    val notices = rememberNoticeHostState()
+    return remember(context, scope, notices) {
+        SelectionSharer(context, context.applicationContext as BarkCloudApplication, scope, notices)
     }
 }
 

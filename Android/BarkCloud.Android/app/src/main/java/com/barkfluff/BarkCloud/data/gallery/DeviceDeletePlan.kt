@@ -6,8 +6,11 @@ import com.barkfluff.BarkCloud.data.cloud.CloudCopy
  * Удаление фото устройства. [KEEP_CLOUD] — «удалить с устройства»: облачная копия сохраняется,
  * поэтому фото без подтверждённой копии в облаке не удаляется. [EVERYWHERE] — обычное удаление:
  * устройство и все живые облачные копии с тем же хешем; фото только на устройстве удаляется как есть.
+ * [DEVICE_ONLY] — удаление из папок устройства без галочки «удалить в облаке»: удаляются все фото,
+ * облако не трогается; фото без подтверждённой облачной копии попадают в
+ * [DeviceDeletePlan.withoutCloudCopy], о них предупреждают до подтверждения.
  */
-internal enum class DeviceDeleteMode { KEEP_CLOUD, EVERYWHERE }
+internal enum class DeviceDeleteMode { KEEP_CLOUD, EVERYWHERE, DEVICE_ONLY }
 
 /** Фото с уже определённым состоянием облачной копии (хеш и ответ сервера). */
 internal data class DeviceDeleteItem(val mediaKey: String, val cloud: CloudCopy)
@@ -20,6 +23,8 @@ internal data class DeviceDeletePlan(
     val cloudCopies: Map<String, List<String>>,
     /** Фото, которые не участвуют: состояние облачной копии неизвестно или условие режима не выполнено. */
     val skipped: List<String>,
+    /** Удаляемые фото без подтверждённой облачной копии (только [DeviceDeleteMode.DEVICE_ONLY]). */
+    val withoutCloudCopy: List<String> = emptyList(),
 ) {
     /** Число облачных копий, которые будут удалены: показывается в подтверждении. */
     val cloudCopyCount: Int get() = cloudCopies.values.sumOf { it.size }
@@ -33,6 +38,7 @@ internal fun planDeviceDelete(mode: DeviceDeleteMode, items: List<DeviceDeleteIt
     val devicePhotos = mutableListOf<String>()
     val cloudCopies = linkedMapOf<String, List<String>>()
     val skipped = mutableListOf<String>()
+    val withoutCloudCopy = mutableListOf<String>()
     for (item in items) {
         when (mode) {
             DeviceDeleteMode.KEEP_CLOUD -> when (item.cloud) {
@@ -47,9 +53,13 @@ internal fun planDeviceDelete(mode: DeviceDeleteMode, items: List<DeviceDeleteIt
                 CloudCopy.Absent -> devicePhotos += item.mediaKey
                 CloudCopy.Unknown -> skipped += item.mediaKey
             }
+            DeviceDeleteMode.DEVICE_ONLY -> {
+                devicePhotos += item.mediaKey
+                if (item.cloud !is CloudCopy.Present) withoutCloudCopy += item.mediaKey
+            }
         }
     }
-    return DeviceDeletePlan(mode, devicePhotos, cloudCopies, skipped)
+    return DeviceDeletePlan(mode, devicePhotos, cloudCopies, skipped, withoutCloudCopy)
 }
 
 /**

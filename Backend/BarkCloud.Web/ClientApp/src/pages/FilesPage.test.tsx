@@ -344,6 +344,32 @@ describe('FilesPage folder move', () => {
     await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/dir/move', { id: 'dir-1', parentId: 'dir-2' }));
     go.mockRestore();
   });
+
+  it('перемещает один файл через пункт меню «Переместить» без выделения', async () => {
+    mockDirectoryListings({
+      '': {
+        dirs: [{ id: 'dir-2', parentId: '', name: 'Архив', updatedAt: '2026-01-01T00:00:00Z' }],
+        files: [fileEntry('entry-1', 'отчёт.pdf')],
+      },
+    });
+    const go = vi.spyOn(window.history, 'go').mockImplementation(() => {
+      window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+    });
+    render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+
+    fireEvent.contextMenu((await screen.findByText('отчёт.pdf')).closest('tr')!);
+    fireEvent.click(await screen.findByText('Переместить'));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Переместить «отчёт.pdf»')).toBeTruthy();
+    expect(within(dialog).getByText('Файл уже здесь')).toBeTruthy();
+    fireEvent.click(await within(dialog).findByText('Архив'));
+    fireEvent.click(await within(dialog).findByText('Переместить сюда'));
+
+    await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/entry/move', { entryId: 'entry-1', dir: 'dir-2' }));
+    expect(mocks.apiPost).toHaveBeenCalledTimes(1);
+    go.mockRestore();
+  });
 });
 
 describe('FilesPage bulk selection with folders', () => {
@@ -560,6 +586,26 @@ describe('FilesPage drag-to-move', () => {
     await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledTimes(2));
     expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/dir/move', { id: 'dir-2', parentId: 'dir-1' });
     expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/entry/move', { entryId: 'entry-2', dir: 'dir-1' });
+  });
+
+  it('показывает прогресс, пока перетащенные записи перемещаются', async () => {
+    let finish: () => void = () => {};
+    mocks.apiPost.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}); }));
+    render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+    await screen.findByText('отчёт.pdf');
+    fireEvent.click(within(rowOf('отчёт.pdf')).getByRole('checkbox'));
+    fireEvent.click(within(rowOf('план.txt')).getByRole('checkbox'));
+
+    const dataTransfer = dragData();
+    fireEvent.dragStart(rowOf('план.txt'), { dataTransfer });
+    fireEvent.drop(rowOf('Документы'), { dataTransfer });
+
+    const bar = await screen.findByRole('progressbar');
+    expect(bar.getAttribute('aria-valuemax')).toBe('2');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    await act(async () => finish());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.apiPost).toHaveBeenCalledTimes(2);
   });
 
   it('перемещает в корень через хлебные крошки', async () => {

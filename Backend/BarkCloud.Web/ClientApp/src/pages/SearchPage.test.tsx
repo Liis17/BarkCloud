@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SearchPage } from './SearchPage';
 
@@ -17,9 +17,11 @@ afterEach(() => { vi.unstubAllGlobals(); player.playTrack.mockClear(); });
 
 /** fetch-мок: /api/search отдаёт одну секцию, остальное — `other`. Возвращает POST-запросы как [url, body]. */
 function mockSearch(section: string, items: unknown[], other: unknown = {}) {
-  const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve(response(url.startsWith('/api/search')
-    ? { query: 'от', sections: [{ key: section, items, nextCursor: '', hasMore: false, unavailable: false }] }
-    : other)));
+  const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve(response(url === '/api/search/filters'
+    ? { tags: [] }
+    : url.startsWith('/api/search?')
+      ? { query: 'от', sections: [{ key: section, items, nextCursor: '', hasMore: false, unavailable: false }] }
+      : other)));
   vi.stubGlobal('fetch', fetchMock);
   const posts = () => fetchMock.mock.calls
     .filter(([, init]) => init?.method === 'POST')
@@ -49,18 +51,206 @@ function renderSearchWithRoutes() {
 }
 
 describe('SearchPage', () => {
+  describe('переключатель разделов', () => {
+    const folder = { ...first, kind: 'folder', id: 'dir-1', fileId: '', entryId: '', title: 'Поездка', mediaKind: '' };
+    const sectionsBody = { query: 'от', sections: [
+      { key: 'folders', items: [folder], nextCursor: '', hasMore: false, unavailable: false },
+      { key: 'files', items: [first], nextCursor: 'c', hasMore: true, unavailable: false },
+      { key: 'tracks', items: [], nextCursor: '', hasMore: false, unavailable: false },
+    ] };
+
+    function HistoryProbe() {
+      const navigate = useNavigate();
+      const location = useLocation();
+      return <><span data-testid="location">{location.search}</span><button data-testid="probe-back" onClick={() => navigate(-1)} /></>;
+    }
+
+    function renderAt(url: string) {
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response(sectionsBody))));
+      render(<MemoryRouter initialEntries={[url]}><SearchPage /><HistoryProbe /></MemoryRouter>);
+    }
+
+    it('показывает только разделы с результатами и фильтрует выдачу, сохраняя раздел в URL', async () => {
+      renderAt('/search?q=от');
+      const group = await screen.findByRole('group', { name: 'Раздел поиска' });
+      expect(Array.from(group.querySelectorAll('button')).map((b) => b.textContent)).toEqual(['Все', 'Файлы1+', 'Папки1']);
+
+      fireEvent.click(screen.getByRole('button', { name: /^Папки/ }));
+      expect(screen.getByTestId('location').textContent).toBe('?q=%D0%BE%D1%82&section=folders');
+      expect(screen.getByText('Поездка')).toBeTruthy();
+      expect(screen.queryByText('Отчёт')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('probe-back'));
+      expect(await screen.findByText('Отчёт')).toBeTruthy();
+      expect(screen.getByText('Поездка')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Все' }).getAttribute('aria-pressed')).toBe('true');
+    });
+
+    it('открывает выборку раздела из URL', async () => {
+      renderAt('/search?q=от&section=files');
+      expect(await screen.findByText('Отчёт')).toBeTruthy();
+      expect(screen.queryByText('Поездка')).toBeNull();
+    });
+
+    it('раздел из URL без результатов показывает все разделы', async () => {
+      renderAt('/search?q=от&section=tracks');
+      expect(await screen.findByText('Отчёт')).toBeTruthy();
+      expect(screen.getByText('Поездка')).toBeTruthy();
+    });
+  });
+
   it('запрашивает следующую страницу только для выбранной группы', async () => {
     const fetchMock = vi.fn((url: string) => Promise.resolve(response(url.includes('section=files')
       ? { query: 'от', sections: [{ key: 'files', items: [second], nextCursor: '', hasMore: false, unavailable: false }] }
       : { query: 'от', sections: [{ key: 'files', items: [first], nextCursor: 'cursor-1', hasMore: true, unavailable: false }] })));
     vi.stubGlobal('fetch', fetchMock);
-    render(<MemoryRouter initialEntries={['/search?q=от']}><SearchPage /></MemoryRouter>);
+    render(<MemoryRouter initialEntries={['/search?q=от&tag=tag-a&tag=tag-b&rating=3']}><SearchPage /></MemoryRouter>);
 
     expect(await screen.findByText('Отчёт')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Показать ещё' }));
     expect(await screen.findByText('Второй отчёт')).toBeTruthy();
-    expect(fetchMock.mock.calls[1][0]).toContain('section=files');
-    expect(fetchMock.mock.calls[1][0]).toContain('cursor=cursor-1');
+    const loadMoreUrl = fetchMock.mock.calls.find(([url]) => url.startsWith('/api/search?') && url.includes('cursor='))?.[0];
+    expect(loadMoreUrl).toContain('section=files');
+    expect(loadMoreUrl).toContain('cursor=cursor-1');
+    const loadMoreParams = new URLSearchParams(loadMoreUrl!.split('?')[1]);
+    expect(loadMoreParams.getAll('tag')).toEqual(['tag-a', 'tag-b']);
+    expect(loadMoreParams.get('rating')).toBe('3');
+  });
+
+  it('ищет без текста по нескольким тегам AND рейтингу и записывает условия в URL', async () => {
+    const filterTags = [
+      { id: 'tag-a', name: 'Личное', color: '#123456', fileCount: 8 },
+      { id: 'tag-b', name: 'Работа', color: '#654321', fileCount: 3 },
+    ];
+    const fetchMock = vi.fn((url: string) => Promise.resolve(response(url === '/api/search/filters'
+      ? { tags: filterTags }
+      : { query: '', sections: [{ key: 'files', items: [first], nextCursor: '', hasMore: false, unavailable: false }] })));
+    vi.stubGlobal('fetch', fetchMock);
+    function Location() {
+      const location = useLocation();
+      return <span data-testid="location">{location.search}</span>;
+    }
+    render(<MemoryRouter initialEntries={['/search']}><SearchPage /><Location /></MemoryRouter>);
+
+    expect(await screen.findByRole('button', { name: /Личное\s*8/ })).toBeTruthy();
+    expect(screen.getByText('Введите запрос или выберите тег/рейтинг')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Личное\s*8/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Работа\s*3/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Рейтинг 4 из 5' }));
+
+    expect(await screen.findByText('Отчёт')).toBeTruthy();
+    const searchCalls = fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/search?'));
+    const lastUrl = new URL(searchCalls[searchCalls.length - 1]![0], 'http://localhost');
+    expect(lastUrl.searchParams.getAll('tag')).toEqual(['tag-a', 'tag-b']);
+    expect(lastUrl.searchParams.get('rating')).toBe('4');
+    const location = new URLSearchParams(screen.getByTestId('location').textContent || '');
+    expect(location.getAll('tag')).toEqual(['tag-a', 'tag-b']);
+    expect(location.get('rating')).toBe('4');
+    expect(location.get('q')).toBeNull();
+  });
+
+  it('повторяет загрузку фильтров после ошибки, не включая поиск без выбора', async () => {
+    let attempts = 0;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/search/filters' && attempts++ === 0) return Promise.reject(new Error('Нет соединения'));
+      return Promise.resolve(response(url === '/api/search/filters'
+        ? { tags: [{ id: 'tag-a', name: 'Личное', color: '#123456', fileCount: 1 }] }
+        : { query: '', sections: [] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<MemoryRouter initialEntries={['/search']}><SearchPage /></MemoryRouter>);
+
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('Нет соединения'));
+    expect(fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/search?'))).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить' }));
+    expect(await screen.findByRole('button', { name: /Личное\s*1/ })).toBeTruthy();
+  });
+
+  it('отменяет старый текстовый ответ при включении фильтра', async () => {
+    const old = {} as { resolve: (r: unknown) => void };
+    let oldSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === '/api/search/filters') return Promise.resolve(response({ tags: [{ id: 'tag-a', name: 'Личное', color: '#123456', fileCount: 1 }] }));
+      if (!url.includes('tag=')) return new Promise((resolve) => { old.resolve = resolve; oldSignal = init?.signal || undefined; });
+      return Promise.resolve(response({ query: 'от', sections: [{ key: 'files', items: [second], nextCursor: '', hasMore: false, unavailable: false }] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<MemoryRouter initialEntries={['/search?q=от']}><SearchPage /></MemoryRouter>);
+
+    const tag = await screen.findByRole('button', { name: /Личное\s*1/ });
+    fireEvent.click(tag);
+    expect(await screen.findByText('Второй отчёт')).toBeTruthy();
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => {
+      old.resolve(response({ query: 'от', sections: [{ key: 'files', items: [first], nextCursor: '', hasMore: false, unavailable: false }] }));
+    });
+    expect(screen.queryByText('Отчёт')).toBeNull();
+    expect(screen.getByText('Второй отчёт')).toBeTruthy();
+  });
+
+  it('после сохранения свойств обновляет совпадения и счётчики выбранных фильтров', async () => {
+    let saved = false;
+    let searches = 0;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === '/api/search/filters') return Promise.resolve(response({ tags: [
+        { id: 'tag-a', name: 'Работа', color: '#123456', fileCount: saved ? 0 : 1 },
+      ] }));
+      if (url.startsWith('/api/search?')) {
+        searches++;
+        return Promise.resolve(response({ query: '', sections: [{ key: 'files', items: saved ? [] : [first], nextCursor: '', hasMore: false, unavailable: false }] }));
+      }
+      if (url.startsWith('/api/files/info')) return Promise.resolve(response({
+        id: 'file-1', name: 'document.txt', kind: 'document', rating: 4, searchMetadataAvailable: true,
+      }));
+      if (url.startsWith('/api/files/activity')) return Promise.resolve(response({ items: [] }));
+      if (url === '/api/settings/tags') return Promise.resolve(response({ items: [{ id: 'tag-a', name: 'Работа', color: '#123456' }] }));
+      if (url === '/api/files/file-1/search-metadata' && init?.method === 'PUT') {
+        saved = true;
+        expect(JSON.parse(String(init.body)).rating).toBe(0);
+        return Promise.resolve(response({ alias: '', tags: [], rating: 0 }));
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<MemoryRouter initialEntries={['/search?tag=tag-a&rating=4']}><SearchPage /></MemoryRouter>);
+
+    fireEvent.contextMenu(await screen.findByText('Отчёт'));
+    fireEvent.click(screen.getByText('Свойства'));
+    await screen.findByRole('radio', { name: 'Оценить на 4 из 5' });
+    fireEvent.click(screen.getByRole('button', { name: 'Сбросить рейтинг' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }));
+
+    expect(await screen.findByText('Ничего не найдено')).toBeTruthy();
+    await waitFor(() => expect(searches).toBeGreaterThan(1));
+    expect(screen.getByRole('button', { name: /Работа\s*0/ })).toBeTruthy();
+    const searchCalls = fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/search?'));
+    const lastSearch = searchCalls[searchCalls.length - 1]![0];
+    const params = new URLSearchParams(lastSearch.split('?')[1]);
+    expect(params.get('tag')).toBe('tag-a');
+    expect(params.get('rating')).toBe('4');
+  });
+
+  it.each([
+    ['ответ', (more: { resolve: (r: unknown) => void }) => more.resolve(response({ query: 'от', sections: [{ key: 'files', items: [second], nextCursor: '', hasMore: false, unavailable: false }] }))],
+    ['ошибка', (more: { reject: (e: Error) => void }) => more.reject(new Error('Старая ошибка'))],
+  ])('запоздавшая дозагрузка прежнего запроса не меняет новую выдачу (%s)', async (_name, finish) => {
+    const more = {} as { resolve: (r: unknown) => void; reject: (e: Error) => void };
+    const fetchMock = vi.fn((url: string, _init?: RequestInit) => url.includes('cursor=')
+      ? new Promise((resolve, reject) => Object.assign(more, { resolve, reject }))
+      : Promise.resolve(response({ query: '', sections: [{ key: 'files', items: [url.includes('q=%D0%BD%D0%BE') ? { ...first, id: 'entry-3', title: 'Новый' } : first], nextCursor: 'cursor-1', hasMore: true, unavailable: false }] })));
+    vi.stubGlobal('fetch', fetchMock);
+    renderSearchWithRoutes();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Показать ещё' }));
+    fireEvent.click(screen.getByTestId('probe-new-query'));
+    expect(await screen.findByText('Новый')).toBeTruthy();
+    expect(fetchMock.mock.calls.find(([url]) => url.includes('cursor='))?.[1]?.signal?.aborted).toBe(true);
+
+    await act(async () => { finish(more as never); });
+
+    expect(screen.queryByText('Второй отчёт')).toBeNull();
+    expect(screen.queryByText('Старая ошибка')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Показать ещё' }).hasAttribute('disabled')).toBe(false);
   });
 
   describe('контекстное меню', () => {
@@ -161,7 +351,7 @@ describe('SearchPage', () => {
 
     const lightbox = () => document.querySelector('.lightbox');
     const searchCalls = (fetchMock: ReturnType<typeof mockSearch>['fetchMock']) =>
-      fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/search')).length;
+      fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/search?')).length;
 
     it('фото: открывается в Lightbox без смены маршрута, закрытие сохраняет результаты', async () => {
       const { fetchMock } = mockSearch('photos', [photo]);

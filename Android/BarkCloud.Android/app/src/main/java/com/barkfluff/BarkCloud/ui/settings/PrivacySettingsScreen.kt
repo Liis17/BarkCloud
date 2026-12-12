@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.settings
 
 import barkcloud.users.UsersApiOuterClass.PrivacyVisibility
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,8 +30,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -55,7 +54,7 @@ fun PrivacySettingsScreen(
     viewModel: PrivacyViewModel = viewModel(factory = PrivacyViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
 
     LaunchedEffect(Unit) { viewModel.load() }
     LaunchedEffect(state.snackbar) {
@@ -75,7 +74,6 @@ fun PrivacySettingsScreen(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         val settings = state.settings
         Column(

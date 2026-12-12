@@ -51,9 +51,21 @@ public class AuthPropertiesStorage : IAuthPropertiesStorage
             };
 
             await _context.AuthUserProperties.AddAsync(props, cancellationToken);
-            await _context.SaveChangesAsync(cancellationToken);
-
-            return;
+            try
+            {
+                await _context.SaveChangesAsync(cancellationToken);
+                return;
+            }
+            catch (DbUpdateException exception) when (AuthUserPropertyInsertConflict.IsUserIdConflict(exception))
+            {
+                _context.Entry(props).State = EntityState.Detached;
+                props = await _context.AuthUserProperties.FirstAsync(x => x.UserId == userId, cancellationToken);
+                props.PendingOtpSecret = secretKey;
+                props.PendingOtpSecretExpiresAt = expiresAt;
+                props.PendingOtpSecurityStateVersion = securityStateVersion;
+                await _context.SaveChangesAsync(cancellationToken);
+                return;
+            }
         }
 
         props.PendingOtpSecret = secretKey;
@@ -111,7 +123,53 @@ public class AuthPropertiesStorage : IAuthPropertiesStorage
         var now = DateTime.UtcNow;
         DateTime? newWindowEndsAt = now + ReauthPasswordWindow;
 
-        var reserved = await _context.AuthUserProperties
+        var reserved = await ReserveReauthPasswordAttemptAsync(userId, now, newWindowEndsAt, cancellationToken);
+
+        if (reserved == 1)
+        {
+            return true;
+        }
+
+        if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
+        {
+            // Другая операция могла создать строку после условного обновления.
+            return await ReserveReauthPasswordAttemptAsync(userId, now, newWindowEndsAt, cancellationToken) == 1;
+        }
+
+        // У пользователя ещё нет настроек 2FA: создаём строку сразу с первой занятой попыткой.
+        var props = new AuthUserProperty
+        {
+            UserId = userId,
+            ReauthPasswordAttempts = 1,
+            ReauthPasswordWindowEndsAt = newWindowEndsAt
+        };
+        await _context.AuthUserProperties.AddAsync(props, cancellationToken);
+        try
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+            return true;
+        }
+        catch (DbUpdateException exception) when (AuthUserPropertyInsertConflict.IsUserIdConflict(exception))
+        {
+            _context.Entry(props).State = EntityState.Detached;
+            reserved = await ReserveReauthPasswordAttemptAsync(userId, now, newWindowEndsAt, cancellationToken);
+            if (reserved == 1)
+            {
+                return true;
+            }
+
+            if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
+            {
+                return false;
+            }
+
+            throw;
+        }
+    }
+
+    private Task<int> ReserveReauthPasswordAttemptAsync(long userId, DateTime now, DateTime? newWindowEndsAt,
+        CancellationToken cancellationToken) =>
+        _context.AuthUserProperties
             .Where(x => x.UserId == userId
                         && (x.ReauthPasswordWindowEndsAt == null
                             || x.ReauthPasswordWindowEndsAt <= now
@@ -125,29 +183,6 @@ public class AuthPropertiesStorage : IAuthPropertiesStorage
                     x => x.ReauthPasswordWindowEndsAt == null || x.ReauthPasswordWindowEndsAt <= now
                         ? newWindowEndsAt
                         : x.ReauthPasswordWindowEndsAt), cancellationToken);
-
-        if (reserved == 1)
-        {
-            return true;
-        }
-
-        // Строка есть, но лимит окна исчерпан.
-        if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
-        {
-            return false;
-        }
-
-        // У пользователя ещё нет настроек 2FA: создаём строку сразу с первой занятой попыткой.
-        await _context.AuthUserProperties.AddAsync(new AuthUserProperty
-        {
-            UserId = userId,
-            ReauthPasswordAttempts = 1,
-            ReauthPasswordWindowEndsAt = newWindowEndsAt
-        }, cancellationToken);
-        await _context.SaveChangesAsync(cancellationToken);
-
-        return true;
-    }
 
     /// <summary>Сбрасывает счётчик попыток после успешной проверки пароля.</summary>
     public async Task ResetReauthPasswordAttempts(long userId, CancellationToken cancellationToken = default)
@@ -248,7 +283,81 @@ public class AuthPropertiesStorage : IAuthPropertiesStorage
         var cooldownBorder = now - EmailAuthCodeResendCooldown;
         var expiresAt = now + EmailAuthCodeLifetime;
 
-        var updated = await _context.AuthUserProperties
+        var result = await TryUpdateEmailAuthCodeAsync(userId, purpose, code, requestId, now, cooldownBorder,
+            expiresAt, cancellationToken);
+        if (result is not null)
+        {
+            return result;
+        }
+
+        if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
+        {
+            // Другая операция могла создать строку после первого условного обновления.
+            result = await TryUpdateEmailAuthCodeAsync(userId, purpose, code, requestId, now, cooldownBorder,
+                expiresAt, cancellationToken);
+            if (result is not null)
+            {
+                return result;
+            }
+
+            throw new InvalidOperationException("Email OTP issuance snapshot is missing.");
+        }
+
+        var props = new AuthUserProperty
+        {
+            UserId = userId,
+            LastEmailAuthCode = code,
+            EmailAuthCodePurpose = purpose,
+            EmailAuthCodeRequestId = requestId,
+            EmailAuthCodeIssuedAt = now,
+            EmailAuthCodeExpiresAt = expiresAt
+        };
+        await _context.AuthUserProperties.AddAsync(props, cancellationToken);
+        try
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+            return new EmailAuthCodeIssueResult(true, now, RemainingResendSeconds(now));
+        }
+        catch (DbUpdateException exception) when (AuthUserPropertyInsertConflict.IsUserIdConflict(exception))
+        {
+            _context.Entry(props).State = EntityState.Detached;
+            result = await TryUpdateEmailAuthCodeAsync(userId, purpose, code, requestId, now, cooldownBorder,
+                expiresAt, cancellationToken);
+            if (result is not null)
+            {
+                return result;
+            }
+
+            if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
+            {
+                throw new InvalidOperationException("Email OTP issuance snapshot is missing.");
+            }
+
+            throw;
+        }
+    }
+
+    private async Task<EmailAuthCodeIssueResult?> TryUpdateEmailAuthCodeAsync(long userId, EmailAuthCodePurpose purpose,
+        string code, Guid? requestId, DateTime now, DateTime cooldownBorder, DateTime expiresAt,
+        CancellationToken cancellationToken)
+    {
+        var updated = await UpdateEmailAuthCodeAsync(userId, purpose, code, requestId, now, cooldownBorder,
+            expiresAt, cancellationToken);
+        if (updated == 1)
+        {
+            return new EmailAuthCodeIssueResult(true, now, RemainingResendSeconds(now));
+        }
+
+        var issuedAt = await FindEmailAuthCodeIssuedAtAsync(userId, purpose, requestId, cancellationToken);
+        return issuedAt is { } existingIssue
+            ? new EmailAuthCodeIssueResult(false, existingIssue, RemainingResendSeconds(existingIssue))
+            : null;
+    }
+
+    private Task<int> UpdateEmailAuthCodeAsync(long userId, EmailAuthCodePurpose purpose, string code,
+        Guid? requestId, DateTime now, DateTime cooldownBorder, DateTime expiresAt,
+        CancellationToken cancellationToken) =>
+        _context.AuthUserProperties
             .Where(x => x.UserId == userId
                         && (x.EmailAuthCodePurpose != purpose
                             || x.EmailAuthCodeRequestId != requestId
@@ -262,39 +371,14 @@ public class AuthPropertiesStorage : IAuthPropertiesStorage
                 .SetProperty(x => x.EmailAuthCodeExpiresAt, (DateTime?)expiresAt)
                 .SetProperty(x => x.EmailAuthCodeAttempts, 0), cancellationToken);
 
-        if (updated == 1)
-        {
-            return new EmailAuthCodeIssueResult(true, now, RemainingResendSeconds(now));
-        }
-
-        var existingIssue = await _context.AuthUserProperties.AsNoTracking()
+    private Task<DateTime?> FindEmailAuthCodeIssuedAtAsync(long userId, EmailAuthCodePurpose purpose,
+        Guid? requestId, CancellationToken cancellationToken) =>
+        _context.AuthUserProperties.AsNoTracking()
             .Where(x => x.UserId == userId && x.EmailAuthCodePurpose == purpose
                         && x.EmailAuthCodeRequestId == requestId
                         && x.EmailAuthCodeIssuedAt != null)
             .Select(x => x.EmailAuthCodeIssuedAt)
             .FirstOrDefaultAsync(cancellationToken);
-        if (existingIssue is { } issuedAt)
-            return new EmailAuthCodeIssueResult(false, issuedAt, RemainingResendSeconds(issuedAt));
-
-        if (await _context.AuthUserProperties.AnyAsync(x => x.UserId == userId, cancellationToken))
-        {
-            // Existing same-purpose issuance must be present when the cooldown blocks an update.
-            throw new InvalidOperationException("Email OTP issuance snapshot is missing.");
-        }
-
-        await _context.AuthUserProperties.AddAsync(new AuthUserProperty
-        {
-            UserId = userId,
-            LastEmailAuthCode = code,
-            EmailAuthCodePurpose = purpose,
-            EmailAuthCodeRequestId = requestId,
-            EmailAuthCodeIssuedAt = now,
-            EmailAuthCodeExpiresAt = expiresAt
-        }, cancellationToken);
-        await _context.SaveChangesAsync(cancellationToken);
-
-        return new EmailAuthCodeIssueResult(true, now, RemainingResendSeconds(now));
-    }
 
     private static int RemainingResendSeconds(DateTime issuedAt) =>
         Math.Max(1, (int)Math.Ceiling((issuedAt + EmailAuthCodeResendCooldown - DateTime.UtcNow).TotalSeconds));

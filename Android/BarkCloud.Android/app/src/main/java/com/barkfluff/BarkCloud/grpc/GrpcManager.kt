@@ -5,6 +5,7 @@ import barkcloud.files.CloudApiGrpcKt
 import barkcloud.files.DynamicFolderApiGrpcKt
 import barkcloud.files.SearchApiGrpcKt
 import barkcloud.files.FilesApiGrpcKt
+import barkcloud.files.MusicApiGrpcKt
 import barkcloud.identity.IdentityApiGrpcKt
 import barkcloud.identity.IdentityApiOuterClass.CreateTokenRequest
 import barkcloud.users.UsersApiGrpcKt
@@ -14,6 +15,7 @@ import com.barkfluff.BarkCloud.net.InsecureTls
 import io.grpc.Channel
 import io.grpc.ClientInterceptors
 import io.grpc.ManagedChannel
+import io.grpc.Status
 import io.grpc.okhttp.OkHttpChannelBuilder
 import java.util.concurrent.ConcurrentHashMap
 import java.net.URI
@@ -28,6 +30,7 @@ import java.util.concurrent.TimeUnit
 class GrpcManager(
     private val globalParam: GlobalParam,
     private val metadataInterceptor: ClientMetadataInterceptor,
+    private val hasNetwork: () -> Boolean = { true },
 ) {
 
     private val interceptedChannels = ConcurrentHashMap<String, Channel>()
@@ -66,19 +69,25 @@ class GrpcManager(
     fun albumStub(): AlbumApiGrpcKt.AlbumApiCoroutineStub =
         AlbumApiGrpcKt.AlbumApiCoroutineStub(channelFor(ServerSettings.filesAddress))
 
+    fun musicStub(): MusicApiGrpcKt.MusicApiCoroutineStub =
+        MusicApiGrpcKt.MusicApiCoroutineStub(channelFor(ServerSettings.filesAddress))
+
     fun dynamicFolderStub(): DynamicFolderApiGrpcKt.DynamicFolderApiCoroutineStub =
         DynamicFolderApiGrpcKt.DynamicFolderApiCoroutineStub(channelFor(ServerSettings.filesAddress))
 
     fun searchStub(): SearchApiGrpcKt.SearchApiCoroutineStub =
         SearchApiGrpcKt.SearchApiCoroutineStub(channelFor(ServerSettings.filesAddress))
 
-    suspend fun validAccessToken(): String? = tokenRefresher.validAccessToken()
+    suspend fun validAccessToken(): String? {
+        if (!hasNetwork()) throw Status.UNAVAILABLE.asRuntimeException()
+        return tokenRefresher.validAccessToken()
+    }
 
     private fun channelFor(address: String): Channel =
         interceptedChannels.computeIfAbsent("${ServerSettings.config.key}|$address") {
             val managed = createChannel(address, ServerSettings.config.allowSelfSigned)
             managedChannels[it] = managed
-            ClientInterceptors.intercept(managed, AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { tokenRefresher.validAccessToken() }, metadataInterceptor)
+            ClientInterceptors.intercept(managed, AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { validAccessToken() }, metadataInterceptor)
         }
 
     fun publicIdentityStub(): IdentityApiGrpcKt.IdentityApiCoroutineStub =

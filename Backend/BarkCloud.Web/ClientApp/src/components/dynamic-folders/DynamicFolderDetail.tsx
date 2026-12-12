@@ -1,6 +1,7 @@
 import React from 'react';
 import { Icon } from '../Icon';
 import { MediaThumb } from '../media/MediaThumb';
+import { VideoBadge } from '../media/VideoBadge';
 import { Lightbox } from '../media/Lightbox';
 import { Loading, EmptyState } from '../ui/EmptyState';
 import { SelectionBar } from '../ui/SelectionBar';
@@ -162,7 +163,7 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
     }
   }
 
-  function renderListRow(m: MediaItem) {
+  function renderListRow(m: MediaItem, showLocation = false) {
     const checked = fsel.has(m.id);
     return (
       <div
@@ -185,7 +186,7 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
         <div className={'file-icon ' + (m.iconKind || 'doc')}>{m.ext || 'FILE'}</div>
         <div className="df-list-main">
           <div className="fn">{m.name}</div>
-          <div className="meta">{kindRu(m.kind)}</div>
+          {showLocation && m.entryPaths?.length ? <EntryLocation paths={m.entryPaths} className="meta" /> : <div className="meta">{kindRu(m.kind)}</div>}
         </div>
         <div className="df-list-size">{m.sizeLabel || '—'}</div>
         <div className="df-list-date">{fmtFull(m.createdAt)}</div>
@@ -214,11 +215,7 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
         >
           {checked ? <Icon.check size={14} /> : null}
         </button>
-        {m.kind === 'video' && (
-          <div className="vbadge">
-            <Icon.play size={10} /> видео
-          </div>
-        )}
+        {m.kind === 'video' && <VideoBadge media={m} />}
       </div>
     );
   }
@@ -271,11 +268,16 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
               </div>
               {folder.viewMode === 1 ? (
                 <div className="df-list df-dup-list">
-                  {g.items.map((m) => renderListRow(m))}
+                  {g.items.map((m) => renderListRow(m, true))}
                 </div>
               ) : (
                 <div className="df-dup-media-items">
-                  {g.items.map((m) => renderMediaTile(m, 'df-dup-photo'))}
+                  {g.items.map((m) => (
+                    <div className="df-dup-item" key={m.id}>
+                      {renderMediaTile(m, 'df-dup-photo')}
+                      {m.entryPaths?.length ? <EntryLocation paths={m.entryPaths} /> : null}
+                    </div>
+                  ))}
                 </div>
               )}
             </section>
@@ -318,6 +320,19 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
       {textViewer}
       {actions.overlay}
       {confirmNode}
+    </div>
+  );
+}
+
+/** Папка, где лежит копия файла; при нескольких записях — первая и счётчик остальных. */
+function EntryLocation({ paths, className = '' }: { paths: string[]; className?: string }) {
+  const label = (path: string) => (path === '/' ? 'Файлы' : path.slice(1).split('/').join(' / '));
+  const more = paths.length - 1;
+  return (
+    <div className={'df-entry-path ' + className} title={paths.map(label).join('\n')}>
+      <Icon.folder size={12} />
+      <span>{label(paths[0])}</span>
+      {more > 0 && <span className="more">+{more}</span>}
     </div>
   );
 }

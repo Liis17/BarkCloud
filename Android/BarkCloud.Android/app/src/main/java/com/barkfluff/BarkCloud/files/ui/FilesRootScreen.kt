@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.files.ui
 
 import android.os.storage.StorageManager
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import android.os.storage.StorageVolume
 import android.content.ActivityNotFoundException
 import androidx.compose.foundation.clickable
@@ -41,8 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -67,6 +66,7 @@ import com.barkfluff.BarkCloud.data.cloud.DynamicFolderCard
 import com.barkfluff.BarkCloud.files.data.StoragePermission
 import com.barkfluff.BarkCloud.ui.smartfolders.SmartFolderFormDialog
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,7 +80,7 @@ fun FilesRootScreen(
     val context = LocalContext.current
     val viewModel: FilesRootViewModel = viewModel(factory = FilesRootViewModel.factory())
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     var editingFolder by remember { mutableStateOf<DynamicFolderCard?>(null) }
     var showCreateSmartFolder by remember { mutableStateOf(false) }
 
@@ -115,7 +115,6 @@ fun FilesRootScreen(
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         RefreshableContentSurface(
             modifier = Modifier.fillMaxSize().padding(padding),
@@ -192,6 +191,11 @@ fun FilesRootScreen(
                             Icon(Icons.Outlined.Add, contentDescription = null)
                             Text(stringResource(R.string.smart_folder_new), modifier = Modifier.padding(start = 6.dp))
                         }
+                    }
+                }
+                state.smartFoldersErrorRes?.let { errorRes ->
+                    item(key = "smart-folders-error") {
+                        CloudRetryMessage(errorRes, viewModel::loadSmartFolders, Modifier.fillMaxWidth().padding(vertical = 8.dp))
                     }
                 }
                 items(state.smartFolders, key = { it.id }) { folder ->

@@ -27,7 +27,7 @@ See also: [[Backend/FilesCloud]] · [[Api/FilesClientGuide]]
 | `ListDynamicFolders` | Возвращает системные папки первыми, затем пользовательские; включает count и cover |
 | `ListDynamicFolderItems` | Страница файлов по `(cursor_created_at, cursor_file_id)`, с необязательным `kind_filter` |
 
-`DynamicFolderInfo.id` системной папки — строковый ключ `sys-*`, пользовательской — GUID. Системные папки нельзя обновлять или удалять. Содержимое возвращается как `UserImageItem`, включая доступные `entry_ids`/`entry_names`; папки дубликатов также передают `duplicate_group_key`.
+`DynamicFolderInfo.id` системной папки — строковый ключ `sys-*`, пользовательской — GUID. Системные папки нельзя обновлять или удалять. Содержимое возвращается как `UserImageItem`, включая доступные `entry_ids`/`entry_names`; папки дубликатов также передают `duplicate_group_key` и `entry_dir_paths` — путь папки каждой записи в порядке `entry_ids` (`/` — корень, `/A/B`), который `CloudHierarchyStorage.GetDirectoryPaths` собирает одним запросом на уровень дерева. Для видео заполняется `video_meta`.
 
 Поля и операторы правил задаются в `Shared/BarkCloud.Proto/files_api.proto` через `DfField`, `DfOperator`, `DfCombinator` и `DfViewMode`.
 

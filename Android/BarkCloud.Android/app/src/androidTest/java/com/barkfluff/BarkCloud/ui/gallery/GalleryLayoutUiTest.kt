@@ -218,6 +218,8 @@ class GalleryLayoutUiTest {
                     actions = PhotoSelectionActions(deviceCount = 1, cloudCount = 1),
                     isBusy = false,
                     isQueueing = false,
+                    isSharing = false,
+                    onShare = {},
                     onUpload = {},
                     onFavorite = {},
                     onDelete = {},

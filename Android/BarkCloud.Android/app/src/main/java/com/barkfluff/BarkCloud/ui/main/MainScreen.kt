@@ -5,8 +5,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Scaffold
@@ -23,7 +27,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.navArgument
@@ -34,12 +40,14 @@ import androidx.navigation.compose.navigation
 import androidx.navigation.compose.rememberNavController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.DeepLinkEvent
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.update.AndroidReleaseMetadata
 import com.barkfluff.BarkCloud.files.ui.FilesRootScreen
 import com.barkfluff.BarkCloud.files.ui.LocalBrowserScreen
 import com.barkfluff.BarkCloud.ui.albums.AlbumDetailScreen
+import com.barkfluff.BarkCloud.ui.components.OfflineBadge
 import com.barkfluff.BarkCloud.ui.favorites.FavoritesScreen
 import com.barkfluff.BarkCloud.ui.files.CloudBrowserScreen
 import com.barkfluff.BarkCloud.ui.gallery.GalleryScreen
@@ -77,6 +85,8 @@ fun MainScreen(
     onDismissStartupUpdatePrompt: () -> Unit = {},
 ) {
     val navController = rememberNavController()
+    val app = LocalContext.current.applicationContext as BarkCloudApplication
+    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
     val rootCloudTitle = stringResource(R.string.cloud_storage_title)
     val uploadViewModel: UploadQueueViewModel = viewModel(factory = UploadQueueViewModel.factory())
     val uploadState by uploadViewModel.state.collectAsStateWithLifecycle()
@@ -111,6 +121,14 @@ fun MainScreen(
     var recordedPromptTag by remember { mutableStateOf<String?>(null) }
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            if (!isOnline) {
+                Box(
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) { OfflineBadge() }
+            }
+        },
         bottomBar = {
             if (isRootScreen) {
                 // В «Фото» при выделении вкладки уезжают вниз, их место занимает панель действий галереи.
@@ -132,7 +150,7 @@ fun MainScreen(
         NavHost(
             navController = navController,
             startDestination = MainDestination.Default.route,
-            modifier = Modifier.padding(padding).windowInsetsPadding(shellInsets),
+            modifier = Modifier.padding(padding).consumeWindowInsets(padding).windowInsetsPadding(shellInsets),
             enterTransition = FadeThroughEnter,
             exitTransition = FadeThroughExit,
             popEnterTransition = FadeThroughEnter,
@@ -142,6 +160,7 @@ fun MainScreen(
                 composable("gallery/root") {
                     GalleryScreen(
                         uploadState = uploadState,
+                        statusBarInsetConsumed = !isOnline,
                         onOpenSettings = { navController.navigate("settings") },
                         onOpenUploads = { navController.navigate("uploads/root") },
                         onOpenCleanup = { navController.navigate("gallery/cleanup") },

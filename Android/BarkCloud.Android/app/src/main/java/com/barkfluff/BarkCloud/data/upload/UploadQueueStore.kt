@@ -159,7 +159,7 @@ class UploadQueueStore(
         dao.liveByMediaKey(mediaKey).forEach { cancel(it.id) }
     }
 
-    override suspend fun enqueueBackupIfAbsent(media: DeviceMedia): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun enqueueBackupIfAbsent(media: DeviceMedia, directoryId: String?): Boolean = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         var oldStage: String? = null
         var oldStageId: String? = null
@@ -200,8 +200,8 @@ class UploadQueueStore(
                 mediaHash = null,
                 fileName = media.name,
                 mimeType = media.mimeType,
-                destination = UploadDestination.SYSTEM_BY_MEDIA_KIND,
-                directoryId = null,
+                destination = if (directoryId == null) UploadDestination.SYSTEM_BY_MEDIA_KIND else UploadDestination.DIRECTORY,
+                directoryId = directoryId,
                 albumId = null,
                 phase = UploadPhase.QUEUED,
                 idempotencyKey = existing?.idempotencyKey,
@@ -220,8 +220,8 @@ class UploadQueueStore(
                 mediaHash = null,
                 fileName = media.name,
                 mimeType = media.mimeType,
-                destination = UploadDestination.SYSTEM_BY_MEDIA_KIND,
-                directoryId = null,
+                destination = if (directoryId == null) UploadDestination.SYSTEM_BY_MEDIA_KIND else UploadDestination.DIRECTORY,
+                directoryId = directoryId,
                 albumId = null,
                 phase = UploadPhase.QUEUED,
                 idempotencyKey = existing?.idempotencyKey,

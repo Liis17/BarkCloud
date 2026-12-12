@@ -274,7 +274,7 @@ class AndroidUpdateRepositoryTest {
     @Test
     fun betaChannelToggleIsPersistedAndRequestsPrereleases() = runBlocking {
         val store = FakeStore()
-        val fetcher = FakeFetcher { metadata("v1.0.6-dev.12.1+abcdef1") }
+        val fetcher = FakeFetcher { metadata("v1.0.6-dev.12.1+abcdef1", 1_000_006_001L) }
         val repository = repository(store, FakeDownloads(temporaryFolder.newFolder("external")), fetcher = fetcher)
 
         repository.checkForPage(force = true)
@@ -347,10 +347,10 @@ class AndroidUpdateRepositoryTest {
         )
     }
 
-    private fun metadata(tag: String) = AndroidReleaseMetadata(
+    private fun metadata(tag: String, versionCode: Long = AndroidReleaseParser.versionCode(tag)) = AndroidReleaseMetadata(
         tag = tag,
         versionName = tag.removePrefix("v"),
-        versionCode = AndroidReleaseParser.versionCode(tag),
+        versionCode = versionCode,
         apkFileName = "BarkCloud.Android-$tag.apk",
         apkSize = 128,
         sha256 = "ab".repeat(32),

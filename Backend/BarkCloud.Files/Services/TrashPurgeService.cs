@@ -131,6 +131,10 @@ public class TrashPurgeService : ITrashPurgeService
                     .Where(t => t.OwnerId == pair.OwnerId && t.FileId == pair.FileId)
                     .ExecuteDeleteAsync(cancellationToken);
 
+                await _context.FileRatings
+                    .Where(r => r.OwnerId == pair.OwnerId && r.FileId == pair.FileId)
+                    .ExecuteDeleteAsync(cancellationToken);
+
                 await _context.ShareLinks
                     .Where(s => s.OwnerId == pair.OwnerId && s.FileId == pair.FileId)
                     .ExecuteDeleteAsync(cancellationToken);

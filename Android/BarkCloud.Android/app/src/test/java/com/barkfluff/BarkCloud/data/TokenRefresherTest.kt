@@ -2,7 +2,6 @@ package com.barkfluff.BarkCloud.data
 
 import io.grpc.Metadata
 import io.grpc.Status
-import io.grpc.StatusRuntimeException
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -83,12 +82,26 @@ class TokenRefresherTest {
             put(Metadata.Key.of("x-error-code", Metadata.ASCII_STRING_MARSHALLER), "7E6A31C5-3C4D-412E-87BC-0A387617A5D3")
         }
         val refresher = TokenRefresher(session) {
-            throw StatusRuntimeException(Status.FAILED_PRECONDITION, trailers)
+            throw Status.FAILED_PRECONDITION.asException(trailers)
         }
 
         val result = runCatching { refresher.validAccessToken() }
 
         assertTrue(result.isFailure)
         verify { session.clearSession() }
+    }
+
+    @Test
+    fun `unavailable server preserves the local session`() = runTest {
+        val session = mockk<GlobalParam>()
+        every { session.accessToken } returns "expired"
+        every { session.accessTokenExpiresAt } returns 0L
+        every { session.refreshToken } returns "refresh"
+        val refresher = TokenRefresher(session) { throw Status.UNAVAILABLE.asException() }
+
+        val result = runCatching { refresher.validAccessToken() }
+
+        assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(result.exceptionOrNull()).code)
+        verify(exactly = 0) { session.clearSession() }
     }
 }

@@ -22,6 +22,7 @@ interface UseMediaActionsArgs {
   onRenamed?: (media: MediaItem, name: string) => void;
   onRemoved?: (media: MediaItem) => void;
   onItemPatched?: (id: string, patch: Partial<MediaItem>) => void;
+  onSearchMetadataSaved?: (media: MediaItem, saved: { alias: string; tags: string[]; rating: number }) => void;
   reloadAlbums?: () => void;
   /** Открывает медиа на просмотр (например, Lightbox). Не задан — пункт «Открыть» не показывается. */
   onOpen?: (media: MediaItem) => void;
@@ -52,7 +53,7 @@ function bustPreviews(m: MediaItem): Partial<MediaItem> {
 }
 
 /** Полный набор действий контекстного меню для медиа галереи (Фото/Видео). */
-export function useMediaActions({ albums, toast, onRenamed, onRemoved, onItemPatched, reloadAlbums, onOpen, deleteByEntry }: UseMediaActionsArgs) {
+export function useMediaActions({ albums, toast, onRenamed, onRemoved, onItemPatched, onSearchMetadataSaved, reloadAlbums, onOpen, deleteByEntry }: UseMediaActionsArgs) {
   const navigate = useNavigate();
   const [menu, setMenu] = React.useState<{ x: number; y: number; media: MediaItem } | null>(null);
   const [rename, setRename] = React.useState<MediaItem | null>(null);
@@ -245,7 +246,8 @@ export function useMediaActions({ albums, toast, onRenamed, onRemoved, onItemPat
           onConfirm={() => doDelete(confirm)}
         />
       )}
-      {props && <PropertiesModal fileId={props.id} fallback={props} onClose={() => setProps(null)} />}
+      {props && <PropertiesModal fileId={props.id} fallback={props} onClose={() => setProps(null)}
+        onSearchMetadataSaved={(saved) => onSearchMetadataSaved?.(props, saved)} />}
       {shareWith && (
         <ShareWithUserModal fileId={shareWith.id} fileName={shareWith.name} onClose={() => setShareWith(null)} toast={toast} />
       )}

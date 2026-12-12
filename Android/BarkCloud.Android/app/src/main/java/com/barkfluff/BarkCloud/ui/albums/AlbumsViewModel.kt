@@ -7,6 +7,9 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
+import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,18 +17,24 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import android.content.Context
+import com.barkfluff.BarkCloud.R
 
 data class AlbumsUiState(
     val isLoading: Boolean = true,
     val albums: List<AlbumCard> = emptyList(),
     val isLoadingMore: Boolean = false,
-    val canLoadMore: Boolean = true,
+    val canLoadMore: Boolean = false,
     val isRefreshing: Boolean = false,
+    val listErrorRes: Int? = null,
+    val appendFailed: Boolean = false,
     val snackbar: String? = null,
 )
 
 class AlbumsViewModel(
     private val albumRepository: AlbumRepository,
+    private val context: Context? = null,
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(AlbumsUiState())
@@ -34,28 +43,46 @@ class AlbumsViewModel(
     private var cursorUpdatedAt: Long? = null
     private var cursorAlbumId: String = ""
     private var reloadJob: Job? = null
+    private var listJob: Job? = null
 
     fun loadIfNeeded() {
         if (_state.value.albums.isEmpty() && _state.value.isLoading) reload()
     }
 
     fun reload() {
-        cursorUpdatedAt = null
-        cursorAlbumId = ""
+        listJob?.cancel()
         reloadJob = viewModelScope.launch {
-            _state.update { it.copy(isRefreshing = it.albums.isNotEmpty(), isLoading = it.albums.isEmpty()) }
+            listJob = coroutineContext[Job]
+            _state.update {
+                it.copy(
+                    isRefreshing = it.albums.isNotEmpty(),
+                    isLoading = it.albums.isEmpty(),
+                    isLoadingMore = false,
+                    listErrorRes = null,
+                    appendFailed = false,
+                )
+            }
             try {
                 val page = albumRepository.listAlbums(limit = 50)
                 cursorUpdatedAt = page.nextCursorUpdatedAtMillis
                 cursorAlbumId = page.nextCursorAlbumId
                 _state.update {
-                    it.copy(isLoading = false, isRefreshing = false, albums = page.albums, canLoadMore = page.hasMore)
+                    it.copy(isLoading = false, isRefreshing = false, albums = page.albums, canLoadMore = page.hasMore, listErrorRes = null)
                 }
             } catch (e: CancellationException) {
-                _state.update { it.copy(isLoading = false, isRefreshing = false) }
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoading = false, isRefreshing = false, snackbar = e.message) }
+                val denied = e.isAccessDeniedOrMissing()
+                if (denied) { cursorUpdatedAt = null; cursorAlbumId = "" }
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        isRefreshing = false,
+                        listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                        albums = if (denied) emptyList() else it.albums,
+                        canLoadMore = if (denied) false else it.canLoadMore,
+                    )
+                }
             }
         }
     }
@@ -67,9 +94,10 @@ class AlbumsViewModel(
 
     fun loadMore() {
         val s = _state.value
-        if (!s.canLoadMore || s.isLoadingMore || s.isLoading || s.isRefreshing) return
+        if (!s.canLoadMore || s.isLoadingMore || s.isLoading || s.isRefreshing || s.listErrorRes != null) return
+        if (listJob?.isActive == true) return
         _state.update { it.copy(isLoadingMore = true) }
-        viewModelScope.launch {
+        listJob = viewModelScope.launch {
             try {
                 val page = albumRepository.listAlbums(
                     limit = 50,
@@ -79,12 +107,31 @@ class AlbumsViewModel(
                 cursorUpdatedAt = page.nextCursorUpdatedAtMillis
                 cursorAlbumId = page.nextCursorAlbumId
                 _state.update {
-                    it.copy(isLoadingMore = false, albums = it.albums + page.albums, canLoadMore = page.hasMore)
+                    it.copy(isLoadingMore = false, albums = it.albums + page.albums, canLoadMore = page.hasMore, appendFailed = false, listErrorRes = null)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(isLoadingMore = false, snackbar = e.message) }
+                val denied = e.isAccessDeniedOrMissing()
+                if (denied) { cursorUpdatedAt = null; cursorAlbumId = "" }
+                _state.update {
+                    it.copy(
+                        isLoadingMore = false,
+                        appendFailed = !denied,
+                        listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
+                        albums = if (denied) emptyList() else it.albums,
+                        canLoadMore = if (denied) false else it.canLoadMore,
+                    )
+                }
             }
         }
+    }
+
+    fun retry() {
+        if (_state.value.appendFailed) {
+            _state.update { it.copy(listErrorRes = null) }
+            loadMore()
+        } else reload()
     }
 
     fun create(name: String) {
@@ -94,7 +141,7 @@ class AlbumsViewModel(
                 albumRepository.createAlbum(name.trim())
                 reload()
             } catch (e: Exception) {
-                _state.update { it.copy(snackbar = e.message) }
+                _state.update { it.copy(snackbar = context?.let { ctx -> cloudErrorMessage(ctx, e, hasNetwork()) } ?: context?.getString(R.string.cloud_error_generic)) }
             }
         }
     }
@@ -107,7 +154,7 @@ class AlbumsViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return AlbumsViewModel(app.albumRepository) as T
+                return AlbumsViewModel(app.albumRepository, app) { app.networkStatus.hasNetwork } as T
             }
         }
     }

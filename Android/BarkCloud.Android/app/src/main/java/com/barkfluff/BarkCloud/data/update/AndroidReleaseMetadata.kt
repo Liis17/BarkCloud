@@ -81,9 +81,26 @@ object AndroidReleaseParser {
     )
     private val digestPattern = Regex("^[0-9a-fA-F]{64}$")
 
-    // versionCode = (major*1e6 + minor*1e3 + patch) * 1000 + build. Стабильный build = 999,
-    // dev-сборка использует номер запуска CI, поэтому её код меньше следующего стабильного релиза.
+    // versionCode = (major*1e6 + minor*1e3 + patch) * 1000 + build. Стабильный build = 999.
+    // Dev-тег build не задаёт: CI выдаёт dev-сборкам версии порядковый build (1–998) и пишет итоговый
+    // versionCode в манифест, поэтому для dev-тега он известен только из манифеста.
     fun versionCode(tag: String): Long {
+        val parsed = parseTag(tag)
+        if (parsed.dev) throw InvalidReleaseMetadataException("versionCode dev-сборки задаёт манифест релиза.")
+        return parsed.base * 1_000 + STABLE_BUILD
+    }
+
+    // Стабильные релизы, опубликованные до build-суффикса, имеют versionCode = major*1e6 + minor*1e3 + patch.
+    // Их манифесты остаются валидными, иначе установленные приложения перестанут видеть последний релиз.
+    fun isAcceptedVersionCode(tag: String, code: Long): Boolean {
+        val parsed = parseTag(tag)
+        if (parsed.dev) return code / 1_000 == parsed.base && code % 1_000 in 1..MAX_DEV_BUILD
+        return code == parsed.base * 1_000 + STABLE_BUILD || code == parsed.base
+    }
+
+    private class ParsedTag(val base: Long, val dev: Boolean)
+
+    private fun parseTag(tag: String): ParsedTag {
         val match = releaseTag.matchEntire(tag)
             ?: throw InvalidReleaseMetadataException("Некорректный тег релиза: $tag")
         val major = match.groupValues[1].toBigInteger()
@@ -92,27 +109,11 @@ object AndroidReleaseParser {
         if (minor > BigInteger.valueOf(999) || patch > BigInteger.valueOf(999)) {
             throw InvalidReleaseMetadataException("Minor и patch версии не могут превышать 999.")
         }
-        val build = if (match.groupValues[4].isEmpty()) {
-            BigInteger.valueOf(STABLE_BUILD)
-        } else {
-            match.groupValues[4].toBigInteger().takeIf { it <= BigInteger.valueOf(MAX_DEV_BUILD) }
-                ?: throw InvalidReleaseMetadataException("Номер dev-сборки выходит за диапазон versionCode.")
-        }
-        val code = (major * BigInteger.valueOf(1_000_000) +
-            minor * BigInteger.valueOf(1_000) + patch) * BigInteger.valueOf(1_000) + build
-        if (code <= BigInteger.ZERO || code > BigInteger.valueOf(Int.MAX_VALUE.toLong())) {
+        val base = major * BigInteger.valueOf(1_000_000) + minor * BigInteger.valueOf(1_000) + patch
+        if (base * BigInteger.valueOf(1_000) + BigInteger.valueOf(STABLE_BUILD) > BigInteger.valueOf(Int.MAX_VALUE.toLong())) {
             throw InvalidReleaseMetadataException("versionCode выходит за допустимый диапазон Android.")
         }
-        return code.toLong()
-    }
-
-    // Стабильные релизы, опубликованные до build-суффикса, имеют versionCode = major*1e6 + minor*1e3 + patch.
-    // Их манифесты остаются валидными, иначе установленные приложения перестанут видеть последний релиз.
-    fun isAcceptedVersionCode(tag: String, code: Long): Boolean {
-        val current = versionCode(tag)
-        if (code == current) return true
-        val match = releaseTag.matchEntire(tag) ?: return false
-        return match.groupValues[4].isEmpty() && code == current / 1_000
+        return ParsedTag(base.toLong(), dev = match.groupValues[4].isNotEmpty())
     }
 
     fun parseLatest(json: String): LatestGithubRelease {
@@ -140,7 +141,7 @@ object AndroidReleaseParser {
 
     private fun parseRelease(root: JSONObject, allowPrerelease: Boolean): LatestGithubRelease {
         val tag = string(root, "tag_name")
-        versionCode(tag)
+        parseTag(tag)
         if (boolean(root, "draft") || (!allowPrerelease && boolean(root, "prerelease"))) {
             throw InvalidReleaseMetadataException("Можно устанавливать только опубликованные релизы.")
         }
@@ -184,7 +185,6 @@ object AndroidReleaseParser {
         }
         val tag = string(root, "tag")
         if (tag != release.tag) throw InvalidReleaseMetadataException("Тег манифеста не совпадает с релизом.")
-        versionCode(tag)
         val versionName = string(root, "versionName")
         if (versionName != tag.removePrefix("v")) {
             throw InvalidReleaseMetadataException("versionName не совпадает с тегом релиза.")

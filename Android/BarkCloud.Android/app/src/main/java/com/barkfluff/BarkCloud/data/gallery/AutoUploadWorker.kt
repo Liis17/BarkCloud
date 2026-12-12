@@ -33,6 +33,7 @@ class AutoUploadWorker(
                 queue = queue,
                 isEnabled = { settings.enabled },
                 includesFolder = settings::includesFolder,
+                targetDirectory = settings::targetDirectoryFor,
             )
             val queued = discoverAndWakeUploadQueue(
                 discover = {

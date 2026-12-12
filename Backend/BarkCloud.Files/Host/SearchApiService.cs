@@ -22,7 +22,8 @@ public class SearchApiService(UnifiedSearchService search) : SearchApi.SearchApi
         => search.GetFileSearchMetadata(ParseFileId(request.FileId), context.CancellationToken);
 
     public override Task<FileSearchMetadata> ReplaceFileSearchMetadata(ReplaceFileSearchMetadataRequest request, ServerCallContext context)
-        => search.ReplaceFileSearchMetadata(ParseFileId(request.FileId), request.Alias, request.Tags, context.CancellationToken);
+        => search.ReplaceFileSearchMetadata(ParseFileId(request.FileId), request.Alias, request.Tags,
+            context.CancellationToken, request.HasRating ? request.Rating : null);
 
     private static Guid ParseFileId(string value)
         => Guid.TryParse(value, out var fileId)
@@ -31,6 +32,9 @@ public class SearchApiService(UnifiedSearchService search) : SearchApi.SearchApi
 
     public override Task<UserTagList> ListUserTags(Empty request, ServerCallContext context)
         => search.ListUserTags(context.CancellationToken);
+
+    public override Task<SearchFilterOptions> GetSearchFilterOptions(Empty request, ServerCallContext context)
+        => search.GetSearchFilterOptions(context.CancellationToken);
 
     public override Task<UserTagData> SaveUserTag(SaveUserTagRequest request, ServerCallContext context)
         => search.SaveUserTag(request, context.CancellationToken);

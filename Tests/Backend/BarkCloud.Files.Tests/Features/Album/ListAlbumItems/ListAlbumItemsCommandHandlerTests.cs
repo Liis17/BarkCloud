@@ -19,9 +19,10 @@ public class ListAlbumItemsCommandHandlerTests
     private readonly Mock<IAlbumStorage> _storage = new();
     private readonly Mock<IUploadedFilesStorage> _files = new();
     private readonly Mock<ICloudHierarchyStorage> _hierarchy = new();
+    private readonly Mock<IFileMetadataStorage> _metadata = new();
 
     private ListAlbumItemsCommandHandler CreateSut() => new(
-        _storage.Object, _files.Object, _hierarchy.Object,
+        _storage.Object, _files.Object, _hierarchy.Object, _metadata.Object,
         UserContextFactory.Create(OwnerId),
         new RunSettings { Host = "http://localhost", Http1Port = 7026 }, TestConfiguration.Empty(),
         NullLogger<ListAlbumItemsCommandHandler>.Instance);
@@ -94,9 +95,14 @@ public class ListAlbumItemsCommandHandlerTests
         _hierarchy.Setup(s => s.GetEffectivelyTrashedFileIds(OwnerId, It.IsAny<IReadOnlyCollection<Guid>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new HashSet<Guid>());
 
+        _metadata.Setup(s => s.GetForFiles(It.Is<IReadOnlyCollection<Guid>>(ids => ids.Count == 1 && ids.Contains(video)), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<Guid, FileMetadata> { [video] = new() { FileId = video, DurationSeconds = 83 } });
+
         var response = await CreateSut().Handle(
             new ListAlbumItemsCommand { AlbumId = albumId, Limit = 50, KindFilter = MediaKind.Video }, default);
 
-        response.Items.Should().ContainSingle().Which.File.Id.Should().Be(video.ToString());
+        var item = response.Items.Should().ContainSingle().Which;
+        item.File.Id.Should().Be(video.ToString());
+        item.File.VideoMeta.DurationSeconds.Should().Be(83);
     }
 }

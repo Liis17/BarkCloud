@@ -22,18 +22,26 @@ class AndroidReleaseMetadataTest {
     }
 
     @Test
-    fun devBuildsAreOrderedByRunNumberAndStayBelowNextStableRelease() {
-        val devOld = AndroidReleaseParser.versionCode("v1.0.6-dev.12.1+abcdef1")
-        val devNew = AndroidReleaseParser.versionCode("v1.0.6-dev.13.1+abcdef2")
-        assertEquals(1_000_006_012L, devOld)
-        assertTrue(devNew > devOld)
-        assertTrue(devNew < AndroidReleaseParser.versionCode("v1.0.6"))
-        assertTrue(AndroidReleaseParser.versionCode("v1.0.6") > AndroidReleaseParser.versionCode("v1.0.5"))
+    fun devBuildCodeComesFromManifestNotRunNumber() {
+        // CI выдаёт dev-сборкам порядковый build: v1.0.9-dev.52 опубликована с build 16.
+        val tag = "v1.0.9-dev.52.1+7d29ac7"
+        assertTrue(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_009_016L))
+        assertTrue(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_009_001L))
+        assertTrue(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_009_998L))
+        assertFalse(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_009_000L))
+        assertFalse(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_009_999L))
+        assertFalse(AndroidReleaseParser.isAcceptedVersionCode(tag, 1_000_008_016L))
+        assertTrue(1_000_009_016L > AndroidReleaseParser.versionCode("v1.0.8"))
+        assertTrue(1_000_009_998L < AndroidReleaseParser.versionCode("v1.0.9"))
+        assertTrue(AndroidReleaseParser.isAcceptedVersionCode("v1.0.9-dev.1500.1+7d29ac7", 1_000_009_017L))
+        expectThrows<InvalidReleaseMetadataException> { AndroidReleaseParser.versionCode(tag) }
     }
 
     @Test
     fun acceptsLegacyStableCodeOnlyForStableTags() {
         assertTrue(AndroidReleaseParser.isAcceptedVersionCode("v1.0.5", 1_000_005L))
+        assertTrue(AndroidReleaseParser.isAcceptedVersionCode("v1.0.5", 1_000_005_999L))
+        assertFalse(AndroidReleaseParser.isAcceptedVersionCode("v1.0.5", 1_000_005_016L))
         assertFalse(AndroidReleaseParser.isAcceptedVersionCode("v1.0.6-dev.12.1+abcdef1", 1_000_006L))
     }
 
@@ -41,9 +49,9 @@ class AndroidReleaseMetadataTest {
     fun rejectsInvalidSemverComponentsAndAndroidOverflow() {
         listOf(
             "v1.1000.0", "v1.0.1000", "v2148.0.0", "v01.0.0", "v1.0.1-rc.1",
-            "v1.0.6-dev.0.1+abcdef1", "v1.0.6-dev.999.1+abcdef1", "v1.0.6-dev.12.1+ABCDEF1",
+            "v1.0.6-dev.0.1+abcdef1", "v1.0.6-dev.12.1+ABCDEF1", "v2148.0.0-dev.12.1+abcdef1",
         ).forEach { tag ->
-            expectThrows<InvalidReleaseMetadataException> { AndroidReleaseParser.versionCode(tag) }
+            expectThrows<InvalidReleaseMetadataException> { AndroidReleaseParser.isAcceptedVersionCode(tag, 1L) }
         }
     }
 
@@ -116,15 +124,15 @@ class AndroidReleaseMetadataTest {
 
     @Test
     fun newestReleaseMayBeDevPrereleaseAndUsesItsBuildCode() {
-        val tag = "v1.0.6-dev.12.1+abcdef1"
-        val manifest = manifest(tag = tag, code = 1_000_006_012L)
+        val tag = "v1.0.6-dev.52.1+abcdef1"
+        val manifest = manifest(tag = tag, code = 1_000_006_016L)
         val json = JSONArray()
             .put(JSONObject(apiRelease(tag = tag, manifestSize = manifest.size.toLong()).replace("\"prerelease\":false", "\"prerelease\":true")))
             .toString()
 
         val parsed = AndroidReleaseParser.parseManifest(manifest, AndroidReleaseParser.parseNewest(json))
 
-        assertEquals(1_000_006_012L, parsed.versionCode)
+        assertEquals(1_000_006_016L, parsed.versionCode)
         assertEquals("BarkCloud.Android-$tag.apk", parsed.apkFileName)
         expectThrows<InvalidReleaseMetadataException> { AndroidReleaseParser.parseNewest("[]") }
     }

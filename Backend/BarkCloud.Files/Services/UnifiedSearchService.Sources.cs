@@ -18,7 +18,14 @@ namespace BarkCloud.Files.Services;
 public partial class UnifiedSearchService
 {
     /// <summary>Что загрузить: страница поиска (<see cref="Terms"/> + курсор) или один хит по id.</summary>
-    private sealed record SectionQuery(SearchTerms Terms, SearchCursor? Cursor, int Take, string? ResolveId, SearchHitKind? ResolveKind)
+    private sealed record SectionQuery(
+        SearchTerms Terms,
+        SearchCursor? Cursor,
+        int Take,
+        string? ResolveId,
+        SearchHitKind? ResolveKind,
+        string[]? NormalizedTags = null,
+        int? Rating = null)
     {
         public bool IsResolve => ResolveId is not null;
 
@@ -90,6 +97,16 @@ public partial class UnifiedSearchService
         var files = OwnedFiles(ownerId, section);
         if (!trash && !query.IsResolve)
             files = files.WhereNotHiddenFromSearch(_context, ownerId);
+        if (!query.IsResolve && query.NormalizedTags is { Length: > 0 } normalizedTags)
+        {
+            files = files.Where(file => _context.FileTags.AsNoTracking()
+                .Where(tag => tag.OwnerId == ownerId && tag.FileId == file.Id && normalizedTags.Contains(tag.NormalizedValue))
+                .Select(tag => tag.NormalizedValue)
+                .Distinct()
+                .Count() == normalizedTags.Length);
+        }
+        if (!query.IsResolve && query.Rating is { } rating)
+            files = files.Where(file => _context.FileRatings.Any(x => x.OwnerId == ownerId && x.FileId == file.Id && x.Value == rating));
         if (query.ResolveGuid is { } resolveId)
         {
             // Хит открывают по id записи облака или по id файла: сначала точечно находим файл, чтобы БД не просматривала каталог.

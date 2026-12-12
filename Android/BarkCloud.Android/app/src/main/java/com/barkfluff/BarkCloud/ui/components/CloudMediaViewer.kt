@@ -2,7 +2,6 @@ package com.barkfluff.BarkCloud.ui.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -32,7 +31,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -81,6 +79,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
+import coil3.request.crossfade
 import coil3.request.ImageRequest
 import me.saket.telephoto.zoomable.EnabledZoomGestures
 import me.saket.telephoto.zoomable.ZoomableImageState
@@ -89,7 +88,6 @@ import me.saket.telephoto.zoomable.rememberZoomableImageState
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cache.CacheInvalidatedException
-import com.barkfluff.BarkCloud.data.cache.CloudImageModel
 import com.barkfluff.BarkCloud.data.cache.invalidateCloudOriginal
 import com.barkfluff.BarkCloud.data.cache.withCloudJpegView
 import com.barkfluff.BarkCloud.data.cache.withCloudOriginal
@@ -110,8 +108,11 @@ import kotlin.math.roundToInt
 private sealed interface ViewerImageState {
     data object Preview : ViewerImageState
     data object Loading : ViewerImageState
-    data class Original(val file: File) : ViewerImageState
-    data class JpegView(val model: CloudImageModel) : ViewerImageState
+    data class Full(
+        val file: File,
+        val representation: ViewerRepresentation,
+        val jpegViewFileId: String? = null,
+    ) : ViewerImageState
     data object Error : ViewerImageState
 }
 
@@ -134,6 +135,8 @@ internal fun CloudMediaViewerLayer(
     infoContent: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val app = LocalContext.current.applicationContext as BarkCloudApplication
+        val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
         val density = LocalDensity.current
         val heightPx = with(density) { maxHeight.toPx() }
         val panelHeightPx = heightPx * 0.6f
@@ -265,6 +268,10 @@ internal fun CloudMediaViewerLayer(
                 }
             }
 
+            if (!isOnline) {
+                OfflineBadge(Modifier.align(Alignment.TopCenter).viewerStatusBarPadding().padding(top = 64.dp))
+            }
+
             if (infoEnabled) {
                 Surface(
                     modifier = Modifier
@@ -339,30 +346,33 @@ fun CloudMediaViewer(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        AnimatedVisibility(
-            visibleState = visibility,
-            modifier = Modifier.fillMaxSize().zIndex(1f),
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-        ) {
-            val asset = retainedAsset ?: selectedAsset
-            if (asset != null) {
-                if (assets.isEmpty() && !listWasEmptyAtOpen) {
-                    LaunchedEffect(asset.viewerId) { onDismiss() }
-                } else {
-                    val viewerAssets = if (assets.isEmpty()) listOf(asset) else distinctViewerAssets(assets)
-                    val initialIndex = viewerAssets.indexOfFirst { it.viewerId == asset.viewerId }.coerceAtLeast(0)
-                    key(asset.viewerId) {
-                        CloudMediaViewerContent(
-                            assets = viewerAssets,
-                            initialIndex = initialIndex,
-                            isOpen = selectedAsset?.viewerId == asset.viewerId,
-                            onDismiss = onDismiss,
-                            infoEnabled = infoEnabled,
-                            onDelete = onDelete,
-                            pagination = pagination,
-                            onPageNearEnd = onPageNearEnd,
-                        )
+        HideStatusBarInDialog()
+        NoticeHost {
+            AnimatedVisibility(
+                visibleState = visibility,
+                modifier = Modifier.fillMaxSize().zIndex(1f),
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+            ) {
+                val asset = retainedAsset ?: selectedAsset
+                if (asset != null) {
+                    if (assets.isEmpty() && !listWasEmptyAtOpen) {
+                        LaunchedEffect(asset.viewerId) { onDismiss() }
+                    } else {
+                        val viewerAssets = if (assets.isEmpty()) listOf(asset) else distinctViewerAssets(assets)
+                        val initialIndex = viewerAssets.indexOfFirst { it.viewerId == asset.viewerId }.coerceAtLeast(0)
+                        key(asset.viewerId) {
+                            CloudMediaViewerContent(
+                                assets = viewerAssets,
+                                initialIndex = initialIndex,
+                                isOpen = selectedAsset?.viewerId == asset.viewerId,
+                                onDismiss = onDismiss,
+                                infoEnabled = infoEnabled,
+                                onDelete = onDelete,
+                                pagination = pagination,
+                                onPageNearEnd = onPageNearEnd,
+                            )
+                        }
                     }
                 }
             }
@@ -459,7 +469,9 @@ private fun CloudMediaViewerContent(
         previousSettledAssetId = targetAssetId
     }
 
-    val currentAsset = assets.getOrNull(pagerState.currentPage)
+    val currentAsset = assets.getOrNull(
+        if (assetIds != previousAssetIds) assetListTargetIndex ?: pagerState.currentPage else pagerState.currentPage,
+    )
         ?: assetListTargetIndex?.let(assets::getOrNull)
         ?: return
     val dateTimeText = remember(currentAsset.createdAtMillis) {
@@ -479,6 +491,7 @@ private fun CloudMediaViewerContent(
     var imageState by remember(currentAsset.viewerId) { mutableStateOf<ViewerImageState>(ViewerImageState.Preview) }
 
     LaunchedEffect(pagerState.settledPage, assetIds) {
+        if (previousAssetIds != assetIds) return@LaunchedEffect
         val settledAsset = assets.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
         val previousAssetId = previousSettledAssetId
         if (previousAssetId != null && previousAssetId != settledAsset.viewerId) {
@@ -509,15 +522,15 @@ private fun CloudMediaViewerContent(
                     }
                     imageState = ViewerImageState.Loading
                     // Общий файл авторизуется раньше любого чтения кеша (отзыв доступа закрывает и JPEG-вид).
-                    withCloudJpegView(currentAsset, app.fileCache, sharedDownloadUrl, model) {
-                        imageState = ViewerImageState.JpegView(model)
+                    withCloudJpegView(currentAsset, app.fileCache, sharedDownloadUrl, model) { file ->
+                        imageState = ViewerImageState.Full(file, attempt, model.previewFileId)
                         awaitCancellation()
                     }
                 }
                 ViewerRepresentation.ORIGINAL -> {
                     imageState = ViewerImageState.Loading
                     withCloudOriginal(currentAsset, app.fileCache, sharedDownloadUrl) { file ->
-                        imageState = ViewerImageState.Original(file)
+                        imageState = ViewerImageState.Full(file, attempt)
                         awaitCancellation()
                     }
                 }
@@ -563,87 +576,66 @@ private fun CloudMediaViewerContent(
             Box(Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
-                    key = { page -> assets[page].viewerId },
+                    key = { page -> assets.getOrNull(page)?.viewerId ?: page },
                     modifier = Modifier.fillMaxSize(),
                 ) { page ->
                     val asset = assets.getOrNull(page) ?: return@HorizontalPager
-                    val isCurrentPage = page == pagerState.currentPage
+                    val isCurrentPage = asset.viewerId == currentAsset.viewerId
                     val zoomableImageState = rememberZoomableImageState()
                     SideEffect {
                         zoomStates[asset.viewerId] = zoomableImageState
                         if (isCurrentPage) activeZoomState.value = zoomableImageState
                     }
                     val pageImageState = if (isCurrentPage) imageState else ViewerImageState.Preview
-                    val previewModifier = Modifier.fillMaxSize()
+                    val fullImage = pageImageState as? ViewerImageState.Full
+                    val previewRequest = remember(asset, context) {
+                        ImageRequest.Builder(context)
+                            .data(asset.previewModel(512))
+                            .crossfade(false)
+                            .build()
+                    }
 
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (!isCurrentPage || !zoomableImageState.isImageDisplayed) AsyncImage(
-                            model = asset.previewModel(1024),
+                        AsyncImage(
+                            model = previewRequest,
                             contentDescription = asset.fileName,
-                            modifier = previewModifier.clickable(onClick = onPhotoTap),
+                            modifier = Modifier.fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = if (fullImage != null && zoomableImageState.isImageDisplayed) 0f else 1f
+                                }
+                                .clickable(onClick = onPhotoTap),
                             contentScale = ContentScale.Fit,
                         )
-                        if (isCurrentPage && asset.kind == CloudMediaKind.PHOTO) {
-                            Crossfade(
-                                targetState = pageImageState.takeIf {
-                                    it is ViewerImageState.Original || it is ViewerImageState.JpegView
-                                },
-                                animationSpec = tween(220),
-                                label = "cloud-original",
-                            ) { image ->
-                                when (image) {
-                                    is ViewerImageState.Original -> {
-                                        val request = remember(image.file, asset.id, representation) {
-                                            ImageRequest.Builder(context)
-                                                .data(image.file)
-                                                .listener(onError = { _, _ ->
-                                                    // Декодирование не удалось: оригинал инвалидируется и помечается проваленным, без возврата к нему.
-                                                    scope.launch {
-                                                        invalidateViewerCacheSafely {
-                                                            app.fileCache.invalidateCloudOriginal(asset)
-                                                        }
-                                                    }
-                                                    recovery = recovery.afterFailure(ViewerRepresentation.ORIGINAL)
-                                                })
-                                                .build()
+                        if (fullImage != null) {
+                            val request = remember(fullImage, asset.id, retryCount) {
+                                ImageRequest.Builder(context)
+                                    .data(fullImage.file)
+                                    .crossfade(false)
+                                    .listener(onError = { _, _ ->
+                                        scope.launch {
+                                            invalidateViewerCacheSafely {
+                                                when (fullImage.representation) {
+                                                    ViewerRepresentation.ORIGINAL -> app.fileCache.invalidateCloudOriginal(asset)
+                                                    ViewerRepresentation.JPEG_VIEW ->
+                                                        app.fileCache.invalidateJpegView(asset.id, fullImage.jpegViewFileId)
+                                                }
+                                            }
+                                            if (imageState == fullImage) {
+                                                recovery = recovery.afterFailure(fullImage.representation)
+                                            }
                                         }
-                                        ZoomableAsyncImage(
-                                            model = request,
-                                            contentDescription = asset.fileName,
-                                            modifier = Modifier.fillMaxSize(),
-                                            state = zoomableImageState,
-                                            contentScale = ContentScale.Fit,
-                                            gestures = zoomGestures,
-                                            onClick = { onPhotoTap() },
-                                        )
-                                    }
-                                    is ViewerImageState.JpegView -> {
-                                        val request = remember(image.model, asset.id, representation) {
-                                            ImageRequest.Builder(context)
-                                                .data(image.model)
-                                                .listener(onError = { _, _ ->
-                                                    scope.launch {
-                                                        invalidateViewerCacheSafely {
-                                                            app.fileCache.invalidateJpegView(asset.id, image.model.previewFileId)
-                                                        }
-                                                    }
-                                                    recovery = recovery.afterFailure(ViewerRepresentation.JPEG_VIEW)
-                                                })
-                                                .build()
-                                        }
-                                        ZoomableAsyncImage(
-                                            model = request,
-                                            contentDescription = asset.fileName,
-                                            modifier = Modifier.fillMaxSize(),
-                                            state = zoomableImageState,
-                                            contentScale = ContentScale.Fit,
-                                            gestures = zoomGestures,
-                                            onClick = { onPhotoTap() },
-                                        )
-                                    }
-                                    else -> Unit
-                                }
+                                    })
+                                    .build()
                             }
+                            ZoomableAsyncImage(
+                                model = request,
+                                contentDescription = asset.fileName,
+                                modifier = Modifier.fillMaxSize(),
+                                state = zoomableImageState,
+                                contentScale = ContentScale.Fit,
+                                gestures = zoomGestures,
+                                onClick = { onPhotoTap() },
+                            )
                         }
                         if (isCurrentPage && pageImageState == ViewerImageState.Loading) {
                             LoadingIndicator()
@@ -700,7 +692,7 @@ private fun CloudMediaViewerContent(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .fillMaxWidth()
-                                .statusBarsPadding()
+                                .viewerStatusBarPadding()
                                 .padding(start = 4.dp, top = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

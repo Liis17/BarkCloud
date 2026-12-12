@@ -6,6 +6,8 @@ using BarkCloud.Proto.Files;
 
 using Grpc.Core;
 
+using Microsoft.EntityFrameworkCore;
+
 using MediaKind = BarkCloud.Files.Domain.MediaKind;
 using UploadFileType = BarkCloud.Files.Domain.UploadFileType;
 
@@ -212,6 +214,88 @@ public class UnifiedSearchServiceTests : IDisposable
         (await service.ListUserTags(default)).Items.Should().HaveCount(2);
         await service.ReplaceFileSearchMetadata(fileId, "", [], default);
         (await service.ListUserTags(default)).Items.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Rating_DefaultsToNone_SetsResetsAndOldRequestPreservesItPerOwner()
+    {
+        var (fileId, _) = await AddCloudFile(MediaKind.Document);
+        _db.Context.UploadedFiles.Single(x => x.Id == fileId).Uploaders.Add(99);
+        await _db.Context.SaveChangesAsync();
+        var service = CreateService();
+        var otherOwner = new UnifiedSearchService(_db.Context, UserContextFactory.Create(99), new RunSettings(), TestConfiguration.Empty());
+
+        (await service.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(0);
+        (await _db.Context.FileRatings.CountAsync()).Should().Be(0);
+
+        await service.ReplaceFileSearchMetadata(fileId, "", [], default, rating: 4);
+        (await service.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(4);
+        (await otherOwner.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(0);
+
+        await otherOwner.ReplaceFileSearchMetadata(fileId, "", [], default, rating: 2);
+        (await otherOwner.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(2);
+        (await service.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(4);
+
+        // Старый клиент не передаёт optional-поле rating.
+        await service.ReplaceFileSearchMetadata(fileId, "alias", [], default);
+        (await service.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(4);
+
+        await service.ReplaceFileSearchMetadata(fileId, "", [], default, rating: 0);
+        (await service.GetFileSearchMetadata(fileId, default)).Rating.Should().Be(0);
+        (await _db.Context.FileRatings.CountAsync(x => x.OwnerId == OwnerId && x.FileId == fileId)).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(6)]
+    public async Task Rating_RejectsValuesOutsideRange(int rating)
+    {
+        var (fileId, _) = await AddCloudFile(MediaKind.Document);
+
+        var act = () => CreateService().ReplaceFileSearchMetadata(fileId, "", [], default, rating);
+
+        (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
+        (await _db.Context.FileRatings.CountAsync()).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(6)]
+    public async Task Rating_DatabaseConstraintRejectsValuesOutsideRange(int rating)
+    {
+        var (fileId, _) = await AddCloudFile(MediaKind.Document);
+        _db.Context.FileRatings.Add(new BarkCloud.Files.Domain.FileRating
+        {
+            OwnerId = OwnerId, FileId = fileId, Value = rating
+        });
+
+        var act = () => _db.Context.SaveChangesAsync();
+
+        await act.Should().ThrowAsync<DbUpdateException>();
+    }
+
+    [Fact]
+    public async Task SearchFilters_UseAllTagsAndRatingWithoutTextAndIgnoreOtherSections()
+    {
+        var (matchingId, _) = await AddCloudFile(MediaKind.Photo);
+        var (missingTagId, _) = await AddCloudFile(MediaKind.Photo);
+        var service = CreateService();
+        var firstTag = await service.SaveUserTag(new SaveUserTagRequest { Name = "Личное", Color = "#123456" }, default);
+        var secondTag = await service.SaveUserTag(new SaveUserTagRequest { Name = "Архив", Color = "#654321" }, default);
+        await service.ReplaceFileSearchMetadata(matchingId, "", ["Личное", "Архив"], default, rating: 5);
+        await service.ReplaceFileSearchMetadata(missingTagId, "", ["Личное"], default, rating: 5);
+
+        var request = new SearchRequest { Rating = 5 };
+        request.TagIds.Add(firstTag.Id);
+        request.TagIds.Add(secondTag.Id);
+        request.Pages.Add(new SearchSectionPage { Section = SearchSection.Photos, Limit = 10 });
+        request.Pages.Add(new SearchSectionPage { Section = SearchSection.Trash, Limit = 10 });
+        request.Pages.Add(new SearchSectionPage { Section = SearchSection.Folders, Limit = 10 });
+
+        var response = await service.Search(request, default);
+
+        response.Sections.Should().ContainSingle(x => x.Section == SearchSection.Photos);
+        response.Sections.Single().Hits.Select(x => x.FileId).Should().Equal(matchingId.ToString());
     }
 
     public void Dispose() => _db.Dispose();

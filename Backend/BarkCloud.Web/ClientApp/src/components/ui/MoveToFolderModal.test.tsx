@@ -140,3 +140,21 @@ describe('MoveToFolderModal: перемещение папки', () => {
     expect(apiGetMock).toHaveBeenLastCalledWith('/api/cloud/list?dir=dir-b');
   });
 });
+
+describe('MoveToFolderModal: значки папок', () => {
+  it('показывает выбранный цвет подложки папки', async () => {
+    apiGetMock.mockResolvedValue({
+      dirs: [
+        { id: 'dir-a', name: 'Цветная', iconColor: '#FF0000', updatedAt: '2026-01-01T00:00:00Z' },
+        { id: 'dir-b', name: 'Обычная', updatedAt: '2026-01-01T00:00:00Z' },
+      ],
+      files: [],
+    });
+    render(<MoveToFolderModal count={1} currentDir="" onPick={vi.fn()} onClose={vi.fn()} />);
+
+    const colored = (await screen.findByText('Цветная')).closest('button')!.querySelector('.move-folder-icon') as HTMLElement;
+    expect(colored.style.background).toBe('rgb(255, 0, 0)');
+    const plain = screen.getByText('Обычная').closest('button')!.querySelector('.move-folder-icon') as HTMLElement;
+    expect(plain.style.background).toBe('');
+  });
+});

@@ -18,6 +18,7 @@ data class CloudImageModel(
     val fileId: String? = null,
     val previewFileId: String? = null,
     val variant: CloudImageVariant = CloudImageVariant.PREVIEW,
+    val cachedAlternatives: List<CloudImageModel> = emptyList(),
 )
 
 enum class CloudImageVariant {
@@ -53,11 +54,14 @@ internal class CloudImageFetcher(
     private val fileSystem: okio.FileSystem,
 ) : Fetcher {
     override suspend fun fetch(): FetchResult {
-        val key = model.cacheKey(currentScope())
+        val scope = currentScope()
+        val key = model.cacheKey(scope)
         val cached = fileCache.get(key)
         val (file, dataSource) = when {
             cached != null -> cached to DataSource.DISK
-            else -> loadFile(key)
+            else -> model.cachedAlternatives.firstNotNullOfOrNull { alternative ->
+                fileCache.get(alternative.cacheKey(scope))
+            }?.let { it to DataSource.DISK } ?: loadFile(key)
         }
         return SourceFetchResult(
             source = ImageSource(file.toOkioPath(), fileSystem),

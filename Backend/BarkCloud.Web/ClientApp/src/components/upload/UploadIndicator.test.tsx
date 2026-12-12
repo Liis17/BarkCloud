@@ -51,6 +51,8 @@ const completeSessionMock = vi.mocked(completeUploadSession);
 const uploadPartsMock = vi.mocked(uploadMissingParts);
 const waitForReadyMock = vi.mocked(waitForUploadReady);
 const loadTasksMock = vi.mocked(loadUploadTasks);
+const saveTasksMock = vi.mocked(saveUploadTask);
+const deleteTasksMock = vi.mocked(deleteUploadTask);
 const EMPTY_ATTACH_OPTIONS: AttachOptions = {};
 
 function EnqueueFiles({ files, attachOptions = EMPTY_ATTACH_OPTIONS }: { files: File[]; attachOptions?: AttachOptions }) {
@@ -101,6 +103,8 @@ beforeEach(() => {
   waitForReadyMock.mockImplementation(async (id) => session(id.replace('session-', ''), 'ready'));
   uploadPartsMock.mockImplementation(async (_file, _session, onProgress) => { onProgress?.(1); });
   loadTasksMock.mockResolvedValue([]);
+  saveTasksMock.mockResolvedValue(undefined);
+  deleteTasksMock.mockResolvedValue(undefined);
   apiPostMock.mockResolvedValue({});
   pickFilesMock.mockResolvedValue([]);
 });
@@ -669,6 +673,82 @@ describe('UploadIndicator', () => {
     fireEvent.click(await screen.findByTitle(/Загрузка/));
     await screen.findByText('Нужен файл');
     expect(screen.getByTitle('Выбрать файл')).toBeTruthy();
+  });
+
+  it('shows a persistent restoration warning even when IndexedDB returns no queue', async () => {
+    loadTasksMock.mockRejectedValueOnce(new Error('IndexedDB blocked'));
+    render(
+      <UploadManagerProvider>
+        <UploadIndicator />
+      </UploadManagerProvider>,
+    );
+
+    const indicator = await screen.findByRole('button', { name: /Загрузки.*хранилище/i });
+    fireEvent.click(indicator);
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toContain('Не удалось восстановить очередь');
+    expect(warning.textContent).toContain('после перезагрузки');
+    expect(screen.getByText('Очередь пуста')).toBeTruthy();
+  });
+
+  it('ignores a failed IndexedDB read from a discarded StrictMode effect', async () => {
+    let rejectRead!: (reason: unknown) => void;
+    const staleRead = new Promise<Awaited<ReturnType<typeof loadUploadTasks>>>((_, reject) => { rejectRead = reject; });
+    loadTasksMock.mockImplementationOnce(() => staleRead).mockResolvedValueOnce([]);
+    render(
+      <React.StrictMode>
+        <UploadManagerProvider>
+          <UploadIndicator />
+        </UploadManagerProvider>
+      </React.StrictMode>,
+    );
+
+    await waitFor(() => expect(loadTasksMock).toHaveBeenCalledTimes(2));
+    await act(async () => rejectRead(new Error('Discarded read failed')));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Загрузки.*хранилище/i })).toBeNull();
+  });
+
+  it('keeps uploads running after a save failure and does not clear the warning after later writes succeed', async () => {
+    saveTasksMock.mockRejectedValueOnce(new Error('Quota exceeded'));
+    renderUploads([new File(['file'], 'save-failure.txt', { type: 'text/plain' })]);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Загрузки.*хранилище/i }));
+    await screen.findByText('Загружен');
+    const warning = screen.getByRole('alert');
+    expect(warning.textContent).toContain('Изменения очереди не сохранены');
+    expect(warning.textContent).toContain('старее или неполной');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(saveTasksMock.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('deduplicates repeated save failures during upload progress', async () => {
+    saveTasksMock.mockRejectedValue(new Error('Quota exceeded'));
+    renderUploads([new File(['file'], 'repeated-save-failure.txt', { type: 'text/plain' })]);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Загрузки.*хранилище/i }));
+    await screen.findByText('Загружен');
+    expect(saveTasksMock.mock.calls.length).toBeGreaterThan(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getAllByText(/Изменения очереди не сохранены/)).toHaveLength(1);
+  });
+
+  it('keeps a delete warning visible after removing the last in-memory task', async () => {
+    loadTasksMock.mockResolvedValueOnce([persistedTask({ status: 'done' })]);
+    deleteTasksMock.mockRejectedValueOnce(new Error('IndexedDB transaction aborted'));
+    render(
+      <UploadManagerProvider>
+        <UploadIndicator />
+      </UploadManagerProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Загрузки' }));
+    await screen.findByText('restored.txt');
+    fireEvent.click(screen.getByTitle('Убрать'));
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toContain('Удаление не сохранено');
+    expect(warning.textContent).toContain('старые задачи могут появиться');
+    expect(screen.getByRole('button', { name: /Загрузки.*хранилище/i })).toBeTruthy();
   });
 });
 

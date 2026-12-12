@@ -14,6 +14,9 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   zeroStats: false,
   failNextStats: false,
+  mediaError: null as Error | null,
+  mediaLoaded: false,
+  retryMedia: vi.fn(),
 }));
 
 vi.mock('../lib/api', async (importOriginal) => ({
@@ -25,10 +28,14 @@ vi.mock('../hooks/useInfiniteMedia', () => ({
     items: mocks.items,
     loading: false,
     done: false,
+    error: mocks.mediaError,
+    hasLoadedPage: mocks.mediaLoaded,
     sentinelRef: vi.fn(),
     removeItem: vi.fn(),
     updateItem: vi.fn(),
     prependItems: vi.fn(),
+    retry: mocks.retryMedia,
+    refreshHead: vi.fn(async () => {}),
   }),
 }));
 vi.mock('../hooks/useMediaActions', () => ({
@@ -94,6 +101,9 @@ beforeEach(() => {
   mocks.toast.mockReset();
   mocks.zeroStats = false;
   mocks.failNextStats = false;
+  mocks.mediaError = null;
+  mocks.mediaLoaded = false;
+  mocks.retryMedia.mockReset();
   mocks.apiGet.mockImplementation((url: string) => {
     if (url === '/api/albums') return Promise.resolve({ albums: [] });
     if (url.includes('/api/cloud/media/stats?kind=')) {
@@ -112,6 +122,61 @@ beforeEach(() => {
 afterEach(() => vi.clearAllMocks());
 
 describe('gallery media statistics', () => {
+  it.each([
+    ['photo', () => <PhotosPage />, 'Пока нет фотографий'],
+    ['video', () => <VideosPage />, 'Пока нет видео'],
+  ] as const)('%s first-page errors show retry instead of an empty gallery', async (_kind, page, emptyMessage) => {
+    mocks.mediaError = new Error('Медиатека временно недоступна');
+    const { getByRole, queryByText } = render(<MemoryRouter>{page()}</MemoryRouter>);
+
+    expect(await getByRole('alert').textContent).toContain('Медиатека временно недоступна');
+    expect(queryByText(emptyMessage)).toBeNull();
+    fireEvent.click(getByRole('button', { name: 'Повторить' }));
+    expect(mocks.retryMedia).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['photo', () => <PhotosPage />],
+    ['video', () => <VideosPage />],
+  ] as const)('%s still treats an error as first-page when a head refresh supplied items', async (kind, page) => {
+    mocks.items = makeItems(kind);
+    mocks.mediaError = new Error('Первая страница недоступна');
+    const { container, getByRole } = render(<MemoryRouter>{page()}</MemoryRouter>);
+
+    expect(await getByRole('alert').textContent).toContain('Первая страница недоступна');
+    expect(container.querySelector('[data-testid="media-thumb"]')).toBeNull();
+    expect(container.querySelector('.infinite-sentinel')).toBeNull();
+  });
+
+  it.each([
+    ['photo', () => <PhotosPage />],
+    ['video', () => <VideosPage />],
+  ] as const)('%s pagination errors keep the loaded gallery and show inline retry', async (_kind, page) => {
+    mocks.items = makeItems(_kind === 'photo' ? 'photo' : 'video');
+    mocks.mediaLoaded = true;
+    mocks.mediaError = new Error('Следующая страница недоступна');
+    const { container, getByRole } = render(<MemoryRouter>{page()}</MemoryRouter>);
+
+    expect(container.querySelectorAll('[data-testid="media-thumb"]')).toHaveLength(_kind === 'video' ? 61 : 60);
+    expect(getByRole('alert').textContent).toContain('Следующая страница недоступна');
+    fireEvent.click(getByRole('button', { name: 'Повторить' }));
+    expect(mocks.retryMedia).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['photo', () => <PhotosPage />, 'Пока нет фотографий'],
+    ['video', () => <VideosPage />, 'Пока нет видео'],
+  ] as const)('%s pagination errors remain retryable after all loaded items are removed', async (_kind, page, emptyMessage) => {
+    mocks.mediaLoaded = true;
+    mocks.mediaError = new Error('Следующая страница недоступна');
+    const { getByRole, queryByText } = render(<MemoryRouter>{page()}</MemoryRouter>);
+
+    expect(await getByRole('alert').textContent).toContain('Следующая страница недоступна');
+    expect(queryByText(emptyMessage)).toBeNull();
+    fireEvent.click(getByRole('button', { name: 'Повторить' }));
+    expect(mocks.retryMedia).toHaveBeenCalledOnce();
+  });
+
   it('shows the full photo count when only the first page is loaded', async () => {
     mocks.items = makeItems('photo');
     const { container } = render(<MemoryRouter><PhotosPage /></MemoryRouter>);

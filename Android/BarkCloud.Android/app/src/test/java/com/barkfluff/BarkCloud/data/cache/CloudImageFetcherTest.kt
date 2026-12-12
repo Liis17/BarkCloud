@@ -47,6 +47,28 @@ class CloudImageFetcherTest {
     }
 
     @Test
+    fun cachedAlternativeCanBeShownWhenPreferredPreviewIsMissing() = runTest {
+        val root = Files.createTempDirectory("cloud-image-alternative-").toFile()
+        try {
+            val scope = CacheScope("server", "user")
+            val loader = RecordingLoader(byteArrayOf(1, 2, 3))
+            val cache = cache(root, scope, loader)
+            val small = CloudImageModel("https://cdn/small", "file-1", "small")
+            val large = CloudImageModel("https://cdn/large", "file-1", "large", cachedAlternatives = listOf(small))
+            val cached = cache.load(FileCacheKey.preview(scope, "file-1", "small", small.url), "preview.jpg", small.url)
+
+            val result = fetcher(large, cache, scope, FakeDiskCache(root)).fetch() as SourceFetchResult
+            result.source.use {
+                assertEquals(cached.absolutePath, File(it.file().toString()).absolutePath)
+                assertEquals(DataSource.DISK, result.dataSource)
+                assertEquals(listOf(small.url), loader.networkRequests)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun legacyDiskCacheEntryIsCopiedIntoManagedCacheIndexedAndRemovedFromLegacyCache() = runTest {
         val root = Files.createTempDirectory("cloud-image-legacy-").toFile()
         try {

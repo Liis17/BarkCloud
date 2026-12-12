@@ -51,6 +51,8 @@ export interface MediaItem extends CardFile {
   entryNames: string[];
   entryIds: string[];
   duplicateGroupKey?: string;
+  /** Путь папки каждой записи из entryIds ("/" — корень, "/A/B"); только в папках дубликатов. */
+  entryPaths?: string[];
 }
 
 /** Полная статистика галереи по одному виду медиа. */
@@ -171,6 +173,8 @@ export interface FileInfo extends CardFile {
   metadata?: FileMetadata | null;
   searchAlias?: string;
   tags?: string[];
+  rating?: number;
+  searchMetadataAvailable?: boolean;
 }
 
 /** Событие истории файла (GET /api/files/activity). */
@@ -245,6 +249,8 @@ export interface ShareLink {
   name: string;
   createdAt: string | null;
   clickCount: number;
+  /** Окончание срока действия; `null`/нет — бессрочно. */
+  expiresAt?: string | null;
   kind?: 'file' | 'folder' | 'album' | 'musicPlaylist';
   mediaKind?: string;
   previewUrl?: string;
@@ -310,11 +316,14 @@ export interface SidebarStorage {
 }
 
 export interface Shell {
-  user: { initials: string; displayName: string; role: string; avatarUrl: string };
+  /** id — идентификатор пользователя строкой (ключ локальных настроек вроде «Продолжить просмотр»). */
+  user: { id?: string; initials: string; displayName: string; role: string; avatarUrl: string };
   storage: SidebarStorage | null;
   app: { version: string; edition: string };
   server: { host: string };
-  sync: { status: string; lastAt: string };
+  features?: { torrentEnabled: boolean };
+  /** Перечитать /api/me, например после смены флагов в настройках. */
+  reload?: () => Promise<void>;
 }
 
 // ───────────────────────── Настройки (GET /api/settings/full) ─────────────────────────
@@ -384,5 +393,5 @@ export interface SettingsState {
   sessions: Session[];
   sessionsHeader: string;
   admin: { enabled: boolean; unlocked: boolean };
-  system: { version: string; edition: string; emailEnabled: boolean; registrationEnabled: boolean };
+  system: { version: string; edition: string; emailEnabled: boolean; registrationEnabled: boolean; torrentEnabled: boolean };
 }

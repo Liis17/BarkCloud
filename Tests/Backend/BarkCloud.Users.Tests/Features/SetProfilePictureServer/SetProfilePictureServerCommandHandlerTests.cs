@@ -23,7 +23,8 @@ public class SetProfilePictureServerCommandHandlerTests
     private SetProfilePictureServerCommandHandler CreateSut() => new(
         _users.Object,
         _queue.Object,
-        NullLogger<SetProfilePictureServerCommandHandler>.Instance);
+        NullLogger<SetProfilePictureServerCommandHandler>.Instance,
+        BarkCloud.Users.Tests._Helpers.UsersContextFactory.Create());
 
     [Fact]
     public async Task Handle_UpdatesPictureAndPublishesEvent()

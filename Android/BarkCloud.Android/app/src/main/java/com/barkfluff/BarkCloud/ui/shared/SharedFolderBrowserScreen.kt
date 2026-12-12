@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.ui.shared
 
 import androidx.compose.foundation.clickable
+import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,8 +24,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -53,6 +52,7 @@ import com.barkfluff.BarkCloud.files.data.MimeIcon
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -64,7 +64,7 @@ fun SharedFolderBrowserScreen(
     viewModel: SharedFolderBrowserViewModel = viewModel(factory = SharedFolderBrowserViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = rememberNoticeHostState()
     val context = LocalContext.current
     var viewerAsset by remember { mutableStateOf<MediaAsset?>(null) }
     val viewerAssets = remember(state.files) { state.files.filter { it.isViewerMedia }.map { it.toViewerAsset() } }
@@ -85,7 +85,6 @@ fun SharedFolderBrowserScreen(
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             RefreshableContentSurface(
@@ -124,7 +123,15 @@ fun SharedFolderBrowserScreen(
                 }
             }
 
-            if (state.isLoading) {
+            if (state.listErrorRes != null) {
+                state.listErrorRes?.let { errorRes ->
+                    CloudRetryMessage(
+                        messageRes = errorRes,
+                        onRetry = viewModel::retry,
+                        modifier = Modifier.align(if (state.subdirs.isEmpty() && state.files.isEmpty()) Alignment.Center else Alignment.BottomCenter).padding(16.dp),
+                    )
+                }
+            } else if (state.isLoading) {
                 LoadingIndicator(Modifier.align(Alignment.Center))
             } else if (!state.found) {
                 Text(

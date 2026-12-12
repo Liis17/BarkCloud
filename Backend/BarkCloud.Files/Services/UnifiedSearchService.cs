@@ -55,11 +55,15 @@ public partial class UnifiedSearchService
         if (query.Length > MaxQueryLength)
             throw new RpcException(new Status(StatusCode.InvalidArgument, $"Поисковый запрос не длиннее {MaxQueryLength} символов"));
 
-        var pages = request.Pages.Count == 0
+        var filters = await ParseSearchFilters(request, cancellationToken);
+        var requestedPages = request.Pages.Count == 0
             ? DefaultPages()
             : request.Pages.Where(p => p.Section != SearchSection.Unspecified).ToList();
-        var response = new SearchResponse();
-        if (!SearchText.IsSearchableQuery(query))
+        var pages = filters.IsActive
+            ? requestedPages.Where(p => IsFileSearchSection(p.Section)).ToList()
+            : requestedPages;
+        var response = new SearchResponse { FiltersApplied = filters.IsActive };
+        if (filters.HasMissingTag || !SearchText.IsSearchableQuery(query) && (!filters.IsActive || query.Length > 0))
         {
             foreach (var page in pages)
                 response.Sections.Add(new SearchSectionResult { Section = page.Section });
@@ -73,7 +77,8 @@ public partial class UnifiedSearchService
         var fuzzyTerms = new SearchTerms(query);
 
         Task<List<PendingHit>> LoadPage(SearchSectionPage page, int limit, SearchCursor? cursor, SearchTerms terms)
-            => LoadSection(page.Section, new SectionQuery(terms, cursor, limit + 1, null, null), cancellationToken);
+            => LoadSection(page.Section, new SectionQuery(terms, cursor, limit + 1, null, null,
+                filters.NormalizedTags, filters.Rating), cancellationToken);
 
         // Каждая секция запрашивает у БД только свою страницу (limit + 1 строка на источник).
         // Курсорные страницы продолжают режим по рангу курсора и не влияют на общий fallback.
@@ -164,19 +169,25 @@ public partial class UnifiedSearchService
             .OrderBy(x => x.Value)
             .Select(x => x.Value)
             .ToListAsync(cancellationToken);
+        var rating = await _context.FileRatings.AsNoTracking()
+            .Where(x => x.OwnerId == ownerId && x.FileId == fileId)
+            .Select(x => (int?)x.Value)
+            .FirstOrDefaultAsync(cancellationToken) ?? 0;
 
-        var result = new FileSearchMetadata { Alias = alias ?? string.Empty };
+        var result = new FileSearchMetadata { Alias = alias ?? string.Empty, Rating = rating };
         result.Tags.AddRange(tags);
         return result;
     }
 
-    public async Task<FileSearchMetadata> ReplaceFileSearchMetadata(Guid fileId, string? aliasRaw, IEnumerable<string> tagValues, CancellationToken cancellationToken)
+    public async Task<FileSearchMetadata> ReplaceFileSearchMetadata(
+        Guid fileId, string? aliasRaw, IEnumerable<string> tagValues, CancellationToken cancellationToken, int? rating = null)
     {
-        await RequireOwnedFile(fileId, cancellationToken);
         var ownerId = _userContext.UserId;
         var alias = SearchText.CollapseWhitespace(aliasRaw);
         if (alias.Length > MaxAliasLength)
             throw new RpcException(new Status(StatusCode.InvalidArgument, $"Алиас не длиннее {MaxAliasLength} символов"));
+        if (rating is < 0 or > 5)
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Оценка должна быть от 0 до 5"));
 
         var tags = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var raw in tagValues)
@@ -192,6 +203,10 @@ public partial class UnifiedSearchService
             throw new RpcException(new Status(StatusCode.InvalidArgument, $"Можно указать не больше {MaxTags} тегов"));
 
         await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+        // Удаление последней записи берёт ту же блокировку перед снятием владельца.
+        // Проверка внутри неё не позволяет сохранить метаданные после окончательной очистки.
+        await _context.LockCloudTreesAsync([ownerId], cancellationToken);
+        await RequireOwnedFile(fileId, cancellationToken);
         await LockUserTags(cancellationToken);
         var existingAlias = await _context.FileSearchAliases
             .FirstOrDefaultAsync(x => x.OwnerId == ownerId && x.FileId == fileId, cancellationToken);
@@ -242,10 +257,33 @@ public partial class UnifiedSearchService
                 CreatedAt = now
             });
         }
+
+        var existingRating = await _context.FileRatings
+            .FirstOrDefaultAsync(x => x.OwnerId == ownerId && x.FileId == fileId, cancellationToken);
+        var savedRating = existingRating?.Value ?? 0;
+        if (rating is { } requestedRating)
+        {
+            if (requestedRating == 0)
+            {
+                if (existingRating is not null)
+                    _context.FileRatings.Remove(existingRating);
+                savedRating = 0;
+            }
+            else if (existingRating is null)
+            {
+                _context.FileRatings.Add(new FileRating { OwnerId = ownerId, FileId = fileId, Value = requestedRating });
+                savedRating = requestedRating;
+            }
+            else
+            {
+                existingRating.Value = requestedRating;
+                savedRating = requestedRating;
+            }
+        }
         await _context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
 
-        var result = new FileSearchMetadata { Alias = alias };
+        var result = new FileSearchMetadata { Alias = alias, Rating = savedRating };
         result.Tags.AddRange(tags.Values.OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase));
         return result;
     }
@@ -254,6 +292,8 @@ public partial class UnifiedSearchService
     private sealed record PendingHit(
         SearchHitKind Kind, string Id, int Rank, double Similarity, DateTime SortAt, Guid? FileId, string MatchField, string MatchValue,
         Func<FileEnrichment, SearchHit> Build);
+
+    private sealed record SearchFilters(bool IsActive, bool HasMissingTag, string[] NormalizedTags, int? Rating);
 
     /// <summary>Связанные данные файлов страницы (не каталога).</summary>
     private sealed record FileEnrichment(
@@ -368,6 +408,9 @@ public partial class UnifiedSearchService
         if (!exists)
             throw new RpcException(new Status(StatusCode.NotFound, "Файл не найден"));
     }
+
+    private static bool IsFileSearchSection(SearchSection section) =>
+        section is SearchSection.Photos or SearchSection.Videos or SearchSection.Files or SearchSection.Tracks;
 
     private static List<SearchSectionPage> DefaultPages() =>
     [

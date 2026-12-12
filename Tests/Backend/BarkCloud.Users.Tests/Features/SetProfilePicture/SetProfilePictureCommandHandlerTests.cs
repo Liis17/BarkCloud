@@ -33,7 +33,8 @@ public class SetProfilePictureCommandHandlerTests
         UserContextFactory.Create(userId),
         _queue.Object,
         _metrics,
-        NullLogger<SetProfilePictureCommandHandler>.Instance);
+        NullLogger<SetProfilePictureCommandHandler>.Instance,
+        UsersContextFactory.Create());
 
     private void SetupFile(UploadFileType type, string fileUrl = "url", string previewUrl = "preview")
     {

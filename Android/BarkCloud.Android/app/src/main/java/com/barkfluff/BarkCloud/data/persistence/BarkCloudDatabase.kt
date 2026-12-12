@@ -13,7 +13,7 @@ import com.barkfluff.BarkCloud.data.upload.UploadJob
 @Database(
     entities = [UploadJob::class, MediaCloudState::class, FileCacheEntryEntity::class],
     version = 3,
-    exportSchema = false,
+    exportSchema = true,
 )
 @TypeConverters(BarkCloudConverters::class)
 abstract class BarkCloudDatabase : RoomDatabase() {
@@ -35,6 +35,52 @@ abstract class BarkCloudDatabase : RoomDatabase() {
 
         private val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
+                // V1 -> V2 added columns without removing sourceUri/uploadUrl from existing files.
+                val uploadColumns = db.query("PRAGMA table_info(`upload_jobs`)").use { cursor ->
+                    val nameColumn = cursor.getColumnIndexOrThrow("name")
+                    buildSet {
+                        while (cursor.moveToNext()) add(cursor.getString(nameColumn))
+                    }
+                }
+                if ("sourceUri" in uploadColumns || "uploadUrl" in uploadColumns) {
+                    db.execSQL(
+                        "CREATE TABLE `upload_jobs_v3` (" +
+                            "`id` TEXT NOT NULL, " +
+                            "`source` TEXT NOT NULL, " +
+                            "`stagedFilePath` TEXT, " +
+                            "`mediaKey` TEXT, " +
+                            "`mediaHash` TEXT, " +
+                            "`fileName` TEXT NOT NULL, " +
+                            "`mimeType` TEXT, " +
+                            "`destination` TEXT NOT NULL, " +
+                            "`directoryId` TEXT, " +
+                            "`albumId` TEXT, " +
+                            "`phase` TEXT NOT NULL, " +
+                            "`idempotencyKey` TEXT, " +
+                            "`sessionId` TEXT, " +
+                            "`partSize` INTEGER NOT NULL, " +
+                            "`preparedFileId` TEXT, " +
+                            "`bytesTotal` INTEGER NOT NULL, " +
+                            "`bytesSent` INTEGER NOT NULL, " +
+                            "`errorMessage` TEXT, " +
+                            "`createdAtMillis` INTEGER NOT NULL, " +
+                            "`completedAtMillis` INTEGER, " +
+                            "PRIMARY KEY(`id`))",
+                    )
+                    db.execSQL(
+                        "INSERT INTO `upload_jobs_v3` (" +
+                            "`id`, `source`, `stagedFilePath`, `mediaKey`, `mediaHash`, `fileName`, `mimeType`, " +
+                            "`destination`, `directoryId`, `albumId`, `phase`, `idempotencyKey`, `sessionId`, " +
+                            "`partSize`, `preparedFileId`, `bytesTotal`, `bytesSent`, `errorMessage`, " +
+                            "`createdAtMillis`, `completedAtMillis`) " +
+                            "SELECT `id`, `source`, `stagedFilePath`, `mediaKey`, `mediaHash`, `fileName`, `mimeType`, " +
+                            "`destination`, `directoryId`, `albumId`, `phase`, `idempotencyKey`, `sessionId`, " +
+                            "`partSize`, `preparedFileId`, `bytesTotal`, `bytesSent`, `errorMessage`, " +
+                            "`createdAtMillis`, `completedAtMillis` FROM `upload_jobs`",
+                    )
+                    db.execSQL("DROP TABLE `upload_jobs`")
+                    db.execSQL("ALTER TABLE `upload_jobs_v3` RENAME TO `upload_jobs`")
+                }
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS `file_cache_entries` (" +
                         "`key` TEXT NOT NULL, " +
@@ -59,13 +105,15 @@ abstract class BarkCloudDatabase : RoomDatabase() {
             }
         }
 
-        fun get(context: Context): BarkCloudDatabase = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(
+        internal fun builder(context: Context, databaseName: String) = Room.databaseBuilder(
                 context.applicationContext,
                 BarkCloudDatabase::class.java,
-                "barkcloud-local.db",
+                databaseName,
             )
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+
+        fun get(context: Context): BarkCloudDatabase = instance ?: synchronized(this) {
+            instance ?: builder(context, "barkcloud-local.db")
                 .build()
                 .also { instance = it }
         }

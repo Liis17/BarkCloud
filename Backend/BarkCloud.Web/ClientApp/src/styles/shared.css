@@ -365,7 +365,7 @@ img.avatar { object-fit: cover; }
 /* ============ MAIN ============ */
 .main {
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto 1fr;
   overflow: hidden;
   background: var(--md-surface);
 }
@@ -602,23 +602,6 @@ input[type=checkbox]:disabled { opacity: .38; cursor: default; }
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
 }
-
-/* ============ FOOTER ============ */
-.footbar {
-  padding: 10px 28px;
-  display: flex; justify-content: space-between; align-items: center;
-  background: var(--md-surface-container-low);
-  font-size: 12px;
-  color: var(--md-on-surface-variant);
-}
-.footbar .left, .footbar .right { display: flex; gap: 18px; align-items: center; }
-.footbar .pulse { display: flex; align-items: center; gap: 8px; font-weight: 500; }
-.footbar .pulse .dot {
-  width: 8px; height: 8px; border-radius: 50%;
-  background: var(--md-success);
-}
-.footbar a { color: var(--md-on-surface-variant); text-decoration: none; transition: color var(--d-short); font-weight: 500; }
-.footbar a:hover { color: var(--md-primary); }
 
 /* ============ CONTENT ============ */
 .content {
@@ -967,6 +950,14 @@ input[type=checkbox]:disabled { opacity: .38; cursor: default; }
 .video-player-bar .icon-btn.active { background: rgba(255,255,255,.24); color: #fff; }
 .video-player-bar .media-time { color: rgba(255,255,255,.85); }
 .video-player-bar .m3-slider { --active: #fff; --inactive: rgba(255,255,255,.3); }
+/* «Продолжить с …» над контролами */
+.video-resume { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
+.video-resume-continue {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px 0 10px;
+  border: 0; border-radius: 999px; background: rgba(255,255,255,.92); color: #111;
+  font: inherit; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.video-resume-continue:hover { background: #fff; }
 /* Узкий плеер (вертикальное видео): таймлайн — отдельной строкой на всю ширину, громкость скрыта (остаётся mute) */
 @container (max-width: 520px) {
   .media-controls { flex-wrap: wrap; row-gap: 0; }
@@ -1143,6 +1134,22 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   font-size: 16px;
   font-weight: 500;
   color: var(--md-on-surface);
+}
+.upload-storage-warning {
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.upload-storage-warning ul { margin: 0; padding-left: 18px; }
+.upload-popup-empty {
+  padding: 20px 16px;
+  color: var(--md-on-surface-variant);
+  font-size: 13px;
+  text-align: center;
 }
 .icon-btn.sm {
   width: 32px; height: 32px;
@@ -1475,6 +1482,14 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   font-weight: 500;
   display: inline-flex; align-items: center; gap: 4px;
 }
+.df-dup-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.df-entry-path {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  font-size: 12px; color: var(--md-on-surface-variant);
+}
+.df-entry-path svg { flex-shrink: 0; }
+.df-entry-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.df-entry-path .more { flex-shrink: 0; overflow: visible; }
 .df-dup-list {
   overflow: hidden;
   border-radius: var(--r-md);
@@ -1621,6 +1636,7 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
 .album-pick-row .cnt { color: var(--md-on-surface-variant); font-size: 12px; }
 /* Список папок в модалке перемещения: скруглены только верх первой и низ последней строки */
 .move-folder-list .album-pick-row { border-radius: 0; }
+.move-folder-list .move-folder-icon { width: 28px; height: 28px; border-radius: var(--r-sm); }
 .move-folder-list li:first-child .album-pick-row { border-radius: var(--r-md) var(--r-md) 0 0; }
 .move-folder-list li:last-child .album-pick-row { border-radius: 0 0 var(--r-md) var(--r-md); }
 .move-folder-list li:only-child .album-pick-row { border-radius: var(--r-md); }
@@ -1658,6 +1674,23 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
   border-radius: var(--r-full); background: rgba(0,0,0,.55); color: #fff;
   font-size: 11px; font-weight: 500;
   display: flex; align-items: center; justify-content: center;
+}
+
+/* Скелетон в свойствах файла: блоки, которые появятся после загрузки */
+.skel {
+  display: block; position: relative; overflow: hidden;
+  max-width: 100%; border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--md-on-surface) 9%, transparent);
+}
+.skel::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--md-on-surface) 8%, transparent), transparent);
+  transform: translateX(-100%);
+  animation: df-skeleton-shimmer 1.4s ease-in-out infinite;
+}
+.prop-grid .skel { align-self: center; }
+@media (prefers-reduced-motion: reduce) {
+  .skel::after { animation: none; }
 }
 
 /* ───────── Карта в свойствах файла ───────── */

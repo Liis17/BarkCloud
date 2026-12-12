@@ -50,6 +50,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 - `ListUserImages` помечен deprecated.
 - Действие удаления из галереи — `DeleteUserMedia(file_id)`; API принимает ID блоба, а не ID записи папки.
 - `placeholder.colors` и `placeholder.aspect_ratio` можно передать карточке до декодирования превью — [[Backend/ImagePlaceholders]].
+- `UploadFileInfo.video_meta` (длительность, кодеки, битрейт, HDR) заполняется для видео в `ListUserMedia`, полном (не compact) `ListDirectoryDetailed`, `ListAlbumItems` и `ListDynamicFolderItems`, если метаданные уже извлечены; остальные листинги его не передают.
 
 ### Облачные папки и альбомы
 
@@ -58,6 +59,8 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 - Для массового переноса используйте `MoveFileEntries` (до 100 записей в одну папку, результат по каждой записи); для полного обхода большой папки — `ListDirectoryDetailed` с `compact=true`.
 - `AttachFile` вызывайте только после статуса `READY`. Параметр `route_by_media_kind=true` позволяет серверу выбрать системную папку по типу файла.
 - Фото и видео добавляются в альбомы через `AlbumApi.AddItemsToAlbum`; страница альбома использует `ListAlbums` и `ListAlbumItems`. Курсор альбомов — пара `(cursor_updated_at, cursor_album_id)`, элементов — `(cursor_added_at, cursor_file_id)`.
+
+Публичные ссылки (`CreateShare`, `CreateFolderShare`, `CreateAlbumShare`, `MusicApi.CreatePlaylistShare`) принимают необязательный `expires_at` — момент в будущем, иначе `ShareExpiryInvalidException`; без него ссылка бессрочная. `*ShareInfo.expires_at` возвращает срок, пустой — бессрочно. У папки, альбома и плейлиста ссылка одна на объект: повторное создание меняет срок активной ссылки только при `replace_expiry=true`, а истёкшую заменяет новой ссылкой с новым токеном и сброшенным счётчиком. Истёкшую ссылку `Resolve*` возвращает как `found=false`, как и отозванную.
 
 `CloudApi.GetDirectoryProperties(directory_id)` возвращает свойства папки, рекурсивные счётчики живых файлов и вложенных папок, суммарный размер и собственные/effective-настройки видимости. `CloudApi.SetDirectoryVisibility` сохраняет `inherit`, `hide_from_gallery` и `hide_from_search`; для верхнеуровневой папки сервер рассчитывает `inherit` по её собственным флагам. Скрытие из галереи не убирает файл из папок, альбомов и плейлистов.
 
@@ -69,7 +72,9 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 
 Личный каталог доступен через `SearchApi.ListUserTags(Empty)` → `UserTagList.items[{id,name,color}]`, `SaveUserTag({id?,name,color})` → `UserTagData` и `DeleteUserTag({id})` → `Empty`. Пустой id создаёт тег, цвет задаётся как `#RRGGBB`, имя — 1–50 символов. Дубликаты после нормализации запрещены (`AlreadyExists`); чужой id недоступен (`NotFound`). Переименование меняет назначения на файлах владельца, удаление снимает их. `ReplaceFileSearchMetadata` по-прежнему принимает строки (до 20 тегов); новые имена автоматически добавляются в каталог, поэтому старые клиенты совместимы. Цвет не влияет на поиск. Подробности хранения — [[Backend/Files#Поиск]].
 
-`SearchApi.Search` возвращает секции с рангом, сходством и курсором, рассчитанными PostgreSQL. `match_field` называет поле, определившее совпадение (`name`, `alias`, `tag`, `title`, `artist`, `album`, `documentTitle`, `documentAuthor`, `documentSubject` или `description`); `match_value` содержит отображаемое исходное значение. У системных и пользовательских умных папок, папок и shared-объектов поле называется `name`. Для алиаса и тега `match_value` сохраняет исходный регистр и пробелы.
+`GetSearchFilterOptions(Empty)` возвращает личные теги с `file_count` — количеством различных готовых оригиналов, видимых владельцу в обычном поиске; сортировка: популярность, нормализованное имя, UUID, нулевые значения в конце. `ReplaceFileSearchMetadataRequest.rating` — additive optional `int32`: отсутствие сохраняет текущий рейтинг, `0` сбрасывает, `1..5` задаёт личную оценку владельца оригинала. `FileSearchMetadata.rating` возвращает `0`, если оценки нет. В `SearchRequest` можно передать до 20 уникальных `tag_ids` и optional рейтинг только `1..5`; все выбранные условия и текст соединяются через AND. Неизвестный или чужой UUID даёт пустую выборку без раскрытия каталога. При активных фильтрах используйте только секции photos, videos, files и tracks; пустой запрос поддерживается. `SearchResponse.filters_applied` позволяет Web проверить, что сервер применил новые условия.
+
+`SearchApi.Search` возвращает секции с рангом, сходством и курсором, рассчитанными PostgreSQL. `match_field` называет поле, определившее совпадение (`name`, `alias`, `tag`, `title`, `artist`, `album`, `documentTitle`, `documentAuthor`, `documentSubject` или `description`); `match_value` содержит отображаемое исходное значение. У системных и пользовательских динамических папок, папок и shared-объектов поле называется `name`. Для алиаса и тега `match_value` сохраняет исходный регистр и пробелы.
 
 Поиск учитывает длинный текст целиком: например, короткое значение поля `report` может совпасть с запросом `quarterly report finances`. Порог опечаток — `word_similarity >= 0.45`, и триграммы используются только при длине нормализованного запроса от четырёх символов. Страницы без курсора сначала ищут точное совпадение, префикс и подстроку; нечёткий поиск включается только если ни одна из них не нашла результата. Страница с курсором продолжает режим по его рангу: 2 и выше — строгий поиск, 1 и ниже — нечёткий. Запрос нормализуется в NFKC, lowercase и схлопывается по пробелам; алиасы и теги сравниваются с сохранённой нормализованной формой, а имена и метаданные — в исходной форме средствами PostgreSQL. Поэтому визуально эквивалентные Unicode-строки в сырых именах могут вести себя по правилам `lower`/`ILIKE`/`pg_trgm`.
 
@@ -81,4 +86,4 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 
 - `CheckFileHash` и `CheckFileHashes` — read-only проверки SHA-256 для UX дубликатов; ответ включает `exists` и `existing_locations`. `CheckFileHashes` дополнительно отдаёт `file_ids` по каждому хешу (пригодные ID владельца); клиент выбирает наименьший, а при `exists=true` без ID действие по хешу не выполняет. Совпадающее содержимое не объединяет блобы, и отдельная загрузка создаст отдельный файл.
 - `FileNotReadyException` означает, что обработка ещё не завершена; повторите чтение состояния сессии. `FileAlreadyAttachedException` означает, что у владельца уже есть живая запись этого файла в дереве.
-- Обновление критериев и получение содержимого умных папок описаны в [[Backend/DynamicFolders]].
+- Обновление критериев и получение содержимого динамических папок описаны в [[Backend/DynamicFolders]].

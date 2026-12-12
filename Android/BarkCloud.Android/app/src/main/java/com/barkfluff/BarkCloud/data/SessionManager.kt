@@ -6,6 +6,7 @@ import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadQueueStore
+import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
 import com.barkfluff.BarkCloud.data.persistence.BarkCloudDatabase
 import com.barkfluff.BarkCloud.data.vault.VaultStore
 import com.barkfluff.BarkCloud.grpc.GrpcManager
@@ -25,6 +26,7 @@ class SessionManager(
     private val fileCache: FileCacheService,
     private val uploadQueue: UploadQueueStore,
     private val vaultStore: VaultStore,
+    private val searchHistoryStore: SearchHistoryStore,
 ) {
 
     suspend fun signOut() {
@@ -36,6 +38,7 @@ class SessionManager(
         globalParam.clearSession()
         WidgetRefresh.clearAll(appContext)
         runBlocking {
+            searchHistoryStore.clearAll()
             cancelUploadWorkBeforeQueueClear(
                 cancelDiscovery = { AutoUploadScheduler.disableAndAwait(appContext) },
                 cancelUploads = { UploadScheduler.cancelAndAwait(appContext) },

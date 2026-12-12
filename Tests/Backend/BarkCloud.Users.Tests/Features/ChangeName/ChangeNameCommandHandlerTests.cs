@@ -27,7 +27,8 @@ public class ChangeNameCommandHandlerTests
         UserContextFactory.Create(userId),
         _usersStorage.Object,
         _queueSender.Object,
-        NullLogger<ChangeNameCommandHandler>.Instance);
+        NullLogger<ChangeNameCommandHandler>.Instance,
+        UsersContextFactory.Create());
 
     [Fact]
     public async Task Handle_UpdatesNameAndPublishesEvent()

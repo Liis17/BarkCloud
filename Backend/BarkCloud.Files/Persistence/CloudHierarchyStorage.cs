@@ -586,6 +586,45 @@ public class CloudHierarchyStorage : ICloudHierarchyStorage
             .ToListAsync(cancellationToken);
     }
 
+    public async Task<Dictionary<Guid, string>> GetDirectoryPaths(long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default)
+    {
+        var known = new Dictionary<Guid, (Guid? ParentId, string Name)>();
+        var pending = directoryIds.Where(id => id != RootDirectoryId).Distinct().ToList();
+        // Один запрос на уровень дерева: загруженные папки дают следующий набор ещё неизвестных родителей.
+        while (pending.Count > 0)
+        {
+            var batch = pending;
+            var loaded = await _context.CloudDirectories
+                .AsNoTracking()
+                .Where(d => d.OwnerId == ownerId && batch.Contains(d.Id))
+                .Select(d => new { d.Id, d.ParentId, d.Name })
+                .ToListAsync(cancellationToken);
+            foreach (var d in loaded)
+                known[d.Id] = (d.ParentId, d.Name);
+            pending = loaded
+                .Where(d => d.ParentId.HasValue && !known.ContainsKey(d.ParentId.Value))
+                .Select(d => d.ParentId!.Value)
+                .Distinct()
+                .ToList();
+        }
+
+        var result = new Dictionary<Guid, string>();
+        foreach (var id in directoryIds.Distinct())
+        {
+            var names = new List<string>();
+            var visited = new HashSet<Guid>();
+            Guid? cursor = id == RootDirectoryId ? null : id;
+            while (cursor.HasValue && visited.Add(cursor.Value) && known.TryGetValue(cursor.Value, out var dir))
+            {
+                names.Add(dir.Name);
+                cursor = dir.ParentId;
+            }
+            names.Reverse();
+            result[id] = "/" + string.Join('/', names);
+        }
+        return result;
+    }
+
     /// <summary>
     /// Все записи владельца (включая корзину) для набора файлов — для устаревшего листинга изображений.
     /// </summary>

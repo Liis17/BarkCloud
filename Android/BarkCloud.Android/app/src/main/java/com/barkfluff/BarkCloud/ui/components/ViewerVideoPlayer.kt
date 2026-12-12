@@ -89,6 +89,10 @@ internal class ExoVideoPlaybackEngine(
             onEvent(VideoEngineEvent.Playing(isPlaying))
         }
 
+        override fun onRenderedFirstFrame() {
+            onEvent(VideoEngineEvent.FirstFrame)
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             onEvent(VideoEngineEvent.Failed(classify(error)))
         }
@@ -121,7 +125,11 @@ internal class ExoVideoPlaybackEngine(
             /* handleAudioFocus = */ true,
         )
         .build()
-        .also { it.addListener(listener) }
+        .also {
+            // Видео в просмотрщике играет по кругу.
+            it.repeatMode = Player.REPEAT_MODE_ONE
+            it.addListener(listener)
+        }
 
     override val positionMs: Long get() = if (released) 0L else player.currentPosition
     override val durationMs: Long get() = if (released) 0L else player.duration.takeIf { it > 0L } ?: 0L
@@ -129,6 +137,10 @@ internal class ExoVideoPlaybackEngine(
 
     fun attach(view: TextureView) {
         if (!released) player.setVideoTextureView(view)
+    }
+
+    fun detach(view: TextureView) {
+        if (!released) player.clearVideoTextureView(view)
     }
 
     override fun load(source: PlaybackSource, startPositionMs: Long, playWhenReady: Boolean) {
@@ -232,7 +244,8 @@ internal fun ViewerVideoPlayer(
     controlsBottomPadding: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val state by controller.state.collectAsStateWithLifecycle()
+    val playback by controller.state.collectAsStateWithLifecycle()
+    val state = playback.takeIf { it.itemId == itemId } ?: VideoPlaybackState()
     var seek by remember { mutableStateOf(VideoSeekState()) }
     var durationMs by remember { mutableLongStateOf(0L) }
 
@@ -261,8 +274,17 @@ internal fun ViewerVideoPlayer(
         }
         AndroidView(
             modifier = Modifier.size(width.dp, height.dp).align(Alignment.Center),
-            factory = { context -> TextureView(context).also { engine.attach(it) } },
-            update = { view -> view.keepScreenOn = state.playing },
+            factory = { context ->
+                TextureView(context).apply {
+                    alpha = 0f
+                    engine.attach(this)
+                }
+            },
+            update = { view ->
+                view.alpha = if (state.firstFrameRendered) 1f else 0f
+                view.keepScreenOn = state.playing
+            },
+            onRelease = engine::detach,
         )
 
         when (state.status) {
