@@ -27,6 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -50,6 +54,23 @@ import kotlinx.coroutines.CompletableDeferred
 
 class GalleryLayoutUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun calendarOnlyAllowsLoadedDaysAndJumpsToHeading() {
+        val day = java.time.LocalDate.of(2026, 12, 12).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        var jumped = -1
+        compose.setContent {
+            GalleryCalendar(mapOf(day to 0, day - 86400000L to 7), 0, onDismiss = {}) { jumped = it }
+        }
+        compose.onNodeWithText("Готово").assertIsNotEnabled()
+        fun date(label: String) = compose.onNode(
+            hasText(label, substring = true) or hasContentDescription(label, substring = true),
+        )
+        date("10 декабря").assertIsNotEnabled()
+        date("11 декабря").assertIsEnabled().performClick()
+        compose.onNodeWithText("Готово").performClick()
+        compose.runOnIdle { assertEquals(7, jumped) }
+    }
 
     @Test
     fun pinchChangesColumnsAndIsIgnoredDuringSelection() {
@@ -256,8 +277,7 @@ class GalleryLayoutUiTest {
                 GalleryHeader(
                     modifier = Modifier.align(Alignment.TopCenter),
                     height = 64.dp,
-                    avatarUrl = null,
-                    onAccount = {},
+                    account = {},
                     selecting = true,
                     selectedCount = 2,
                     onClearSelection = { closeClicked.set(true) },

@@ -16,6 +16,30 @@ import org.junit.runner.RunWith
 class SettingsProfileUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun accountIsAvailableOnAllRootsAndOpensSettings() {
+        compose.setContent {
+            BarkCloudTheme {
+                NoticeHost { MainScreen(onSignOut = {}) }
+            }
+        }
+        val account = compose.onNodeWithContentDescription("Меню аккаунта")
+        account.assertIsDisplayed()
+        listOf("Подборки", "Файлы", "Поиск").forEach { title ->
+            compose.onNode(hasText(title) and hasClickAction()).performClick()
+            account.assertIsDisplayed()
+            if (title == "Подборки") {
+                compose.onNodeWithText("Люди").assertIsDisplayed().assertIsNotEnabled()
+                compose.onNodeWithText("Устройство").assertIsDisplayed()
+            }
+        }
+        account.performClick()
+        compose.onNodeWithText("Настройки").performScrollTo().performClick()
+        compose.onNodeWithText("Загрузки").performScrollTo().performClick()
+        listOf("Только Wi‑Fi", "Wi‑Fi и мобильная сеть", "Отключено").forEach {
+            compose.onNodeWithText(it).assert(isSelectable()).assertHasClickAction()
+        }
+    }
+
     @Test fun settingsGroupsAreReachableAndAvatarBelongsToProfile() {
         compose.setContent {
             BarkCloudTheme {

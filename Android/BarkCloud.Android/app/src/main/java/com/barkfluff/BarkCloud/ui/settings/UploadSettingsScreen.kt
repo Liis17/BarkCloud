@@ -9,7 +9,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -70,16 +79,18 @@ fun UploadSettingsScreen(onNavigateUp: () -> Unit) {
         },
     ) { padding ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp),
+            modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(stringResource(R.string.upload_auto_title))
-                    Text(stringResource(R.string.upload_auto_manual_note))
-                    PolicyChip(stringResource(R.string.upload_policy_wifi), AutoUploadNetworkPolicy.WIFI_ONLY, selected, ::select)
-                    PolicyChip(stringResource(R.string.upload_policy_any), AutoUploadNetworkPolicy.ANY_NETWORK, selected, ::select)
-                    PolicyChip(stringResource(R.string.upload_policy_off), AutoUploadNetworkPolicy.OFF, selected, ::select)
+                    Text(stringResource(R.string.upload_auto_title), style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.upload_auto_manual_note), style = MaterialTheme.typography.bodyMedium)
+                    Column(Modifier.selectableGroup()) {
+                        PolicyOption(stringResource(R.string.upload_policy_wifi), AutoUploadNetworkPolicy.WIFI_ONLY, selected, ::select)
+                        PolicyOption(stringResource(R.string.upload_policy_any), AutoUploadNetworkPolicy.ANY_NETWORK, selected, ::select)
+                        PolicyOption(stringResource(R.string.upload_policy_off), AutoUploadNetworkPolicy.OFF, selected, ::select)
+                    }
                 }
             }
         }
@@ -87,11 +98,20 @@ fun UploadSettingsScreen(onNavigateUp: () -> Unit) {
 }
 
 @Composable
-private fun PolicyChip(
+private fun PolicyOption(
     title: String,
     policy: AutoUploadNetworkPolicy,
     selected: AutoUploadNetworkPolicy,
     onSelect: (AutoUploadNetworkPolicy) -> Unit,
 ) {
-    FilterChip(selected = policy == selected, onClick = { onSelect(policy) }, label = { Text(title) })
+    val checked = policy == selected
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .selectable(checked, role = Role.RadioButton) { if (!checked) onSelect(policy) },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        RadioButton(selected = checked, onClick = null)
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+    }
 }

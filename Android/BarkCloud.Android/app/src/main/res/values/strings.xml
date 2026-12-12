@@ -468,7 +468,6 @@
     <string name="files_sort_date_asc">Дата ↑</string>
     <string name="files_sort_date_desc">Дата ↓</string>
     <string name="tab_search">Поиск</string>
-    <string name="main_menu">Меню</string>
     <string name="common_load_more">Показать ещё</string>
     <string name="common_refresh">Обновить</string>
     <string name="search_hint">Имена файлов, теги, описания</string>
@@ -510,6 +509,7 @@
     <string name="viewer_info_save">Сохранить</string>
     <string name="viewer_info_saving">Сохраняем…</string>
     <string name="viewer_info_save_error">Не удалось сохранить: %1$s</string>
+    <string name="collections_people">Люди</string>
     <string name="collections_device">Устройство</string>
     <string name="collections_cloud_albums">Альбомы в облаке</string>
     <string name="device_folders_empty">Нет папок с фото или видео</string>

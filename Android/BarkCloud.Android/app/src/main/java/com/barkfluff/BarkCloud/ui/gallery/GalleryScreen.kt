@@ -14,7 +14,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,7 +40,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
@@ -51,7 +49,6 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -96,10 +93,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import barkcloud.users.UsersApiOuterClass.User
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
-import com.barkfluff.BarkCloud.net.FileTransferService
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
@@ -117,7 +112,6 @@ import com.barkfluff.BarkCloud.ui.components.RefreshContentSurface
 import com.barkfluff.BarkCloud.ui.components.RefreshIndicator
 import com.barkfluff.BarkCloud.ui.components.contentSurfaceTopPx
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
-import com.barkfluff.BarkCloud.ui.components.RemoteImage
 import com.barkfluff.BarkCloud.ui.components.mediaDateSections
 import com.barkfluff.BarkCloud.ui.media.MediaCell
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
@@ -129,15 +123,18 @@ import com.barkfluff.BarkCloud.ui.selection.viewportBounds
 import com.barkfluff.BarkCloud.ui.selection.visibleCells
 import com.barkfluff.BarkCloud.ui.media.MediaGridViewModel
 import com.barkfluff.BarkCloud.ui.theme.BarkMotion
-import com.barkfluff.BarkCloud.ui.upload.UploadQueueUiState
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material3.ModalBottomSheet
-import java.text.DateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -172,19 +169,10 @@ internal val pendingPhotoDeleteSaver = listSaver<PendingPhotoDelete?, Any>(
     },
 )
 
-private enum class AccountMenuDestination {
-    SETTINGS,
-    UPLOADS,
-    CLEANUP,
-}
-
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun GalleryScreen(
-    uploadState: UploadQueueUiState,
-    onOpenSettings: () -> Unit,
-    onOpenUploads: () -> Unit,
-    onOpenCleanup: () -> Unit,
+    account: @Composable () -> Unit,
     onSelectingChange: (Boolean) -> Unit = {},
     viewModel: GalleryViewModel = viewModel(factory = GalleryViewModel.factory()),
     statusBarInsetConsumed: Boolean = false,
@@ -215,11 +203,6 @@ fun GalleryScreen(
         mutableStateOf<PendingPhotoDelete?>(null)
     }
     var datesOpen by remember { mutableStateOf(false) }
-    var accountDialogOpen by remember { mutableStateOf(false) }
-    var pendingNavigation by remember { mutableStateOf<AccountMenuDestination?>(null) }
-    var profile by remember { mutableStateOf<User?>(null) }
-    var storageInfo by remember { mutableStateOf<FileTransferService.StorageInfo?>(null) }
-    var storageLoading by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var refreshQueued by remember { mutableStateOf(false) }
     var dragSelecting by remember { mutableStateOf(false) }
@@ -358,32 +341,6 @@ fun GalleryScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        runCatching { app.userRepository.getUser() }.onSuccess { profile = it }
-    }
-    LaunchedEffect(accountDialogOpen) {
-        if (accountDialogOpen) {
-            viewModel.refreshAutoUploadPolicy()
-            storageLoading = true
-            storageInfo = null
-            runCatching { app.fileTransfer.storageInfo() }.onSuccess {
-                storageInfo = it
-            }
-            storageLoading = false
-        }
-    }
-    LaunchedEffect(accountDialogOpen, pendingNavigation) {
-        if (!accountDialogOpen && pendingNavigation != null) {
-            val destination = pendingNavigation
-            pendingNavigation = null
-            when (destination) {
-                AccountMenuDestination.SETTINGS -> onOpenSettings()
-                AccountMenuDestination.UPLOADS -> onOpenUploads()
-                AccountMenuDestination.CLEANUP -> onOpenCleanup()
-                null -> Unit
-            }
-        }
-    }
     LaunchedEffect(isOnline) {
         if (isOnline) {
             photos.reload()
@@ -480,10 +437,6 @@ fun GalleryScreen(
     // Во время выделения нижние вкладки скрываются, их место занимает панель действий.
     LaunchedEffect(state.selecting) { onSelectingChange(state.selecting) }
 
-    val profileName = profile?.let { listOf(it.firstName, it.lastName).filter(String::isNotBlank).joinToString(" ") }
-        ?.takeIf { it.isNotBlank() }
-        ?: profile?.username
-    val avatarUrl = profile?.let { it.profilePicture.ifEmpty { it.profilePicturePreview }.ifEmpty { null } }
     CloudMediaTransitionLayout(cloudViewer?.id) {
     Box(
         Modifier.fillMaxSize()
@@ -494,10 +447,7 @@ fun GalleryScreen(
         val header: @Composable () -> Unit = {
             GalleryHeader(
                 height = headerHeight,
-                avatarUrl = avatarUrl,
-                uploadActive = uploadState.isActive,
-                uploadProgress = uploadState.progress,
-                onAccount = { accountDialogOpen = true },
+                account = account,
                 onDates = if (dateSections.size > 1) ({ datesOpen = true }) else null,
                 selecting = state.selecting,
                 selectedCount = state.selected.size,
@@ -789,41 +739,22 @@ fun GalleryScreen(
     }
 
     if (datesOpen) {
-        val formatter = remember { DateFormat.getDateInstance(DateFormat.LONG) }
         val headings = remember(dateSections) {
-            dateSections.runningFold(0) { index, section -> index + 1 + section.items.size }
-        }
-        ModalBottomSheet(onDismissRequest = { datesOpen = false }) {
-            Text(stringResource(R.string.gallery_dates), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
-            LazyColumn {
-                items(dateSections.size) { index ->
-                    Text(
-                        formatter.format(Date(dateSections[index].items.first().dateMillis)),
-                        Modifier.fillMaxWidth().clickable {
-                            datesOpen = false
-                            scope.launch { gridState.scrollToItem(headings[index]) }
-                        }.padding(horizontal = 24.dp, vertical = 16.dp),
-                    )
-                }
+            val zone = ZoneId.systemDefault()
+            var index = 0
+            dateSections.associate { section ->
+                // DatePicker кодирует локальный календарный день как полночь UTC.
+                val day = Instant.ofEpochMilli(section.items.first().dateMillis).atZone(zone).toLocalDate()
+                val heading = index
+                index += 1 + section.items.size
+                day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() to heading
             }
         }
+        GalleryCalendar(headings, gridState.firstVisibleItemIndex, onDismiss = { datesOpen = false }) { index ->
+            datesOpen = false
+            scope.launch { gridState.scrollToItem(index) }
+        }
     }
-    if (accountDialogOpen) {
-        GalleryAccountDialog(
-            displayName = profileName,
-            username = profile?.username,
-            avatarUrl = avatarUrl,
-            storageInfo = storageInfo,
-            storageLoading = storageLoading,
-            uploadState = uploadState,
-            reclaimableBytes = state.reclaimableBytes,
-            onOpenUploads = { accountDialogOpen = false; pendingNavigation = AccountMenuDestination.UPLOADS },
-            onFreeDeviceSpace = { accountDialogOpen = false; pendingNavigation = AccountMenuDestination.CLEANUP },
-            onOpenSettings = { accountDialogOpen = false; pendingNavigation = AccountMenuDestination.SETTINGS },
-            onDismiss = { accountDialogOpen = false },
-        )
-    }
-
     CloudMediaViewer(
         assets = cloudAssets,
         selectedAsset = cloudViewer,
@@ -852,10 +783,7 @@ fun GalleryScreen(
 @Composable
 internal fun GalleryHeader(
     height: androidx.compose.ui.unit.Dp,
-    avatarUrl: String?,
-    uploadActive: Boolean = false,
-    uploadProgress: Float = 0f,
-    onAccount: () -> Unit,
+    account: @Composable () -> Unit,
     onDates: (() -> Unit)? = null,
     selecting: Boolean = false,
     selectedCount: Int = 0,
@@ -885,33 +813,7 @@ internal fun GalleryHeader(
                 IconButton(onClick = onClearSelection, enabled = enabled) {
                     Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.common_cancel))
                 }
-            } else Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                if (uploadActive) {
-                    CircularProgressIndicator(
-                        progress = { uploadProgress.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxSize(),
-                        strokeWidth = 3.dp,
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                }
-                Box(
-                Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant)
-                    .combinedClickable(onClick = onAccount),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (avatarUrl != null) {
-                    RemoteImage(
-                        url = avatarUrl,
-                        contentDescription = stringResource(R.string.gallery_account_menu),
-                        normalize = true,
-                        modifier = Modifier.fillMaxSize().clip(CircleShape),
-                    )
-                } else {
-                    Icon(Icons.Outlined.Person, contentDescription = stringResource(R.string.gallery_account_menu))
-                }
-            }
-            }
+            } else account()
         }
     }
 }
@@ -1044,5 +946,36 @@ internal fun Modifier.galleryZoom(
             }
             if (pinching) event.changes.forEach { it.consume() }
         } while (event.changes.any { it.pressed })
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun GalleryCalendar(
+    headings: Map<Long, Int>,
+    visibleIndex: Int,
+    onDismiss: () -> Unit,
+    onJump: (Int) -> Unit,
+) {
+    val available = remember(headings) {
+        object : SelectableDates {
+            override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis in headings
+        }
+    }
+    val picker = rememberDatePickerState(
+        initialDisplayedMonthMillis = headings.entries.lastOrNull { it.value <= visibleIndex }?.key,
+        selectableDates = available,
+    )
+    val index = picker.selectedDateMillis?.let(headings::get)
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(enabled = index != null, onClick = { index?.let(onJump) }) {
+                Text(stringResource(R.string.common_done))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
+    ) {
+        DatePicker(state = picker, title = null, headline = null, showModeToggle = false)
     }
 }
