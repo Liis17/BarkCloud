@@ -196,6 +196,7 @@
     <string name="gallery_cleanup_win_body">Место освобождено. Все фото сохранены в облаке.</string>
     <string name="gallery_device_copies_deleted">Удалено с устройства: %1$d</string>
     <string name="gallery_selection_count">Выбрано: %1$d</string>
+    <string name="gallery_dates">Перейти к дате</string>
     <string name="gallery_account_menu">Меню аккаунта</string>
     <string name="gallery_account_profile_unavailable">Профиль недоступен</string>
     <string name="gallery_account_storage_unavailable">Не удалось получить данные хранилища</string>

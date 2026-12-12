@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -49,6 +50,33 @@ import kotlinx.coroutines.CompletableDeferred
 
 class GalleryLayoutUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun pinchChangesColumnsAndIsIgnoredDuringSelection() {
+        var columns = 3
+        val selecting = mutableStateOf(false)
+        compose.setContent {
+            Box(Modifier.size(300.dp).testTag("zoom").galleryZoom(selecting.value, { columns }) { columns = it })
+        }
+        fun pinch(factor: Float) {
+            compose.onNodeWithTag("zoom").performTouchInput {
+                val delta = Offset(width / 4f, 0f)
+                down(0, center - delta)
+                down(1, center + delta)
+                updatePointerTo(0, center - delta * factor)
+                updatePointerTo(1, center + delta * factor)
+                move()
+                up(1)
+                up(0)
+            }
+        }
+        pinch(0.6f)
+        compose.runOnIdle { assertEquals(4, columns) }
+        pinch(1.5f)
+        compose.runOnIdle { assertEquals(3, columns); selecting.value = true }
+        pinch(0.6f)
+        compose.runOnIdle { assertEquals(3, columns) }
+    }
 
     @Test
     fun roundedSurfaceCollapsesToStatusBarAndTracksPullWhileReachingBottom() {

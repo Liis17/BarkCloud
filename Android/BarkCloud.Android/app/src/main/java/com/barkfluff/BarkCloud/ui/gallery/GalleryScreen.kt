@@ -133,6 +133,11 @@ import com.barkfluff.BarkCloud.ui.upload.UploadQueueUiState
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.outlined.DateRange
+import androidx.compose.material3.ModalBottomSheet
+import java.text.DateFormat
+import java.util.Date
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -209,6 +214,7 @@ fun GalleryScreen(
     var pendingDelete by rememberSaveable(stateSaver = pendingPhotoDeleteSaver) {
         mutableStateOf<PendingPhotoDelete?>(null)
     }
+    var datesOpen by remember { mutableStateOf(false) }
     var accountDialogOpen by remember { mutableStateOf(false) }
     var pendingNavigation by remember { mutableStateOf<AccountMenuDestination?>(null) }
     var profile by remember { mutableStateOf<User?>(null) }
@@ -492,6 +498,7 @@ fun GalleryScreen(
                 uploadActive = uploadState.isActive,
                 uploadProgress = uploadState.progress,
                 onAccount = { accountDialogOpen = true },
+                onDates = if (dateSections.size > 1) ({ datesOpen = true }) else null,
                 selecting = state.selecting,
                 selectedCount = state.selected.size,
                 onClearSelection = viewModel::clearSelection,
@@ -533,26 +540,8 @@ fun GalleryScreen(
             ) {
                 LazyVerticalGrid(
                     columns = if (columnOverride == 0) GridCells.Adaptive(120.dp) else GridCells.Fixed(columnOverride),
-                    modifier = Modifier.fillMaxSize().pointerInput(state.selecting) {
-                        if (state.selecting) return@pointerInput
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            var zoom = 1f
-                            var pinching = false
-                            do {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                if (event.changes.count { it.pressed } >= 2) {
-                                    pinching = true
-                                    zoom *= event.calculateZoom()
-                                    if (zoom > 1.25f || zoom < 0.8f) {
-                                        val current = columnOverride.takeIf { it > 0 } ?: (size.width / 120.dp.roundToPx())
-                                        columnOverride = (current + if (zoom > 1f) -1 else 1).coerceIn(2, 5)
-                                        zoom = 1f
-                                    }
-                                }
-                                if (pinching) event.changes.forEach { it.consume() }
-                            } while (event.changes.any { it.pressed })
-                        }
+                    modifier = Modifier.fillMaxSize().galleryZoom(state.selecting, { columnOverride }) {
+                        columnOverride = it
                     }.dragSelection(dragController) { key ->
                         if (!deletionState.isBusy) {
                             if (state.selecting) {
@@ -799,6 +788,26 @@ fun GalleryScreen(
         )
     }
 
+    if (datesOpen) {
+        val formatter = remember { DateFormat.getDateInstance(DateFormat.LONG) }
+        val headings = remember(dateSections) {
+            dateSections.runningFold(0) { index, section -> index + 1 + section.items.size }
+        }
+        ModalBottomSheet(onDismissRequest = { datesOpen = false }) {
+            Text(stringResource(R.string.gallery_dates), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+            LazyColumn {
+                items(dateSections.size) { index ->
+                    Text(
+                        formatter.format(Date(dateSections[index].items.first().dateMillis)),
+                        Modifier.fillMaxWidth().clickable {
+                            datesOpen = false
+                            scope.launch { gridState.scrollToItem(headings[index]) }
+                        }.padding(horizontal = 24.dp, vertical = 16.dp),
+                    )
+                }
+            }
+        }
+    }
     if (accountDialogOpen) {
         GalleryAccountDialog(
             displayName = profileName,
@@ -847,6 +856,7 @@ internal fun GalleryHeader(
     uploadActive: Boolean = false,
     uploadProgress: Float = 0f,
     onAccount: () -> Unit,
+    onDates: (() -> Unit)? = null,
     selecting: Boolean = false,
     selectedCount: Int = 0,
     onClearSelection: () -> Unit = {},
@@ -861,6 +871,11 @@ internal fun GalleryHeader(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (!selecting && onDates != null) {
+                IconButton(onClick = onDates) {
+                    Icon(Icons.Outlined.DateRange, contentDescription = stringResource(R.string.gallery_dates))
+                }
+            }
             if (selecting) {
                 Text(
                     stringResource(R.string.gallery_selection_count, selectedCount),
@@ -1004,3 +1019,30 @@ private fun GalleryCell(
 
 /** Подтверждаемый план удаления фото устройства и выбранные облачные элементы. */
 private data class DeviceDeleteConfirm(val prepared: PreparedDeviceDelete, val cloudIds: List<String>)
+
+
+internal fun Modifier.galleryZoom(
+    selecting: Boolean,
+    columns: () -> Int,
+    onColumns: (Int) -> Unit,
+): Modifier = this.pointerInput(selecting) {
+    if (selecting) return@pointerInput
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var zoom = 1f
+        var pinching = false
+        do {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.changes.count { it.pressed } >= 2) {
+                pinching = true
+                zoom *= event.calculateZoom()
+                if (zoom > 1.25f || zoom < 0.8f) {
+                    val current = columns().takeIf { it > 0 } ?: (size.width / 120.dp.roundToPx())
+                    onColumns((current + if (zoom > 1f) -1 else 1).coerceIn(2, 5))
+                    zoom = 1f
+                }
+            }
+            if (pinching) event.changes.forEach { it.consume() }
+        } while (event.changes.any { it.pressed })
+    }
+}
