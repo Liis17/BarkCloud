@@ -6,6 +6,9 @@ import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -50,18 +53,33 @@ class DeviceCleanupTest {
     }
 
     @Test fun waveAnimationFinishesWithoutDeletingFiles() {
-        val running = androidx.compose.runtime.mutableStateOf(false)
         var finished = false
+        val drawn = mutableSetOf<Int>()
+        val previews = object : AbstractList<ImageBitmap>() {
+            private val tile = ImageBitmap(32, 32)
+            override val size = 100
+            override fun get(index: Int): ImageBitmap {
+                drawn.add(index)
+                return tile
+            }
+        }
         compose.mainClock.autoAdvance = false
         compose.setContent {
             BarkCloudTheme {
                 val elapsed = remember { Animatable(0f) }
-                CleanupWaveGrid((1L..9L).map { media(it, 100) }, running.value, elapsed, { finished = true })
+                CleanupWaveGrid(previews, elapsed, { finished = true }, Modifier.fillMaxSize())
             }
         }
         compose.waitForIdle()
-        compose.runOnIdle { running.value = true }
-        compose.mainClock.advanceTimeBy(2000)
+        repeat(26) {
+            compose.mainClock.advanceTimeBy(96)
+            compose.waitForIdle()
+        }
+        compose.runOnIdle {
+            assertTrue(!finished)
+            assertEquals(previews.indices.toSet(), drawn)
+        }
+        compose.mainClock.advanceTimeBy(500)
         compose.waitUntil(5000) { finished }
     }
 
