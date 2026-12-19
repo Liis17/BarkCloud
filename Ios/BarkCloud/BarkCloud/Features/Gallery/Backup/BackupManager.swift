@@ -141,8 +141,8 @@ final class BackupManager {
     func resumeOnForeground() async {
         guard autoUploadEnabled else { return }
         startUploadLoop()
-        let hasActiveBackup = await UploadQueueStore.shared.activeJobs().contains { $0.source == .backup }
-        if !hasActiveBackup {
+        // A failed App Group read is not proof that no uploads are running.
+        if let active = try? await UploadQueueStore.shared.activeBackupCount(), active == 0 {
             var keep = confirmedInCloudIDs
             keep.formUnion(pendingUpload.map(\.localIdentifier))
             if let currentAsset { keep.insert(currentAsset.localIdentifier) }
@@ -312,8 +312,8 @@ final class BackupManager {
                 break
             }
             // Не подавать новые job'ы, пока их слишком много в run-state.
-            let active = await UploadQueueStore.shared.activeJobs().filter { $0.source == .backup }.count
-            if active >= inFlightLimit {
+            guard let active = try? await UploadQueueStore.shared.activeBackupCount(),
+                  active < inFlightLimit else {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }

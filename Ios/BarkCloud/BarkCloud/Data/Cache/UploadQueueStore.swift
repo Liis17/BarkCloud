@@ -23,6 +23,10 @@ actor UploadQueueStore {
         }
     }
 
+    init(container: ModelContainer) {
+        self.container = container
+    }
+
     @discardableResult
     func createV2(
         id: String = UUID().uuidString,
@@ -176,11 +180,32 @@ actor UploadQueueStore {
 
     func activeJobs() -> [UploadJobSnapshot] {
         let context = ModelContext(container)
-        let states = Set(UploadJobState.allCases.filter { $0.isActive }.map(\.rawValue))
-        let descriptor = FetchDescriptor<UploadJob>(sortBy: [SortDescriptor(\.createdAt, order: .forward)])
-        return ((try? context.fetch(descriptor)) ?? [])
-            .map(UploadJobSnapshot.init)
-            .filter { states.contains($0.state.rawValue) }
+        var descriptor = activeDescriptor(backupOnly: false)
+        descriptor.sortBy = [SortDescriptor(\.createdAt, order: .forward)]
+        return ((try? context.fetch(descriptor)) ?? []).map(UploadJobSnapshot.init)
+    }
+
+    /// Keep this a store query: the Share Extension writes to the same database.
+    func activeBackupCount() throws -> Int {
+        try ModelContext(container).fetchCount(activeDescriptor(backupOnly: true))
+    }
+
+    private func activeDescriptor(backupOnly: Bool) -> FetchDescriptor<UploadJob> {
+        let completed = UploadJobState.completed.rawValue
+        let failed = UploadJobState.failed.rawValue
+        let cancelled = UploadJobState.cancelled.rawValue
+        let backup = UploadJobSource.backup.rawValue
+        // Unknown raw states decode as pending, not terminal. Unknown sources
+        // decode as manual and must never consume a backup slot.
+        if backupOnly {
+            return FetchDescriptor(predicate: #Predicate<UploadJob> { job in
+                job.sourceKind == backup && job.stateRaw != completed
+                    && job.stateRaw != failed && job.stateRaw != cancelled
+            })
+        }
+        return FetchDescriptor(predicate: #Predicate<UploadJob> { job in
+            job.stateRaw != completed && job.stateRaw != failed && job.stateRaw != cancelled
+        })
     }
 
     func recentJobs(since: Date) -> [UploadJobSnapshot] {
@@ -228,13 +253,5 @@ actor UploadQueueStore {
         var descriptor = FetchDescriptor<UploadJob>(predicate: #Predicate { $0.id == id })
         descriptor.fetchLimit = 1
         return try? context.fetch(descriptor).first
-    }
-}
-
-private extension UploadJobState {
-    static var allCases: [UploadJobState] {
-        [.pending, .preparing, .running, .hashing, .creatingSession, .uploading,
-         .completing, .processing, .attaching, .uploadedNotAttached, .completed,
-         .failed, .cancelled]
     }
 }
