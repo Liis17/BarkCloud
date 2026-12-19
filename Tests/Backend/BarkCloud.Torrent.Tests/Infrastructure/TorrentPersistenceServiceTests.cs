@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Reflection;
 
 using BarkCloud.Proto.Torrent;
@@ -17,6 +18,88 @@ namespace BarkCloud.Torrent.Tests.Infrastructure;
 
 public class TorrentPersistenceServiceTests
 {
+    [Fact]
+    public async Task FlushAsync_ReadsNoRowsForEmptyEngineAndUsesOneSelectForMultipleIds()
+    {
+        var reads = new TorrentSelectInterceptor();
+        await using var fixture = await Fixture.CreateAsync(reads);
+
+        await fixture.Service.FlushAsync(default);
+        reads.Count.Should().Be(0);
+
+        var first = await fixture.AddTorrentAsync();
+        var second = await fixture.AddDistinctTorrentAsync();
+        fixture.Service.SetTraffic(first.Id, 10, 20);
+        fixture.Service.SetTraffic(second.Id, 30, 40);
+
+        await fixture.Service.FlushAsync(default);
+
+        reads.Count.Should().Be(1);
+        await AssertTotalsAsync(fixture, (first.Id, 10, 20), (second.Id, 30, 40));
+    }
+
+    [Fact]
+    public async Task FlushAsync_WhenBatchSelectIsCancelled_DoesNotReadTrafficOrAcknowledgeAnything()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var reads = new TorrentSelectInterceptor();
+        await using var fixture = await Fixture.CreateAsync(reads);
+        var managed = await fixture.AddTorrentAsync(downloaded: 100, uploaded: 200);
+        fixture.Service.SetTraffic(managed.Id, 10, 20);
+        reads.OnSelect = ct =>
+        {
+            ct.Should().Be(cancellation.Token);
+            cancellation.Cancel();
+            ct.ThrowIfCancellationRequested();
+        };
+
+        await FluentActions.Awaiting(() => fixture.Service.FlushAsync(cancellation.Token))
+            .Should().ThrowAsync<OperationCanceledException>();
+
+        reads.Count.Should().Be(1);
+        fixture.Service.Reads.Should().BeEmpty();
+        managed.PendingFlush.Should().BeNull();
+        managed.LastSessionDownloaded.Should().Be(0);
+        managed.LastSessionUploaded.Should().Be(0);
+        await AssertTotalsAsync(fixture, (managed.Id, 100, 200));
+
+        reads.OnSelect = null;
+        await fixture.Service.FlushAsync(default);
+        await AssertTotalsAsync(fixture, (managed.Id, 110, 220));
+    }
+
+    [Fact]
+    public async Task FlushAsync_WhenPausedChangesAfterSelect_PreservesUserSettingAndRefreshesStatusNextTick()
+    {
+        var beforeSave = new SaveChangesCallbackInterceptor();
+        await using var fixture = await Fixture.CreateAsync(beforeSave);
+        var managed = await fixture.AddTorrentAsync(downloaded: 100, uploaded: 200);
+        fixture.Service.SetTraffic(managed.Id, 10, 20);
+        beforeSave.OnSaving = async () =>
+        {
+            await using var context = fixture.Database.CreateAdditionalContext();
+            await context.Torrents.Where(t => t.Id == managed.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(t => t.Paused, true)
+                    .SetProperty(t => t.Status, -999));
+        };
+
+        await fixture.Service.FlushAsync(default);
+
+        var saved = (await fixture.Database.ReadAsync(managed.Id))!;
+        saved.Paused.Should().BeTrue();
+        saved.Downloaded.Should().Be(110);
+        saved.Uploaded.Should().Be(220);
+        saved.Status.Should().Be(-999); // Первый снимок не содержал изменения Status.
+
+        beforeSave.OnSaving = null;
+        await fixture.Service.FlushAsync(default);
+
+        saved = (await fixture.Database.ReadAsync(managed.Id))!;
+        saved.Paused.Should().BeTrue();
+        saved.Status.Should().Be((int)TorrentMapper.MapStatus(managed.Manager.State, managed.Manager.Complete, true));
+        await AssertTotalsAsync(fixture, (managed.Id, 110, 220));
+    }
+
     [Fact]
     public async Task FlushAsync_WhenSqliteUpdateAborts_RetrySavesTheWholeTrafficDelta()
     {
@@ -515,6 +598,25 @@ public class TorrentPersistenceServiceTests
             if (ThrowOnReadNumber == Reads.Count)
                 throw new IOException("traffic read failed");
             return _traffic.GetValueOrDefault(managed.Id);
+        }
+    }
+
+    // UPDATE ... RETURNING тоже идёт через ReaderExecutingAsync; это не чтение строк для flush.
+    private sealed class TorrentSelectInterceptor : DbCommandInterceptor
+    {
+        public int Count { get; private set; }
+        public Action<CancellationToken>? OnSelect { get; set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                Count++;
+                OnSelect?.Invoke(cancellationToken);
+            }
+            return ValueTask.FromResult(result);
         }
     }
 
