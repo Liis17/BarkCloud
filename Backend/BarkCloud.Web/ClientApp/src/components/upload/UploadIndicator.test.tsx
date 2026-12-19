@@ -14,7 +14,7 @@ import {
   uploadMissingParts,
   waitForUploadReady,
 } from '../../lib/uploadSessions';
-import { deleteUploadTask, loadUploadTasks, saveUploadTask } from '../../lib/uploadQueueStore';
+import { deleteUploadTask, deleteUploadTasks, loadUploadTasks, saveUploadTask } from '../../lib/uploadQueueStore';
 
 vi.mock('../../lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/api')>()),
@@ -37,6 +37,7 @@ vi.mock('../../lib/uploadQueueStore', () => ({
   loadUploadTasks: vi.fn().mockResolvedValue([]),
   saveUploadTask: vi.fn().mockResolvedValue(undefined),
   deleteUploadTask: vi.fn().mockResolvedValue(undefined),
+  deleteUploadTasks: vi.fn().mockResolvedValue(undefined),
 }));
 
 const apiPostMock = vi.mocked(apiPost);
@@ -181,6 +182,39 @@ describe('UploadIndicator', () => {
     expect(screen.queryByText('done.txt')).toBeNull();
     expect(screen.getByText('active.txt')).toBeTruthy();
     expect(cancelSessionMock).not.toHaveBeenCalled();
+  });
+
+  it('deletes completed rows only after their pending saves, without waiting for active rows', async () => {
+    let finish!: () => void;
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    const never = new Promise<void>(() => {});
+    saveTasksMock.mockImplementation(task => task.fileName === 'done.txt' ? late : never);
+    uploadPartsMock.mockImplementation(async (file) => {
+      if (file.name === 'active.txt') return new Promise(() => {});
+    });
+    renderUploads([new File(['file'], 'done.txt'), new File(['file'], 'active.txt')]);
+    fireEvent.click(await screen.findByTitle(/Загрузка/));
+    await screen.findByText('Загружен');
+    fireEvent.click(screen.getByRole('button', { name: 'Очистить завершённые' }));
+    expect(screen.queryByText('done.txt')).toBeNull();
+    expect(screen.getByText('active.txt')).toBeTruthy();
+    expect(deleteUploadTasks).not.toHaveBeenCalled();
+    await act(async () => finish());
+    const doneId = saveTasksMock.mock.calls.find(([task]) => task.fileName === 'done.txt')![0].id;
+    expect(deleteUploadTasks).toHaveBeenCalledExactlyOnceWith([doneId]);
+  });
+
+  it('keeps a batch deletion failure visible and preserves retryable attachments', async () => {
+    loadTasksMock.mockResolvedValueOnce(['done','failed','skipped','uploaded_not_attached','paused'].map(status =>
+      persistedTask({ id: status, status, fileName: status + '.txt' })));
+    vi.mocked(deleteUploadTasks).mockRejectedValueOnce(new Error('transaction aborted'));
+    render(<UploadManagerProvider><UploadIndicator /></UploadManagerProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: /Загрузки/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Очистить завершённые' }));
+    await waitFor(() => expect(deleteUploadTasks).toHaveBeenCalledExactlyOnceWith(['done','failed','skipped']));
+    expect(screen.getByText('uploaded_not_attached.txt')).toBeTruthy();
+    expect(screen.getByText('paused.txt')).toBeTruthy();
+    expect((await screen.findByRole('alert')).textContent).toContain('Удаление не сохранено');
   });
 
   it('pauses hashing and queued files without exceeding concurrency after an immediate resume', async () => {
