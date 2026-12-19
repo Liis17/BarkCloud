@@ -11,8 +11,7 @@ import BarkCloudKit
 /// в Finder теряют файл (для них нет цепочки enumerate сверху).
 ///
 /// Структура хранения: один JSON-файл `items-cache.json`. Атомарная запись
-/// после каждой мутации (для облака до десятков тысяч item'ов нормально;
-/// если станет узким местом — заменить на SQLite).
+/// после локальной мутации или один раз на полученный непустой листинг.
 ///
 /// Sync anchor: монотонный счётчик `UInt64`. Bump'ится при каждой локальной
 /// мутации (`createItem`/`modifyItem`/`deleteItem`). `enumerateChanges`
@@ -35,6 +34,12 @@ actor BarkCloudItemCache {
         }
 
         var displayName: String { localName ?? name }
+
+        static func from(_ d: CloudDirectory, parent: NSFileProviderItemIdentifier,
+                         localName: String?) -> Self {
+            Self(dirID: d.id, parentIdentifierRaw: parent.rawValue, name: d.name,
+                 localName: localName, modified: d.updatedAt ?? Date())
+        }
     }
 
     struct FileInfo: Sendable, Codable {
@@ -56,6 +61,14 @@ actor BarkCloudItemCache {
         }
 
         var displayName: String { localName ?? name }
+
+        static func from(_ f: CloudFileEntry, parentDirID: String,
+                         parent: NSFileProviderItemIdentifier, localName: String?) -> Self {
+            Self(entryID: f.id, fileID: f.fileID, parentDirID: parentDirID,
+                 parentIdentifierRaw: parent.rawValue, name: f.name, localName: localName,
+                 size: f.asset.fileSize, modified: f.asset.uploadedAt ?? f.asset.createdAt,
+                 previewURL: f.asset.previewURL(preferredWidth: 512)?.absoluteString)
+        }
     }
 
     private struct Snapshot: Codable {
@@ -66,8 +79,14 @@ actor BarkCloudItemCache {
 
     private var snapshot: Snapshot
     private let storeURL: URL
+    private let writeSnapshot: @Sendable (Data, URL) throws -> Void
+    /// In-process only. Unlike the Finder anchor, this never resets on logout.
+    private(set) var listingGeneration: UInt64 = 0
+    private nonisolated let lifetime = ProviderListingLifetime()
 
-    init() {
+    nonisolated func invalidateListings() { lifetime.invalidate() }
+
+    private static func defaultStoreURL() -> URL {
         // Предпочитаем App Group container — он доступен и расширению, и
         // контейнер-app (нужно для очистки cache при logout). Fallback на
         // sandbox-Application Support, если App Group недоступен (например,
@@ -81,7 +100,15 @@ actor BarkCloudItemCache {
                 .appendingPathComponent("BarkCloud.FileProvider", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.storeURL = dir.appendingPathComponent("items-cache.json")
+        return dir.appendingPathComponent("items-cache.json")
+    }
+
+    init(storeURL: URL? = nil, writeSnapshot: @escaping @Sendable (Data, URL) throws -> Void = {
+        try $0.write(to: $1, options: .atomic)
+    }) {
+        let storeURL = storeURL ?? Self.defaultStoreURL()
+        self.storeURL = storeURL
+        self.writeSnapshot = writeSnapshot
         if let data = try? Data(contentsOf: storeURL),
            let snap = try? JSONDecoder().decode(Snapshot.self, from: data) {
             self.snapshot = snap
@@ -92,40 +119,25 @@ actor BarkCloudItemCache {
 
     // MARK: - Mutators
     //
-    // `put*` не bump'ают anchor — они используются и при enumerate (чтение
-    // с бэкенда), и при локальных мутациях. Anchor поднимает отдельный
-    // `bumpAnchorAndPersist()`, который провайдер вызывает после успешной
-    // локальной операции.
+    // Локальный put/forget сразу меняет поколение листинга. Finder anchor
+    // по-прежнему поднимает отдельно noteLocalChange после успешной мутации.
 
     func put(directory d: CloudDirectory, parent: NSFileProviderItemIdentifier, localName: String? = nil) {
-        snapshot.dirs["d:\(d.id)"] = DirInfo(
-            dirID: d.id,
-            parentIdentifierRaw: parent.rawValue,
-            name: d.name,
-            localName: localName,
-            modified: d.updatedAt ?? Date()
-        )
+        listingGeneration &+= 1
+        snapshot.dirs["d:\(d.id)"] = .from(d, parent: parent, localName: localName)
         persist()
     }
 
     func put(file f: CloudFileEntry, parentDirID: String, parent: NSFileProviderItemIdentifier,
              localName: String? = nil) {
-        snapshot.files["f:\(f.id)"] = FileInfo(
-            entryID: f.id,
-            fileID: f.fileID,
-            parentDirID: parentDirID,
-            parentIdentifierRaw: parent.rawValue,
-            name: f.name,
-            localName: localName,
-            size: f.asset.fileSize,
-            modified: f.asset.uploadedAt ?? f.asset.createdAt,
-            previewURL: f.asset.previewURL(preferredWidth: 512)?.absoluteString
-        )
+        listingGeneration &+= 1
+        snapshot.files["f:\(f.id)"] = .from(f, parentDirID: parentDirID, parent: parent, localName: localName)
         persist()
     }
 
     func putDirectory(dirID: String, parent: NSFileProviderItemIdentifier,
                       name: String, localName: String?, modified: Date) {
+        listingGeneration &+= 1
         snapshot.dirs["d:\(dirID)"] = DirInfo(
             dirID: dirID,
             parentIdentifierRaw: parent.rawValue,
@@ -139,6 +151,7 @@ actor BarkCloudItemCache {
     func putFile(entryID: String, fileID: String, parentDirID: String,
                  parent: NSFileProviderItemIdentifier, name: String, localName: String?,
                  size: Int64, modified: Date, previewURL: String?) {
+        listingGeneration &+= 1
         snapshot.files["f:\(entryID)"] = FileInfo(
             entryID: entryID,
             fileID: fileID,
@@ -154,9 +167,25 @@ actor BarkCloudItemCache {
     }
 
     func forget(_ identifier: NSFileProviderItemIdentifier) {
+        listingGeneration &+= 1
         let removedDir = snapshot.dirs.removeValue(forKey: identifier.rawValue) != nil
         let removedFile = snapshot.files.removeValue(forKey: identifier.rawValue) != nil
         if removedDir || removedFile { persist() }
+    }
+
+    /// Commit a network read and hand it to Finder in the same actor turn. Never
+    /// replace the whole dictionary: other containers may have finished meanwhile.
+    func acceptListing(dirs: [DirInfo], files: [FileInfo], startedAt generation: UInt64,
+                       didAccept: () -> Void) throws {
+        guard generation == listingGeneration else { throw NSFileProviderError(.pageExpired) }
+        try lifetime.whileActive {
+            if !dirs.isEmpty || !files.isEmpty {
+                for d in dirs { snapshot.dirs["d:\(d.dirID)"] = d }
+                for f in files { snapshot.files["f:\(f.entryID)"] = f }
+                persist()
+            }
+            didAccept()
+        }
     }
 
     // MARK: - Accessors
@@ -193,14 +222,34 @@ actor BarkCloudItemCache {
 
     private func persist() {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        try? writeSnapshot(data, storeURL)
     }
 
     // MARK: - Reset
 
     /// Полностью очистить cache (на logout / смену сервера).
     func reset() {
+        listingGeneration &+= 1
         snapshot = Snapshot()
         persist()
+    }
+}
+
+/// Domain invalidation is synchronous and may come from outside the cache actor.
+/// Closing the gate waits for an accepted batch; an old request cannot recreate
+/// the JSON file after invalidation returns. No network operation holds this lock.
+private final class ProviderListingLifetime: @unchecked Sendable {
+    private let lock = NSRecursiveLock()
+    private var active = true
+
+    func invalidate() {
+        lock.withLock { active = false }
+    }
+
+    func whileActive(_ body: () -> Void) throws {
+        try lock.withLock {
+            guard active else { throw NSFileProviderError(.providerNotFound) }
+            body()
+        }
     }
 }
