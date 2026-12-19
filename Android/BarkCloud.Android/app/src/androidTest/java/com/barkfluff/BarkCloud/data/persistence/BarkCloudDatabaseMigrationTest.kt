@@ -12,6 +12,7 @@ import com.barkfluff.BarkCloud.data.upload.UploadPhase
 import com.barkfluff.BarkCloud.data.upload.UploadQueueStore
 import com.barkfluff.BarkCloud.data.upload.UploadSource
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,8 +47,8 @@ class BarkCloudDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesHistoricalV1ThroughV2ToV3AndKeepsDataAndV1CancellationPolicy() = runBlocking {
-        val name = databaseName("v1-to-v3")
+    fun migratesHistoricalV1ThroughV2ToV4AndKeepsDataAndV1CancellationPolicy() = runBlocking {
+        val name = databaseName("v1-to-v4")
         createHistoricalDatabase(name, "v1.sql", 1)
 
         val database = open(name)
@@ -73,8 +74,8 @@ class BarkCloudDatabaseMigrationTest {
     }
 
     @Test
-    fun migratesHistoricalV2ToV3WithUploadSessionAndHistoryIntact() = runBlocking {
-        val name = databaseName("v2-to-v3")
+    fun migratesHistoricalV2ToV4WithUploadSessionAndHistoryIntact() = runBlocking {
+        val name = databaseName("v2-to-v4")
         createHistoricalDatabase(name, "v2.sql", 2)
         val database = open(name)
 
@@ -94,7 +95,7 @@ class BarkCloudDatabaseMigrationTest {
 
     @Test
     fun migratesExistingV2WithRetainedV1ColumnsAndPreservesItsSession() = runBlocking {
-        val name = databaseName("v2-legacy-columns-to-v3")
+        val name = databaseName("v2-legacy-columns-to-v4")
         createHistoricalDatabase(name, "v2-upgraded-from-v1.sql", 2)
         val database = open(name)
 
@@ -112,13 +113,88 @@ class BarkCloudDatabaseMigrationTest {
     }
 
     @Test
-    fun freshV3DatabaseCanBeReopenedWithoutLosingRows() = runBlocking {
-        val name = databaseName("fresh-v3")
+    fun migratesExportedV3WithoutChangingSessionsHistoryCacheOrLookupSemantics() = runBlocking {
+        val name = databaseName("v3-to-v4")
+        val file = context.getDatabasePath(name)
+        file.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { raw ->
+            // Build the old database from its own Room export, never by downgrading a v4 file.
+            val path = "${BarkCloudDatabase::class.java.name}/3.json"
+            val schema = InstrumentationRegistry.getInstrumentation().context.assets.open(path)
+                .bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+            val entities = schema.getJSONArray("entities")
+            for (i in 0 until entities.length()) {
+                val entity = entities.getJSONObject(i)
+                val table = entity.getString("tableName")
+                raw.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", table))
+                val indices = entity.optJSONArray("indices") ?: continue
+                for (j in 0 until indices.length()) {
+                    raw.execSQL(indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", table))
+                }
+            }
+            val setup = schema.getJSONArray("setupQueries")
+            for (i in 0 until setup.length()) raw.execSQL(setup.getString(i))
+            raw.version = schema.getInt("version")
+            assertEquals(3, raw.version)
+            raw.rawQuery("SELECT 1 FROM sqlite_master WHERE name = 'index_upload_jobs_mediaKey'", null).use {
+                assertFalse(it.moveToFirst())
+            }
+            seedV2(raw) // includes a resumable session, a completed job with NULL key and media state
+            raw.execSQL("INSERT INTO file_cache_entries VALUES ('old-cache', 'server', 'user', 'file', 'small', 'PREVIEW', 55, 1234, 'photo.jpg')")
+            fun seed(id: String, source: String, key: String?, phase: String, time: Long) {
+                raw.execSQL(
+                    "INSERT INTO upload_jobs(id, source, mediaKey, phase, createdAtMillis, fileName, " +
+                        "destination, partSize, bytesTotal, bytesSent) VALUES (?, ?, ?, ?, ?, 'photo.jpg', " +
+                        "'SYSTEM_BY_MEDIA_KIND', 0, 20, 0)", arrayOf(id, source, key, phase, time),
+                )
+            }
+            seed("live-b", "BACKUP", "shared-key", "PAUSED", 10)
+            seed("live-a", "GALLERY", "shared-key", "QUEUED", 10)
+            seed("last-backup", "BACKUP", "shared-key", "COMPLETED", 20)
+            seed("null-key", "MANUAL", null, "FAILED", 30)
+        }
+
+        val database = open(name)
+        val dao = database.uploadDao()
+        val session = requireNotNull(dao.byId("v2-session"))
+        assertEquals("session-v2", session.sessionId)
+        assertEquals("idempotency-v2", session.idempotencyKey)
+        assertEquals("prepared-v2", session.preparedFileId)
+        assertEquals(4096L, session.partSize)
+        assertEquals(8L, session.bytesSent)
+        assertEquals(UploadPhase.UPLOADED_NOT_ATTACHED, session.phase)
+        assertEquals("cloud-v2", database.mediaCloudStateDao().byKey("media-v2")?.cloudFileId)
+        assertEquals(
+            FileCacheEntryEntity("old-cache", "server", "user", "file", "small", "PREVIEW", 55, 1234, "photo.jpg"),
+            database.fileCacheEntryDao().byKey("old-cache"),
+        )
+        assertEquals(listOf("live-a", "live-b"), dao.liveByMediaKey("shared-key").map { it.id })
+        val lastBackup = requireNotNull(dao.backupByMediaKey("shared-key"))
+        assertEquals("last-backup", lastBackup.id)
+        // Same mediaKey is valid even for another BACKUP job; only the existing id is a conflict.
+        val duplicateKey = lastBackup.copy(id = "second-backup")
+        assertTrue(dao.insertBackupIfAbsent(duplicateKey) != -1L)
+        assertEquals(-1L, dao.insertBackupIfAbsent(duplicateKey))
+        // The DAO does not define a tie-breaker for newest backups with identical timestamps.
+        assertTrue(requireNotNull(dao.backupByMediaKey("shared-key")).id in setOf("last-backup", "second-backup"))
+        assertNull(requireNotNull(dao.byId("null-key")).mediaKey)
+        assertNull(requireNotNull(dao.byId("v2-history")).mediaKey)
+        assertTrue(dao.liveByMediaKey("absent").isEmpty())
+        assertNull(dao.backupByMediaKey("absent"))
+        assertLatestSchema(database)
+        database.close()
+        databases.remove(database)
+        assertLatestSchema(open(name))
+    }
+
+    @Test
+    fun freshV4DatabaseCanBeReopenedWithoutLosingRows() = runBlocking {
+        val name = databaseName("fresh-v4")
         var database = open(name)
         val now = System.currentTimeMillis()
         database.uploadDao().insert(
             UploadJob(
-                id = "fresh-v3",
+                id = "fresh-v4",
                 source = UploadSource.MANUAL,
                 stagedFilePath = null,
                 mediaKey = null,
@@ -144,7 +220,7 @@ class BarkCloudDatabaseMigrationTest {
         databases.remove(database)
 
         database = open(name)
-        val job = requireNotNull(database.uploadDao().byId("fresh-v3"))
+        val job = requireNotNull(database.uploadDao().byId("fresh-v4"))
         assertEquals("fresh-session", job.sessionId)
         assertEquals(UploadPhase.QUEUED, job.phase)
         assertLatestSchema(database)
@@ -152,7 +228,25 @@ class BarkCloudDatabaseMigrationTest {
 
     private fun assertLatestSchema(database: BarkCloudDatabase) {
         val supportDatabase = database.openHelper.writableDatabase
-        assertEquals(3, supportDatabase.version)
+        assertEquals(4, supportDatabase.version)
+        val index = "index_upload_jobs_mediaKey"
+        supportDatabase.query("PRAGMA index_list(`upload_jobs`)").use { cursor ->
+            val name = cursor.getColumnIndexOrThrow("name")
+            val unique = cursor.getColumnIndexOrThrow("unique")
+            var found = false
+            while (cursor.moveToNext()) {
+                if (cursor.getString(name) == index) {
+                    assertEquals(0, cursor.getInt(unique))
+                    found = true
+                }
+            }
+            assertTrue("Missing $index", found)
+        }
+        supportDatabase.query("PRAGMA index_info(`$index`)").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("mediaKey", cursor.getString(cursor.getColumnIndexOrThrow("name")))
+            assertFalse(cursor.moveToNext())
+        }
         val uploadColumns = mutableSetOf<String>()
         supportDatabase.query("PRAGMA table_info(`upload_jobs`)").use { cursor ->
             val nameColumn = cursor.getColumnIndexOrThrow("name")

@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.data.upload
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 enum class UploadSource { MANUAL, GALLERY, ALBUM, SHARE, BACKUP }
@@ -18,7 +19,7 @@ enum class UploadPhase {
     UPLOADED, UPLOADED_NOT_ATTACHED, PAUSED, FAILED, COMPLETED, CANCELLED,
 }
 
-@Entity(tableName = "upload_jobs")
+@Entity(tableName = "upload_jobs", indices = [Index(value = ["mediaKey"])])
 data class UploadJob(
     @PrimaryKey val id: String,
     val source: UploadSource,

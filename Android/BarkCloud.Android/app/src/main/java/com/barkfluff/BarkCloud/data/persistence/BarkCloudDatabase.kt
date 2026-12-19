@@ -12,7 +12,7 @@ import com.barkfluff.BarkCloud.data.upload.UploadJob
 
 @Database(
     entities = [UploadJob::class, MediaCloudState::class, FileCacheEntryEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 @TypeConverters(BarkCloudConverters::class)
@@ -105,12 +105,18 @@ abstract class BarkCloudDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_upload_jobs_mediaKey` ON `upload_jobs` (`mediaKey`)")
+            }
+        }
+
         internal fun builder(context: Context, databaseName: String) = Room.databaseBuilder(
                 context.applicationContext,
                 BarkCloudDatabase::class.java,
                 databaseName,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 
         fun get(context: Context): BarkCloudDatabase = instance ?: synchronized(this) {
             instance ?: builder(context, "barkcloud-local.db")
