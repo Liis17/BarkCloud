@@ -93,14 +93,21 @@ public class TorrentPersistenceService : BackgroundService
 
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<TorrentContext>();
+        // All содержит по одному значению на Id. Загружаем только строки этого снимка;
+        // tracking нужен, чтобы SaveChanges не перезаписал чужие изменения (например Paused).
+        var ids = managedList.Select(t => t.Id).ToArray();
+        var entities = await context.Torrents
+            .AsTracking()
+            .Where(t => ids.Contains(t.Id))
+            .ToDictionaryAsync(t => t.Id, ct);
         var checkpoints = new List<(TorrentEngineService.ManagedTorrent Managed,
             TorrentEngineService.ManagedTorrent.TrafficCheckpoint Checkpoint,
             long BaseDownloaded, long BaseUploaded)>();
 
         foreach (var managed in managedList)
         {
-            var entity = await context.Torrents.FindAsync(new object?[] { managed.Id }, ct);
-            if (entity == null)
+            ct.ThrowIfCancellationRequested();
+            if (!entities.TryGetValue(managed.Id, out var entity))
                 continue;
 
             var m = managed.Manager;
