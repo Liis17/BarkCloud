@@ -35,19 +35,14 @@ public class ListSharedWithMeCommandHandlerTests
             });
         _files.Setup(s => s.GetPreviewsForFiles(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Dictionary<Guid, List<FilePreview>>());
-        _files.Setup(s => s.GetFile(fileA)).ReturnsAsync(new UploadFileEntity
+        _files.Setup(s => s.GetFiles(It.Is<List<Guid>>(ids => ids.SequenceEqual(new[] { fileA, fileGone, filePending }))))
+            .ReturnsAsync([new UploadFileEntity
         {
             Id = fileA,
             Filename = "a.jpg",
             Etag = "etag",
             UploadedAt = DateTime.UtcNow
-        });
-        _files.Setup(s => s.GetFile(fileGone)).ReturnsAsync((UploadFileEntity?)null);
-        _files.Setup(s => s.GetFile(filePending)).ReturnsAsync(new UploadFileEntity
-        {
-            Id = filePending,
-            Filename = "pending.jpg"
-        });
+        }]);
 
         var response = await CreateSut().Handle(new ListSharedWithMeCommand { Limit = 50 }, default);
 
