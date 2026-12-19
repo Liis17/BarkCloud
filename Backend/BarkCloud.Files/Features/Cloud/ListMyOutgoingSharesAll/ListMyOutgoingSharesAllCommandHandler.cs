@@ -1,4 +1,3 @@
-using BarkCloud.Files.Domain;
 using BarkCloud.Files.Helpers;
 using BarkCloud.Files.Mapping;
 using BarkCloud.Files.Persistence;
@@ -55,15 +54,18 @@ public class ListMyOutgoingSharesAllCommandHandler
         var hasMore = grants.Count > limit;
         var page = hasMore ? grants.Take(limit).ToList() : grants;
 
+        var response = new ListMyOutgoingSharesAllResponse();
+        if (page.Count == 0)
+            return response;
+
         var baseUrl = FileUrlHelper.GetPublicBaseUrl(_configuration, _runSettings);
         var fileIds = page.Select(g => g.FileId).Distinct().ToList();
+        var filesById = (await _filesStorage.GetFiles(fileIds)).ToDictionary(f => f.Id);
         var previewsByFile = await _filesStorage.GetPreviewsForFiles(fileIds, cancellationToken);
 
-        var response = new ListMyOutgoingSharesAllResponse();
         foreach (var g in page)
         {
-            var file = await _filesStorage.GetFile(g.FileId);
-            if (file is null || !file.IsReady())
+            if (!filesById.TryGetValue(g.FileId, out var file))
                 continue; // удалённые и незавершённые файлы не показываем
 
             previewsByFile.TryGetValue(g.FileId, out var previews);

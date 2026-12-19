@@ -15,6 +15,7 @@ import {
 } from '../lib/uploadSessions';
 import {
   deleteUploadTask,
+  deleteUploadTasks,
   loadUploadTasks,
   saveUploadTask,
   type PersistedUploadTask,
@@ -117,6 +118,7 @@ const StateCtx = React.createContext<StateValue | null>(null);
 
 export function UploadManagerProvider({ children }: { children: React.ReactNode }) {
   const tasksRef = React.useRef<UploadTask[]>([]);
+  const pendingWrites = React.useRef(new Map<string, Set<Promise<void>>>());
   const providerMountedRef = React.useRef(true);
   const runningIdsRef = React.useRef(new Set<string>());
   const pausedRef = React.useRef(false);
@@ -137,12 +139,22 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
     storageWarningsRef.current.add(warning);
     setStorageWarnings((current) => [...current, warning]);
   }, []);
+  const persistTask = React.useCallback((task: UploadTask) => {
+    const writes = pendingWrites.current.get(task.id) ?? new Set<Promise<void>>();
+    pendingWrites.current.set(task.id, writes);
+    const write = saveUploadTask(toPersisted(task)).catch(() => reportStorageWarning('save'));
+    writes.add(write);
+    void write.then(() => {
+      writes.delete(write);
+      if (writes.size === 0) pendingWrites.current.delete(task.id);
+    });
+  }, [reportStorageWarning]);
   const touch = React.useCallback((task: UploadTask, persist = true) => {
     if (!tasksRef.current.includes(task)) return;
     task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
     bump();
-    if (persist) void saveUploadTask(toPersisted(task)).catch(() => reportStorageWarning('save'));
-  }, [bump, reportStorageWarning]);
+    if (persist) persistTask(task);
+  }, [bump, persistTask]);
   const touchRef = React.useRef(touch);
   touchRef.current = touch;
 
@@ -487,10 +499,10 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
       hashValidated: false,
     }));
     tasksRef.current = [...tasksRef.current, ...newTasks];
-    for (const task of newTasks) void saveUploadTask(toPersisted(task)).catch(() => reportStorageWarning('save'));
+    for (const task of newTasks) persistTask(task);
     bump();
     window.setTimeout(() => tryStartMoreRef.current(), 0);
-  }, [bump, reportStorageWarning]);
+  }, [bump, persistTask]);
 
   const retry = React.useCallback((id: string) => {
     const task = tasksRef.current.find((item) => item.id === id);
@@ -542,12 +554,25 @@ export function UploadManagerProvider({ children }: { children: React.ReactNode 
   }, [bump, reportStorageWarning]);
 
   const clearCompleted = React.useCallback(() => {
-    const removable = tasksRef.current
-      .filter((task) => task.status === 'done' || task.status === 'failed' || task.status === 'skipped')
-      .map((task) => task.id);
-    tasksRef.current = tasksRef.current.filter((task) => !removable.includes(task.id));
-    for (const id of removable) void deleteUploadTask(id).catch(() => reportStorageWarning('delete'));
+    const kept: UploadTask[] = [];
+    const ids: string[] = [];
+    const writes: Promise<void>[] = [];
+    for (const task of tasksRef.current) {
+      if (task.status === 'done' || task.status === 'failed' || task.status === 'skipped') {
+        ids.push(task.id);
+        pendingWrites.current.get(task.id)?.forEach((write) => writes.push(write));
+      } else {
+        kept.push(task);
+      }
+    }
+    if (!ids.length) return;
+    tasksRef.current = kept;
     bump();
+    // touch() ignores removed rows. Wait for writes already dispatched for these IDs only;
+    // otherwise a late IndexedDB put can resurrect a completed task after the delete.
+    const remove = () => deleteUploadTasks(ids);
+    void (writes.length ? Promise.all(writes).then(remove) : remove())
+      .catch(() => reportStorageWarning('delete'));
   }, [bump, reportStorageWarning]);
 
   const cancel = React.useCallback((id: string) => {

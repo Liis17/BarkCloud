@@ -110,22 +110,35 @@ export async function deleteUploadTask(id: string): Promise<void> {
   await runTransaction('readwrite', (store) => store.delete(id));
 }
 
+export async function deleteUploadTasks(ids: readonly string[]): Promise<void> {
+  if (!ids.length) return;
+  await runTransaction('readwrite', (store) => {
+    for (const id of ids) store.delete(id);
+  });
+}
+
 export async function clearUploadTasks(): Promise<void> {
   await runTransaction('readwrite', (store) => store.clear());
 }
 
 async function runTransaction(
   mode: IDBTransactionMode,
-  action: (store: IDBObjectStore) => IDBRequest,
+  action: (store: IDBObjectStore) => void,
 ): Promise<void> {
   const db = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, mode);
-      action(transaction.objectStore(STORE_NAME));
       transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
+      // Unhandled request errors abort the transaction. Report the final abort, not
+      // the earlier bubbling error event (transaction.error can still be null).
       transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
+      try {
+        action(transaction.objectStore(STORE_NAME));
+      } catch (error) {
+        transaction.abort();
+        reject(error);
+      }
     });
   } finally {
     db.close();

@@ -210,8 +210,40 @@ public class MusicLibraryService
             page.RemoveAt(page.Count - 1);
 
         var response = new ListMusicPlaylistsResponse();
+        if (page.Count == 0)
+            return response;
+
+        var ids = page.Select(p => p.Id).ToArray();
+        var counts = await VisiblePlaylistItems(ownerId)
+            .Where(i => ids.Contains(i.PlaylistId))
+            .GroupBy(i => i.PlaylistId)
+            .Select(g => new { Id = g.Key, Count = g.Count() })
+            .ToDictionaryAsync(x => x.Id, x => x.Count, cancellationToken);
+
+        // Одна индексная выборка первого трека на плейлист внутри SQL. Обложка, в отличие
+        // от счётчика, исторически учитывает и треки в корзине.
+        var firstFiles = await _context.MusicPlaylists.AsNoTracking()
+            .Where(p => ids.Contains(p.Id))
+            .Select(p => new
+            {
+                p.Id,
+                FileId = _context.MusicPlaylistItems.Where(i => i.PlaylistId == p.Id)
+                    .OrderBy(i => i.Position).ThenBy(i => i.AddedAt).ThenBy(i => i.Id)
+                    .Select(i => (Guid?)i.FileId).FirstOrDefault()
+            })
+            .ToDictionaryAsync(x => x.Id, x => x.FileId, cancellationToken);
+
+        var coverIds = page.Select(p => p.CoverFileId).Concat(firstFiles.Values)
+            .OfType<Guid>().Distinct().ToArray();
+        var previews = await _filesStorage.GetPreviewsForFiles(coverIds, cancellationToken);
+        string CoverUrl(Guid? id) => id.HasValue ? PickPreviewUrl(previews.GetValueOrDefault(id.Value), 512) : string.Empty;
         foreach (var playlist in page)
-            response.Items.Add(await ToPlaylistInfo(playlist, cancellationToken));
+        {
+            var url = CoverUrl(playlist.CoverFileId);
+            if (url.Length == 0)
+                url = CoverUrl(firstFiles.GetValueOrDefault(playlist.Id));
+            response.Items.Add(BuildPlaylistInfo(playlist, counts.GetValueOrDefault(playlist.Id), url));
+        }
 
         if (hasMore && page.Count > 0)
         {
@@ -231,6 +263,7 @@ public class MusicLibraryService
             .Where(x => x.PlaylistId == playlist.Id)
             .OrderBy(x => x.Position)
             .ThenBy(x => x.AddedAt)
+            .ThenBy(x => x.Id)
             .ToListAsync(cancellationToken);
 
         var files = await _filesStorage.GetFiles(items.Select(x => x.FileId).Distinct().ToList());
@@ -331,15 +364,23 @@ public class MusicLibraryService
             .Where(x => x.PlaylistId == playlistId)
             .ToListAsync(cancellationToken);
 
-        var order = fileIds.Distinct().ToList();
-        if (order.Count != items.Count || items.Any(x => !order.Contains(x.FileId)))
-            throw new CloudAccessDeniedException();
-
-        for (var i = 0; i < order.Count; i++)
+        var itemsByFile = items.ToDictionary(x => x.FileId);
+        var seen = new HashSet<Guid>();
+        var order = new List<MusicPlaylistItem>(items.Count);
+        foreach (var fileId in fileIds)
         {
-            var item = items.First(x => x.FileId == order[i]);
-            item.Position = i + 1;
+            if (!seen.Add(fileId))
+                continue;
+            if (!itemsByFile.TryGetValue(fileId, out var item))
+                throw new CloudAccessDeniedException();
+            order.Add(item);
         }
+
+        // Весь набор проверен до изменения отслеживаемых EF-сущностей.
+        if (order.Count != items.Count)
+            throw new CloudAccessDeniedException();
+        for (var i = 0; i < order.Count; i++)
+            order[i].Position = i + 1;
 
         playlist.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync(cancellationToken);
@@ -648,27 +689,31 @@ public class MusicLibraryService
             .ToList();
     }
 
+    private IQueryable<MusicPlaylistItem> VisiblePlaylistItems(long ownerId) =>
+        _context.MusicPlaylistItems.Where(x =>
+            !_context.CloudFileEntries.Any(e => e.OwnerId == ownerId && e.FileId == x.FileId && e.IsDeleted)
+            || _context.CloudFileEntries.Any(e => e.OwnerId == ownerId && e.FileId == x.FileId && !e.IsDeleted));
+
     private async Task<MusicPlaylistInfo> ToPlaylistInfo(MusicPlaylist playlist, CancellationToken cancellationToken)
     {
-        var count = await _context.MusicPlaylistItems
-            .CountAsync(x => x.PlaylistId == playlist.Id
-                             && !(_context.CloudFileEntries.Any(e => e.OwnerId == playlist.OwnerId && e.FileId == x.FileId && e.IsDeleted)
-                                  && !_context.CloudFileEntries.Any(e => e.OwnerId == playlist.OwnerId && e.FileId == x.FileId && !e.IsDeleted)),
-                cancellationToken);
-        return new MusicPlaylistInfo
+        var count = await VisiblePlaylistItems(playlist.OwnerId).CountAsync(i => i.PlaylistId == playlist.Id, cancellationToken);
+        return BuildPlaylistInfo(playlist, count, await ResolvePlaylistCoverUrl(playlist, cancellationToken));
+    }
+
+    private MusicPlaylistInfo BuildPlaylistInfo(MusicPlaylist playlist, int count, string coverUrl) =>
+        new()
         {
             Id = playlist.Id.ToString(),
             Name = playlist.Name,
             Description = playlist.Description ?? string.Empty,
             CoverFileId = playlist.CoverFileId?.ToString() ?? string.Empty,
-            CoverPreviewUrl = await ResolvePlaylistCoverUrl(playlist, cancellationToken),
+            CoverPreviewUrl = coverUrl,
             ItemsCount = count,
             OwnerUserId = playlist.OwnerId,
             CanReorder = playlist.OwnerId == _userContext.UserId,
             CreatedAt = Timestamp.FromDateTime(DateTime.SpecifyKind(playlist.CreatedAt, DateTimeKind.Utc)),
             UpdatedAt = Timestamp.FromDateTime(DateTime.SpecifyKind(playlist.UpdatedAt, DateTimeKind.Utc))
         };
-    }
 
     private async Task<string> ResolvePlaylistCoverUrl(MusicPlaylist playlist, CancellationToken cancellationToken)
     {
@@ -683,7 +728,7 @@ public class MusicLibraryService
         var first = await _context.MusicPlaylistItems
             .AsNoTracking()
             .Where(x => x.PlaylistId == playlist.Id)
-            .OrderBy(x => x.Position)
+            .OrderBy(x => x.Position).ThenBy(x => x.AddedAt).ThenBy(x => x.Id)
             .FirstOrDefaultAsync(cancellationToken);
         if (first is null)
             return string.Empty;
