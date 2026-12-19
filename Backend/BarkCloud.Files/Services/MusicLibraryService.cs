@@ -364,15 +364,23 @@ public class MusicLibraryService
             .Where(x => x.PlaylistId == playlistId)
             .ToListAsync(cancellationToken);
 
-        var order = fileIds.Distinct().ToList();
-        if (order.Count != items.Count || items.Any(x => !order.Contains(x.FileId)))
-            throw new CloudAccessDeniedException();
-
-        for (var i = 0; i < order.Count; i++)
+        var itemsByFile = items.ToDictionary(x => x.FileId);
+        var seen = new HashSet<Guid>();
+        var order = new List<MusicPlaylistItem>(items.Count);
+        foreach (var fileId in fileIds)
         {
-            var item = items.First(x => x.FileId == order[i]);
-            item.Position = i + 1;
+            if (!seen.Add(fileId))
+                continue;
+            if (!itemsByFile.TryGetValue(fileId, out var item))
+                throw new CloudAccessDeniedException();
+            order.Add(item);
         }
+
+        // Весь набор проверен до изменения отслеживаемых EF-сущностей.
+        if (order.Count != items.Count)
+            throw new CloudAccessDeniedException();
+        for (var i = 0; i < order.Count; i++)
+            order[i].Position = i + 1;
 
         playlist.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync(cancellationToken);
