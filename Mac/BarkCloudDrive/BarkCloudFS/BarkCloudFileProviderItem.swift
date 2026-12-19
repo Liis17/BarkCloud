@@ -119,3 +119,18 @@ final class BarkCloudFileProviderItem: NSObject, NSFileProviderItem {
         return t
     }
 }
+
+// The enumeration and a cold item(for:) replay the exact same name, parent,
+// version fields and modification time (including a missing cloud timestamp).
+extension BarkCloudItemCache.DirInfo {
+    var finderItem: BarkCloudFileProviderItem {
+        .directory(id: dirID, name: displayName, parent: parentIdentifier, modified: modified)
+    }
+}
+
+extension BarkCloudItemCache.FileInfo {
+    var finderItem: BarkCloudFileProviderItem {
+        .file(entryID: entryID, fileID: fileID, name: displayName,
+              size: size, modified: modified, parent: parentIdentifier)
+    }
+}
