@@ -96,29 +96,26 @@ final class BarkCloudEnumerator: NSObject, NSFileProviderEnumerator {
         let dir = dirID
         Task {
             do {
+                let generation = await provider.cache.listingGeneration
                 let services = try await provider.loadServices()
                 let listing = try await services.cloud.listDirectory(dir)
+                // One allocator for the whole directory, including folder/file collisions.
                 var names = LocalNameAllocator()
+                let dirs = listing.subdirs.map {
+                    BarkCloudItemCache.DirInfo.from($0, parent: container, localName: names.claim($0.name))
+                }
+                let files = listing.files.map {
+                    BarkCloudItemCache.FileInfo.from($0, parentDirID: dir, parent: container,
+                                                    localName: names.claim($0.name))
+                }
                 var items: [NSFileProviderItem] = []
-                items.reserveCapacity(listing.subdirs.count + listing.files.count)
-                for d in listing.subdirs {
-                    let local = names.claim(d.name)
-                    await provider.cache.put(directory: d, parent: container, localName: local)
-                    items.append(BarkCloudFileProviderItem.directory(
-                        id: d.id, name: local, parent: container,
-                        modified: d.updatedAt ?? Date()))
+                items.reserveCapacity(dirs.count + files.count)
+                for d in dirs { items.append(d.finderItem) }
+                for f in files { items.append(f.finderItem) }
+                try await provider.cache.acceptListing(dirs: dirs, files: files, startedAt: generation) {
+                    observer.didEnumerate(items)
+                    observer.finishEnumerating(upTo: nil)
                 }
-                for f in listing.files {
-                    let local = names.claim(f.name)
-                    await provider.cache.put(file: f, parentDirID: dir, parent: container, localName: local)
-                    items.append(BarkCloudFileProviderItem.file(
-                        entryID: f.id, fileID: f.fileID, name: local,
-                        size: f.asset.fileSize,
-                        modified: f.asset.uploadedAt ?? f.asset.createdAt,
-                        parent: container))
-                }
-                observer.didEnumerate(items)
-                observer.finishEnumerating(upTo: nil)
             } catch {
                 observer.finishEnumeratingWithError(error)
             }
