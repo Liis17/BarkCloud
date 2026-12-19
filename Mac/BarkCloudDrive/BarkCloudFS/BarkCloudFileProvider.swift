@@ -39,7 +39,7 @@ final class BarkCloudFileProvider: NSObject, NSFileProviderReplicatedExtension {
         super.init()
     }
 
-    func invalidate() {}
+    func invalidate() { cache.invalidateListings() }
 
     /// Ленивый сетевой слой: gRPC-клиенты, сессия из App Group + Keychain.
     /// `SessionStore` (@MainActor) удерживается через `GrpcManager` — на
@@ -71,16 +71,11 @@ final class BarkCloudFileProvider: NSObject, NSFileProviderReplicatedExtension {
                 return
             }
             if let dir = await cache.directory(for: identifier) {
-                completionHandler(BarkCloudFileProviderItem.directory(id: dir.dirID, name: dir.displayName,
-                                                                      parent: dir.parentIdentifier,
-                                                                      modified: dir.modified), nil)
+                completionHandler(dir.finderItem, nil)
                 return
             }
             if let file = await cache.file(for: identifier) {
-                completionHandler(BarkCloudFileProviderItem.file(entryID: file.entryID, fileID: file.fileID,
-                                                                 name: file.displayName, size: file.size,
-                                                                 modified: file.modified,
-                                                                 parent: file.parentIdentifier), nil)
+                completionHandler(file.finderItem, nil)
                 return
             }
             completionHandler(nil, NSFileProviderError(.noSuchItem))
