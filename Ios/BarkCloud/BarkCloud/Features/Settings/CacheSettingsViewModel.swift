@@ -99,7 +99,7 @@ final class CacheSettingsViewModel {
     }
 
     private func refreshStats() async {
-        state.sizeBytes = await cache.totalSize()
+        if let measured = try? await cache.totalSize() { state.sizeBytes = measured }
         state.entryCount = await cache.entryCount()
         let device = Self.deviceStorage()
         state.deviceFreeBytes = device.free
