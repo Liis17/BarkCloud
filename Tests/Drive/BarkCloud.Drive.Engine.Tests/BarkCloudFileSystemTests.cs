@@ -706,6 +706,10 @@ public sealed class BarkCloudFileSystemTests
         local.Name.Should().Be("b.txt");
         local.DirectoryId.Should().Be(destinationDirectory);
         local.ExistingEntryId.Should().Be(source.EntryId);
+        fileSystem.FindFiles("\\X", out var oldFiles, new FakeDokanFileInfo()).Should().Be(DokanResult.Success);
+        oldFiles.Should().BeEmpty();
+        fileSystem.FindFiles("\\Y", out var newFiles, new FakeDokanFileInfo()).Should().Be(DokanResult.Success);
+        newFiles.Should().ContainSingle(file => file.FileName == "b.txt" && file.Length == 2);
         fileSystem.Cleanup("\\Y\\b.txt", info);
         fileSystem.CloseFile("\\Y\\b.txt", info);
 

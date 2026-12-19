@@ -800,7 +800,15 @@ internal sealed class BarkCloudFileSystem : IDokanOperations
                 return DokanResult.FileNotFound;
 
             var listing = _gateway.ListDirectory(node.DirectoryId);
-            var localFiles = registeredFiles.Where(file => file.DirectoryId == node.DirectoryId).ToList();
+            // Состав взят из текущей сессии до RPC, но путь и ID могли измениться за время запроса.
+            var localFiles = SnapshotLocalListing(registeredFiles, node.DirectoryId);
+            LocalListingIndex? index = null;
+            if (localFiles.Count != 0)
+            {
+                index = new LocalListingIndex(localFiles.Count);
+                for (var i = 0; i < localFiles.Count; i++)
+                    index.Add(i, localFiles[i].EntryId, localFiles[i].Name);
+            }
             var included = new HashSet<LocalFile>();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var d in listing.Subdirs)
@@ -819,13 +827,12 @@ internal sealed class BarkCloudFileSystem : IDokanOperations
 
             foreach (var f in listing.Files)
             {
-                var localFile = localFiles.FirstOrDefault(local =>
-                    (local.ExistingEntryId != null && local.ExistingEntryId == f.Entry.Id)
-                    || string.Equals(local.Name, f.Entry.Name, StringComparison.OrdinalIgnoreCase));
-                if (localFile != null)
+                var match = index?.Find(f.Entry.Id, f.Entry.Name) ?? -1;
+                if (match >= 0)
                 {
-                    files.Add(GetLocalFileInformation(localFile));
-                    included.Add(localFile);
+                    var localFile = localFiles[match];
+                    files.Add(GetLocalFileInformation(localFile.File, localFile.Name));
+                    included.Add(localFile.File);
                     names.Add(localFile.Name);
                     continue;
                 }
@@ -844,9 +851,9 @@ internal sealed class BarkCloudFileSystem : IDokanOperations
 
             foreach (var localFile in localFiles)
             {
-                if (included.Contains(localFile) || !names.Add(localFile.Name))
+                if (included.Contains(localFile.File) || !names.Add(localFile.Name))
                     continue;
-                files.Add(GetLocalFileInformation(localFile));
+                files.Add(GetLocalFileInformation(localFile.File, localFile.Name));
             }
 
             return DokanResult.Success;
@@ -2655,7 +2662,23 @@ internal sealed class BarkCloudFileSystem : IDokanOperations
             return _localFiles.Values.Concat(_pendingFiles.Values).Distinct().ToList();
     }
 
-    private static FileInformation GetLocalFileInformation(LocalFile file)
+    private readonly record struct LocalListingEntry(LocalFile File, string Name, string? EntryId);
+
+    private List<LocalListingEntry> SnapshotLocalListing(List<LocalFile> registeredFiles, string directoryId)
+    {
+        var result = new List<LocalListingEntry>();
+        lock (_localFilesLock)
+        {
+            // Перенос меняет папку и имя под этим же lock. Attach может заменить ID независимо;
+            // читаем его один раз. Здесь не берём Sync или DataSync и не обращаемся к диску.
+            foreach (var file in registeredFiles)
+                if (file.DirectoryId == directoryId)
+                    result.Add(new(file, file.Name, file.ExistingEntryId));
+        }
+        return result;
+    }
+
+    private static FileInformation GetLocalFileInformation(LocalFile file, string? listingName = null)
     {
         long length;
         DateTime created;
@@ -2668,7 +2691,7 @@ internal sealed class BarkCloudFileSystem : IDokanOperations
         }
         return new FileInformation
         {
-            FileName = file.Name,
+            FileName = listingName ?? file.Name,
             Attributes = FileAttributes.Normal,
             Length = length,
             CreationTime = created,
