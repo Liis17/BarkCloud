@@ -67,8 +67,6 @@ internal fun CloudMediaInfoContent(
         Text(
             text = asset.fileName,
             style = MaterialTheme.typography.titleMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
         )
         InfoRow(stringResource(R.string.viewer_info_size), formatSize(context, asset.fileSize))
         InfoRow(stringResource(R.string.viewer_info_date), formatTimestamp(asset.createdAtMillis / 1000))

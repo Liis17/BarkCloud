@@ -16,6 +16,26 @@ public class AlbumStorage : IAlbumStorage
         _context = context;
     }
 
+    public async Task<List<AlbumMembershipKey>> ListMemberships(long owner, Guid[] ids, AlbumMembershipKey? after, int limit, CancellationToken ct)
+    {
+        var q = from item in _context.AlbumItems.AsNoTracking()
+                join album in _context.Albums on item.AlbumId equals album.Id
+                join blob in _context.UploadedFiles.WhereReady() on item.FileId equals blob.Id
+                where item.OwnerId == owner && album.OwnerId == owner && ids.Contains(item.FileId)
+                   && blob.Uploaders.Contains(owner) && blob.Type == UploadFileType.CloudFile
+                   && (blob.MediaKind == MediaKind.Photo || blob.MediaKind == MediaKind.Video)
+                   && (!_context.CloudFileEntries.Any(e => e.OwnerId == owner && e.FileId == item.FileId && e.IsDeleted)
+                    || _context.CloudFileEntries.Any(e => e.OwnerId == owner && e.FileId == item.FileId && !e.IsDeleted))
+                select new { item.FileId, item.AlbumId };
+        if (after != null)
+        {
+            var file = after.FileId; var album = after.AlbumId;
+            q = q.Where(x => x.FileId.CompareTo(file) > 0 || (x.FileId == file && x.AlbumId.CompareTo(album) > 0));
+        }
+        return await q.OrderBy(x => x.FileId).ThenBy(x => x.AlbumId).Take(limit + 1)
+            .Select(x => new AlbumMembershipKey(x.FileId, x.AlbumId)).ToListAsync(ct);
+    }
+
     // ===== Albums =====
 
     public async Task<Album?> GetAlbum(Guid id, CancellationToken cancellationToken = default)

@@ -87,3 +87,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 - `CheckFileHash` и `CheckFileHashes` — read-only проверки SHA-256 для UX дубликатов; ответ включает `exists` и `existing_locations`. `CheckFileHashes` дополнительно отдаёт `file_ids` по каждому хешу (пригодные ID владельца); клиент выбирает наименьший, а при `exists=true` без ID действие по хешу не выполняет. Совпадающее содержимое не объединяет блобы, и отдельная загрузка создаст отдельный файл.
 - `FileNotReadyException` означает, что обработка ещё не завершена; повторите чтение состояния сессии. `FileAlreadyAttachedException` означает, что у владельца уже есть живая запись этого файла в дереве.
 - Обновление критериев и получение содержимого динамических папок описаны в [[Backend/DynamicFolders]].
+
+### Проверка вхождения файлов в альбомы
+
+AlbumApi.ListFileAlbumMemberships принимает file_ids (не более 200) и page_token. Ответ содержит memberships (file_id, album_id) и next_page_token; непустой токен передаётся со следующим запросом для того же набора файлов. Страница содержит до 500 связей, доступных текущему владельцу. Старый сервер возвращает UNIMPLEMENTED.

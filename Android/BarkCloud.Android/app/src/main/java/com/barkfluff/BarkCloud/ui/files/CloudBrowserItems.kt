@@ -48,7 +48,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import coil3.compose.rememberAsyncImagePainter
+import coil3.compose.rememberConstraintsSizeResolver
+import coil3.request.ImageRequest
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
 import com.barkfluff.BarkCloud.files.data.MimeIcon
@@ -106,7 +116,7 @@ internal fun CloudItemMenuButton(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             )
@@ -175,7 +185,7 @@ private fun CloudGridTile(
                 text = name,
                 color = contentColor,
                 style = MaterialTheme.typography.labelMedium,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 8.dp),
             )
@@ -245,6 +255,7 @@ internal fun CloudFileGridTile(
             selected = selected,
             hasPreview = false,
             contentColor = folderTileContentColor(null),
+            typeBadge = durationBadge(file),
             menuTitle = file.name,
             menu = menu,
             background = {
@@ -254,7 +265,7 @@ internal fun CloudFileGridTile(
         return
     }
     val model = file.asset.previewModel(256)
-    val typeIcon = rememberFolderIcon(typeKey) ?: fallbackIcon
+
     CloudGridTile(
         name = file.name,
         modifier = modifier,
@@ -265,17 +276,10 @@ internal fun CloudFileGridTile(
         menuTitle = file.name,
         menu = menu,
         background = {
-            MediaThumb(model = model, isVideo = false, contentDescription = file.name, modifier = Modifier.fillMaxSize())
-            BlurredNameStrip(model = model, name = file.name, modifier = Modifier.align(Alignment.BottomCenter))
+            CloudGridPreview(model, file.name)
         },
-        typeBadge = {
-            Box(
-                Modifier.size(28.dp).background(Color.Black.copy(alpha = 0.4f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(typeIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-            }
-        },
+        typeBadge = durationBadge(file),
+
     )
 }
 
@@ -283,38 +287,52 @@ internal fun CloudFileGridTile(
  * Полоса с именем поверх превью: под текстом та же картинка, размытая и затемнённая, чтобы имя
  * читалось на любом фоне. На Android 11 размытие недоступно, остаётся затемнение.
  */
-@Composable
-private fun BlurredNameStrip(model: Any?, name: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().clipToBounds()) {
-        AsyncImage(
-            model = model,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .matchParentSize()
-                // Картинка размером с плитку, прижатая к низу полосы: размытый фрагмент совпадает с превью.
-                .layout { measurable, constraints ->
-                    val tile = constraints.maxWidth
-                    val placeable = measurable.measure(Constraints.fixed(tile, tile))
-                    layout(constraints.maxWidth, constraints.maxHeight) {
-                        placeable.place(0, constraints.maxHeight - tile)
-                    }
-                }
-                .blur(16.dp, BlurredEdgeTreatment.Rectangle),
-        )
-        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.35f)))
-        Text(
-            text = name,
-            color = Color.White,
-            style = MaterialTheme.typography.labelMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        )
+internal fun gridDuration(seconds: Double?): String? {
+    if (seconds == null || !seconds.isFinite() || seconds <= 0) return null
+    val total = seconds.toLong()
+    return if (total >= 3600) "%d:%02d:%02d".format(java.util.Locale.ROOT, total/3600, total/60%60, total%60)
+        else "%d:%02d".format(java.util.Locale.ROOT, total/60, total%60)
+}
+
+private fun durationBadge(file: CloudFileEntry): (@Composable () -> Unit)? {
+    val label = gridDuration(file.videoDurationSeconds.takeIf { file.asset.isVideo }) ?: return null
+    return {
+        Text(label, color = Color.White, style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.background(Color.Black.copy(alpha = .68f), CircleShape).padding(horizontal = 6.dp, vertical = 2.dp))
     }
 }
 
-/** Строка списка: превью или значок типа, имя, меню либо отметка выбора. */
+@Composable
+private fun BoxScope.CloudGridPreview(model: Any?, name: String) {
+    val resolver = rememberConstraintsSizeResolver()
+    val context = LocalContext.current
+    val request = androidx.compose.runtime.remember(context, model, resolver) {
+        ImageRequest.Builder(context).data(model).size(resolver).build()
+    }
+    val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Crop)
+    Image(painter, contentDescription = name, contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize().then(resolver))
+    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(52.dp).clipToBounds()) {
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            Box(Modifier.matchParentSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithCache {
+                    val mask = Brush.verticalGradient(listOf(Color.Transparent, Color.Black))
+                    onDrawWithContent { drawContent(); drawRect(mask, blendMode = BlendMode.DstIn) }
+                }) {
+                Image(painter, contentDescription = null, contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().layout { measurable, constraints ->
+                        val width = constraints.maxWidth
+                        val image = measurable.measure(Constraints.fixed(width, width))
+                        layout(width, constraints.maxHeight) { image.place(0, constraints.maxHeight - width) }
+                    }.blur(12.dp, BlurredEdgeTreatment.Rectangle))
+            }
+        }
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .76f)))))
+        Text(name, color = Color.White, style = MaterialTheme.typography.labelMedium, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 8.dp))
+    }
+}
+
 @Composable
 internal fun CloudListRow(
     name: String,
@@ -322,11 +340,12 @@ internal fun CloudListRow(
     selected: Boolean,
     menu: List<List<CloudMenuAction>>,
     leading: @Composable () -> Unit,
+    showFullName: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     ListItem(
         modifier = modifier,
-        headlineContent = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        headlineContent = { if (showFullName) Text(name) else Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         leadingContent = leading,
         trailingContent = {
             if (selecting) {

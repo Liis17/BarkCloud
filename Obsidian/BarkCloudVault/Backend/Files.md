@@ -176,3 +176,7 @@ PostgreSQL.
 [`ScheduleMessageConsumer.cs`](https://github.com/MassTransit/MassTransit/blob/v8.5.2/src/Scheduling/MassTransit.QuartzIntegration/QuartzIntegration/ScheduleMessageConsumer.cs)
 и
 [`ScheduledMessageJob.cs`](https://github.com/MassTransit/MassTransit/blob/v8.5.2/src/Scheduling/MassTransit.QuartzIntegration/QuartzIntegration/ScheduledMessageJob.cs).
+
+## Проверка вхождения в альбомы
+
+AlbumApi.ListFileAlbumMemberships принимает до 200 ID файлов и page_token, возвращает пары файл/альбом страницами до 500 связей. Требуется пользовательская сессия. Выборка ограничена альбомами владельца и его готовыми фото/видео; оригиналы только в корзине исключены. Курсор задаёт порядок по ID файла и альбома. Реализация: Features/Album/ListFileAlbumMemberships и AlbumStorage.ListMemberships. Изменений схемы БД нет.

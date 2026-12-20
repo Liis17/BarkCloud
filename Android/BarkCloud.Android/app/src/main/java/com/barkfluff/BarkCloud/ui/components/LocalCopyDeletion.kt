@@ -39,11 +39,66 @@ internal fun localCopyKeysFor(rows: List<MediaCloudState>, fileIds: Collection<S
  * подтверждение Android и только после одобрения разрешает облачное удаление. Отказ отменяет всё
  * удаление и показывает предупреждение.
  */
+internal data class VerifiedLocalCopy(val row: MediaCloudState, val uri: Uri)
+internal data class VerifiedCopyScan(val copies: List<VerifiedLocalCopy>, val incomplete: Boolean)
+
 internal class LocalCopyDeleter internal constructor(
     private val context: Context,
     private val requestSystemDelete: suspend (List<Uri>) -> Boolean,
     private val onCancelled: () -> Unit,
 ) {
+    suspend fun verifiedCopies(fileIds: Collection<String>): VerifiedCopyScan = withContext(Dispatchers.IO) {
+        val ids = fileIds.toSet()
+        if (ids.isEmpty()) return@withContext VerifiedCopyScan(emptyList(), false)
+        val rows = BarkCloudDatabase.get(context).mediaCloudStateDao().all()
+        val copies = mutableListOf<VerifiedLocalCopy>()
+        var incomplete = false
+        for (row in rows) {
+            if (row.cloudFileId !in ids || row.status != com.barkfluff.BarkCloud.data.gallery.MediaCloudStatus.IN_CLOUD) continue
+            val uri = DeviceMediaStore.uriForKey(row.mediaKey) ?: continue
+            val permission = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                if (row.isVideo) android.Manifest.permission.READ_MEDIA_VIDEO else android.Manifest.permission.READ_MEDIA_IMAGES
+            } else android.Manifest.permission.READ_EXTERNAL_STORAGE
+            val fullAccess = androidx.core.content.ContextCompat.checkSelfPermission(context, permission) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            try {
+                val fields = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
+                val cursor = context.contentResolver.query(uri, fields, null, null, null)
+                if (cursor == null) { incomplete = true; continue }
+                cursor.use {
+                    if (!it.moveToFirst()) {
+                        // With partial/denied media access, an empty cursor does not prove absence.
+                        if (!fullAccess) incomplete = true
+                    } else if (!it.isNull(1) && !it.isNull(2) && it.getLong(0) == row.mediaId &&
+                        it.getLong(1) == row.sizeBytes && it.getLong(2) == row.dateModifiedSeconds) {
+                        copies += VerifiedLocalCopy(row, uri)
+                    } else {
+                        incomplete = true // ID reused or bytes changed: do not request removal.
+                    }
+                }
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (_: Exception) { incomplete = true }
+        }
+        VerifiedCopyScan(copies.distinctBy { it.uri }, incomplete)
+    }
+
+    /** Only request the exact set counted in the dialog; never add newly discovered files here. */
+    suspend fun deleteVerifiedCopies(snapshot: List<VerifiedLocalCopy>): Boolean {
+        if (snapshot.isEmpty()) return true
+        val current = verifiedCopies(snapshot.mapNotNull { it.row.cloudFileId }).copies.toSet()
+        if (!current.containsAll(snapshot)) throw IllegalStateException(context.getString(R.string.gallery_trash_copies_changed))
+        if (!requestSystemDelete(snapshot.map { it.uri })) { onCancelled(); return false }
+        val app = context.applicationContext as BarkCloudApplication
+        withContext(Dispatchers.IO) {
+            val dao = BarkCloudDatabase.get(app).mediaCloudStateDao()
+            snapshot.forEach {
+                app.uploadQueue.cancelLiveForMediaKey(it.row.mediaKey)
+                dao.delete(it.row.mediaKey)
+            }
+        }
+        return true
+    }
+
     /** true — можно удалять в облаке (локальных копий нет или они удалены); false — удаление отменено. */
     suspend fun deleteLocalCopiesFirst(fileIds: Collection<String>): Boolean {
         if (fileIds.isEmpty()) return true

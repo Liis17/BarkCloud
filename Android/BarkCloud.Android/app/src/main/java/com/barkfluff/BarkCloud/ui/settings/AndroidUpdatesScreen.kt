@@ -193,9 +193,6 @@ fun AndroidUpdatesScreen(
                 onDelete = { showDeleteConfirmation = true },
             )
 
-            UpdatesSection(stringResource(R.string.android_updates_section_versions)) {
-                VersionsCard(state)
-            }
 
             UpdatesSection(stringResource(R.string.android_updates_section_settings)) {
                 ElevatedCard(Modifier.fillMaxWidth()) {
@@ -219,11 +216,6 @@ fun AndroidUpdatesScreen(
                 UpdatesSection(stringResource(R.string.android_updates_notes)) {
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Icon(Icons.Outlined.NewReleases, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                UpdateBadge(release.tag, UpdateBadgeKind.VERSION)
-                            }
-                            HorizontalDivider()
                             ReleaseNotesContent(notes)
                         }
                     }
@@ -280,9 +272,9 @@ private fun UpdateStatusCard(
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.elevatedCardColors(containerColor = visuals.container, contentColor = visuals.content),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface),
     ) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Box(
                     Modifier
@@ -302,8 +294,14 @@ private fun UpdateStatusCard(
                 }
             }
 
-            if (release != null && state.phase in TRANSITION_PHASES) {
-                VersionTransition(from = state.currentVersionName, to = release.versionName)
+            val latest = state.latestUnavailableTag ?: release?.versionName
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(R.string.android_updates_installed) + ": " +
+                    state.currentVersionName + " (" + state.currentVersionCode + ")", style = MaterialTheme.typography.bodyMedium)
+                if (latest != null && (latest != state.currentVersionName || (release != null && release.versionCode != state.currentVersionCode))) {
+                    val size = release?.apkSize?.takeIf { it > 0 }?.let { " · " + formatSize(context, it) }.orEmpty()
+                    Text(stringResource(R.string.android_updates_latest) + ": " + latest + size, style = MaterialTheme.typography.bodyMedium)
+                }
             }
 
             when (state.phase) {
@@ -356,7 +354,7 @@ private fun UpdateStatusCard(
                     Button(onClick = onInstall, modifier = Modifier.fillMaxWidth()) {
                         ButtonContent(Icons.Outlined.InstallMobile, stringResource(R.string.android_updates_install))
                     }
-                    OutlinedButton(onClick = onDelete, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = onDelete, modifier = Modifier.align(Alignment.End)) {
                         ButtonContent(Icons.Outlined.DeleteOutline, stringResource(R.string.android_updates_delete))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -399,59 +397,6 @@ private fun StatusError(message: String) {
             Text(message, style = MaterialTheme.typography.bodyMedium)
         }
     }
-}
-
-@Composable
-private fun VersionsCard(state: AndroidUpdateUiState) {
-    val context = LocalContext.current
-    val release = state.release?.takeIf { state.latestUnavailableTag == null }
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        VersionRow(
-            icon = Icons.Outlined.PhoneAndroid,
-            label = stringResource(R.string.android_updates_installed),
-            version = state.currentVersionName,
-            kind = UpdateBadgeKind.NEUTRAL,
-            versionCode = state.currentVersionCode,
-        )
-        state.latestUnavailableTag?.let { tag ->
-            HorizontalDivider()
-            VersionRow(
-                icon = Icons.Outlined.NewReleases,
-                label = stringResource(R.string.android_updates_latest_release),
-                version = tag,
-                kind = UpdateBadgeKind.VERSION,
-                versionCode = null,
-            )
-        }
-        release?.let {
-            HorizontalDivider()
-            VersionRow(
-                icon = Icons.Outlined.NewReleases,
-                label = stringResource(R.string.android_updates_latest),
-                version = it.versionName,
-                kind = UpdateBadgeKind.VERSION,
-                versionCode = it.versionCode,
-            )
-            HorizontalDivider()
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.android_updates_size)) },
-                leadingContent = { Icon(Icons.Outlined.Storage, contentDescription = null) },
-                trailingContent = { Text(formatSize(context, it.apkSize), style = MaterialTheme.typography.labelLarge) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun VersionRow(icon: ImageVector, label: String, version: String, kind: UpdateBadgeKind, versionCode: Long?) {
-    ListItem(
-        overlineContent = { Text(label) },
-        headlineContent = { UpdateBadge(version, kind, Modifier.padding(vertical = 4.dp)) },
-        supportingContent = versionCode?.let { code ->
-            { Text(stringResource(R.string.android_updates_version_code, code)) }
-        },
-        leadingContent = { Icon(icon, contentDescription = null) },
-    )
 }
 
 private data class PhaseVisuals(
@@ -514,11 +459,3 @@ private fun formatRetryAt(timestamp: Long): String =
 
 private const val DOWNLOAD_POLL_MILLIS = 1_000L
 private const val SECONDARY_TEXT_ALPHA = 0.8f
-private val TRANSITION_PHASES = setOf(
-    AndroidUpdatePhase.AVAILABLE,
-    AndroidUpdatePhase.DOWNLOADING,
-    AndroidUpdatePhase.WAITING,
-    AndroidUpdatePhase.VERIFYING,
-    AndroidUpdatePhase.READY,
-    AndroidUpdatePhase.FAILED,
-)

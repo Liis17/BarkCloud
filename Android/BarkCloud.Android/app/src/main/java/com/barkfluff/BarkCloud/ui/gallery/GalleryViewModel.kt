@@ -56,7 +56,10 @@ data class GalleryUiState(
     val autoUploadPolicy: AutoUploadNetworkPolicy = AutoUploadNetworkPolicy.OFF,
     val lastAutoUploadCount: Int = 0,
     val snackbar: String? = null,
+    val mediaScanSucceeded: Boolean = false,
 ) {
+    val cleanupKnownEmpty: Boolean get() = permissionGranted && mediaScanSucceeded && !isLoading &&
+        items.all { cloudStates[it.mediaKey] in setOf(MediaCloudStatus.IN_CLOUD, MediaCloudStatus.NOT_IN_CLOUD, MediaCloudStatus.QUEUED, MediaCloudStatus.UPLOADING) } && reclaimableCount == 0
     val reclaimableCount: Int get() = items.count { cloudStates[it.mediaKey] == MediaCloudStatus.IN_CLOUD }
     val reclaimableBytes: Long get() = items.sumOf {
         if (cloudStates[it.mediaKey] == MediaCloudStatus.IN_CLOUD) it.sizeBytes.coerceAtLeast(0) else 0L
@@ -121,12 +124,12 @@ class GalleryViewModel(
         _state.update { it.copy(isLoading = true) }
         try {
             val items = DeviceMediaStore.query(appContext)
-            _state.update { it.copy(isLoading = false, items = items) }
+            _state.update { it.copy(isLoading = false, items = items, mediaScanSucceeded = true) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             _state.update { it.copy(isLoading = false) }
             throw e
         } catch (e: Exception) {
-            _state.update { it.copy(isLoading = false, snackbar = e.message) }
+            _state.update { it.copy(isLoading = false, mediaScanSucceeded = false, snackbar = e.message) }
         }
     }
 
@@ -294,12 +297,12 @@ class GalleryViewModel(
         return fileIds.size
     }
 
-    suspend fun addFavorites(fileIds: List<String>): Set<String> {
+    suspend fun addFavorites(fileIds: List<String>, remove: Boolean = false): Set<String> {
         if (deletionState.value.isBusy) return emptySet()
         val added = linkedSetOf<String>()
         fileIds.forEach { fileId ->
             try {
-                cloudRepository.addFavorite(fileId)
+                if (remove) cloudRepository.removeFavorite(fileId) else cloudRepository.addFavorite(fileId)
                 added += fileId
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

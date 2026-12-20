@@ -68,8 +68,11 @@ class FileTransferService(
     }
 
     /** Информация о хранилище (использовано / лимит, в байтах). */
-    suspend fun storageInfo(): StorageInfo {
-        val resp = grpc.filesStub().getUserStorageInfo(GetUserStorageInfoRequest.getDefaultInstance())
+    suspend fun storageInfo(waitForReconnect: Boolean = false): StorageInfo {
+        val stub = grpc.filesStub().let {
+            if (waitForReconnect) it.withWaitForReady().withDeadlineAfter(10, java.util.concurrent.TimeUnit.SECONDS) else it
+        }
+        val resp = stub.getUserStorageInfo(GetUserStorageInfoRequest.getDefaultInstance())
         return StorageInfo(
             resp.totalUsedStorage,
             resp.storageLimit,

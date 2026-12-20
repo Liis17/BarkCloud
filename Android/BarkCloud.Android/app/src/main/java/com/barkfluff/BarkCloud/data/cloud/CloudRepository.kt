@@ -319,6 +319,25 @@ class CloudRepository(
 
     // MARK: Избранное
 
+    suspend fun createPhotoArchive(ids: List<String>): barkcloud.files.FilesApiOuterClass.CreateArchiveResponse {
+        require(ids.size > 1)
+        return grpc.cloudStub().createArchive(barkcloud.files.FilesApiOuterClass.CreateArchiveRequest.newBuilder().addAllFileIds(ids.distinct()).build())
+    }
+
+    suspend fun mediaFavorite(asset: MediaAsset): Boolean? {
+        if (asset.origin != CloudMediaOrigin.OWN) return null
+        val kind = when (asset.kind) {
+            CloudMediaKind.PHOTO -> barkcloud.files.FilesApiOuterClass.SearchHitKind.SEARCH_HIT_KIND_PHOTO
+            CloudMediaKind.VIDEO -> barkcloud.files.FilesApiOuterClass.SearchHitKind.SEARCH_HIT_KIND_VIDEO
+            else -> return null
+        }
+        return try {
+            val hit = grpc.searchStub().withDeadlineAfter(4, TimeUnit.SECONDS).resolveHit(
+                barkcloud.files.FilesApiOuterClass.SearchHitReference.newBuilder().setId(asset.id).setKind(kind).build())
+            hit.takeIf { it.fileId == asset.id && it.kind == kind }?.favorite
+        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { null }
+    }
+
     suspend fun addFavorite(fileId: String) {
         grpc.cloudStub().addFavorite(AddFavoriteRequest.newBuilder().setFileId(fileId).build())
         listings?.invalidate()

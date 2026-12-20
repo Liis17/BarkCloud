@@ -2,6 +2,7 @@ using BarkCloud.Files.Features.Album.AddItemsToAlbum;
 using BarkCloud.Files.Features.Album.CreateAlbum;
 using BarkCloud.Files.Features.Album.DeleteAlbum;
 using BarkCloud.Files.Features.Album.ListAlbumItems;
+using BarkCloud.Files.Features.Album.ListFileAlbumMemberships;
 using BarkCloud.Files.Features.Album.ListAlbums;
 using BarkCloud.Files.Features.Album.RemoveItemsFromAlbum;
 using BarkCloud.Files.Features.Album.UpdateAlbum;
@@ -31,6 +32,9 @@ public class AlbumApiService : AlbumApi.AlbumApiBase
     {
         _mediator = mediator;
     }
+
+    public override Task<ListFileAlbumMembershipsResponse> ListFileAlbumMemberships(ListFileAlbumMembershipsRequest request, ServerCallContext context) =>
+        _mediator.Send(new ListFileAlbumMembershipsCommand(request.FileIds, request.PageToken), context.CancellationToken);
 
     public override Task<AlbumInfo> CreateAlbum(CreateAlbumRequest request, ServerCallContext context)
     {

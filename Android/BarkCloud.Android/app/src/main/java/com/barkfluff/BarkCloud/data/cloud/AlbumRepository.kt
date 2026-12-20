@@ -31,6 +31,50 @@ class AlbumRepository(
     private val listings: CloudListingCache? = null,
 ) {
 
+    /** Only positive server-confirmed matches disable a choice. Never turn an error into membership. */
+    internal suspend fun lockedAlbums(fileIds: Collection<String>, albumIds: Collection<String>): Set<String> {
+        val wanted = fileIds.distinct()
+        if (wanted.isEmpty() || albumIds.isEmpty()) return emptySet()
+        val candidates = albumIds.toHashSet()
+        val matches = mutableMapOf<String, MutableSet<String>>()
+        val stub = grpc.albumStub().withDeadlineAfter(12, TimeUnit.SECONDS)
+        try {
+            for (chunk in wanted.chunked(200)) {
+                val tokens = mutableSetOf<String>()
+                var cursor = ""
+                do {
+                    if (!tokens.add(cursor)) return emptySet()
+                    val page = stub.listFileAlbumMemberships(barkcloud.files.FilesApiOuterClass.ListFileAlbumMembershipsRequest
+                        .newBuilder().addAllFileIds(chunk).setPageToken(cursor).build())
+                    for (row in page.membershipsList) if (row.fileId in chunk && row.albumId in candidates) {
+                        matches.getOrPut(row.albumId) { mutableSetOf() }.add(row.fileId)
+                    }
+                    cursor = page.nextPageToken
+                } while (cursor.isNotEmpty())
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (error: Exception) {
+            if (io.grpc.Status.fromThrowable(error).code != io.grpc.Status.Code.UNIMPLEMENTED) return emptySet()
+            // Older server: bounded, live reads (not a stale listing cache). Unscanned remains selectable.
+            matches.clear()
+            if (wanted.size > 100) return emptySet()
+            val legacy = grpc.albumStub().withDeadlineAfter(3, TimeUnit.SECONDS)
+            try {
+                for (album in albumIds.take(8)) {
+                    val req = ListAlbumItemsRequest.newBuilder().setAlbumId(album).setLimit(50)
+                    for (i in 0 until 2) {
+                        val page = legacy.listAlbumItems(req.build())
+                        val found = matches.getOrPut(album) { mutableSetOf() }
+                        page.itemsList.forEach { if (it.file.id in wanted) found.add(it.file.id) }
+                        if (found.size == wanted.size || !page.hasNextCursorAddedAt()) break
+                        req.setCursorAddedAt(page.nextCursorAddedAt).setCursorFileId(page.nextCursorFileId)
+                    }
+                }
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { /* positives only */ }
+        }
+        return matches.filterValues { it.size == wanted.size }.keys.toSet()
+    }
+
     suspend fun listAlbums(
         limit: Int = 50,
         cursorUpdatedAtMillis: Long? = null,

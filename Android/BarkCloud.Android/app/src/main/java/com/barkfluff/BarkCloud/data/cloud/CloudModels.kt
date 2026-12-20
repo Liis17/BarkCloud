@@ -138,6 +138,7 @@ data class CloudFileEntry(
     val fileId: String,  // ID блоба
     val name: String,
     val asset: MediaAsset,
+    val videoDurationSeconds: Double? = null,
 ) {
     companion object {
         fun from(d: FileEntryDetailed): CloudFileEntry = CloudFileEntry(
@@ -145,6 +146,8 @@ data class CloudFileEntry(
             fileId = d.entry.fileId,
             name = d.entry.name,
             asset = MediaAsset.from(d.file),
+            videoDurationSeconds = d.file.takeIf { it.hasVideoMeta() && it.videoMeta.hasDurationSeconds() }
+                ?.videoMeta?.durationSeconds?.takeIf { it.isFinite() && it > 0 },
         )
     }
 }

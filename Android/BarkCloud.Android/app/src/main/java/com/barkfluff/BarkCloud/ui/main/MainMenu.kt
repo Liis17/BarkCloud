@@ -21,6 +21,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.barkfluff.BarkCloud.grpc.ServerSettings
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
@@ -33,6 +37,11 @@ import com.barkfluff.BarkCloud.net.FileTransferService
 import com.barkfluff.BarkCloud.ui.components.RemoteImage
 import com.barkfluff.BarkCloud.ui.upload.UploadQueueUiState
 
+// A single last-good result per active session; never show another account's quota.
+private data class StorageScope(val server: String, val account: String?, val generation: Long)
+private object LastProfileStorage {
+    var entry by mutableStateOf<Pair<StorageScope, FileTransferService.StorageInfo>?>(null)
+}
 private enum class AccountMenuDestination {
     SETTINGS,
     UPLOADS,
@@ -51,17 +60,32 @@ internal fun MainMenu(
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     var accountDialogOpen by remember { mutableStateOf(false) }
     var pendingNavigation by remember { mutableStateOf<AccountMenuDestination?>(null) }
-    var storageInfo by remember { mutableStateOf<FileTransferService.StorageInfo?>(null) }
-    var storageLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(accountDialogOpen) {
-        if (accountDialogOpen) {
+    val generation by app.globalParam.identityGeneration.collectAsStateWithLifecycle()
+    val serverRevision by ServerSettings.changes.collectAsStateWithLifecycle()
+    val owner = remember(generation, serverRevision) {
+        StorageScope(ServerSettings.serverKey, app.globalParam.persistedUserId(), generation)
+    }
+    val storageInfo = LastProfileStorage.entry?.takeIf { it.first == owner }?.second
+    var storageLoading by remember(owner, accountDialogOpen) { mutableStateOf(accountDialogOpen && storageInfo == null) }
+    val online by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(accountDialogOpen, owner, online, lifecycle) {
+        if (!accountDialogOpen) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             viewModel.refreshAutoUploadPolicy()
             storageLoading = true
-            storageInfo = null
-            runCatching { app.fileTransfer.storageInfo() }.onSuccess {
-                storageInfo = it
-            }
-            storageLoading = false
+            try {
+                val info = app.fileTransfer.storageInfo(waitForReconnect = true)
+                if (owner.server == ServerSettings.serverKey &&
+                    owner.account == app.globalParam.persistedUserId() &&
+                    owner.generation == app.globalParam.identityGeneration.value) {
+                    LastProfileStorage.entry = owner to info
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Offline or temporary server error: preserve the last good answer.
+            } finally { storageLoading = false }
         }
     }
     LaunchedEffect(accountDialogOpen, pendingNavigation) {
@@ -113,7 +137,8 @@ internal fun MainMenu(
             username = profile?.username,
             avatarUrl = avatarUrl,
             storageInfo = storageInfo,
-            storageLoading = storageLoading,
+            storageLoading = storageLoading && storageInfo == null,
+            cleanupEnabled = !state.cleanupKnownEmpty,
             uploadState = uploadState,
             reclaimableBytes = state.reclaimableBytes,
             onOpenUploads = { accountDialogOpen = false; pendingNavigation = AccountMenuDestination.UPLOADS },

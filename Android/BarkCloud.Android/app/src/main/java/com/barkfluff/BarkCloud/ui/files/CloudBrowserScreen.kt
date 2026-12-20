@@ -360,8 +360,8 @@ fun CloudBrowserScreen(
                         state = gridState,
                         userScrollEnabled = !dragging,
                         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = bottomPadding),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.4.dp),
                     ) {
                         if (state.crumbs.isNotEmpty()) {
                             item(span = { GridItemSpan(maxLineSpan) }) { Breadcrumbs(state.crumbs.map { it.id to it.name }, onOpenFolder) }
@@ -428,6 +428,7 @@ fun CloudBrowserScreen(
                                 selected = cloudFileKey(file.id) in state.selected,
                                 menu = remember(file, labels) { fileMenu(file) },
                                 leading = { CloudFileListLeading(file) },
+                                showFullName = true,
                             )
                         }
                         if (state.isLoadingMore) {

@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import com.barkfluff.BarkCloud.ui.components.HideStatusBarInDialog
 import com.barkfluff.BarkCloud.ui.components.viewerStatusBarPadding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -107,7 +106,6 @@ fun DeviceMediaViewer(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        HideStatusBarInDialog()
         AnimatedVisibility(
             visibleState = visibility,
             modifier = Modifier.fillMaxSize().zIndex(1f),
@@ -283,7 +281,7 @@ private fun DeviceMediaPager(
                                 tint = Color.White,
                             )
                         }
-                        Text(text = currentMedia.name, color = Color.White, modifier = Modifier.weight(1f))
+                        Text(text = currentMedia.name, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, color = Color.White, modifier = Modifier.weight(1f))
                     }
                     Row(
                         modifier = Modifier

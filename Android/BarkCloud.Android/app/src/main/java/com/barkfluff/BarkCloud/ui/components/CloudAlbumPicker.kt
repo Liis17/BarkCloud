@@ -33,6 +33,8 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -103,8 +105,15 @@ internal fun CloudAlbumPickerDialog(
     enabled: Boolean,
     onPick: (List<AlbumCard>) -> Unit,
     onDismiss: () -> Unit,
+    fileIds: List<String> = emptyList(),
 ) {
-    var selected by remember(albums) { mutableStateOf<Set<String>>(emptySet()) }
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.barkfluff.BarkCloud.BarkCloudApplication
+    var locked by remember(albums, fileIds) { mutableStateOf(emptySet<String>()) }
+    var selected by remember(albums, fileIds) { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(albums, fileIds) {
+        locked = app.albumRepository.lockedAlbums(fileIds, albums.map { it.id })
+        selected = selected - locked
+    }
     val selecting = selected.isNotEmpty()
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -145,8 +154,9 @@ internal fun CloudAlbumPickerDialog(
                                 album = album,
                                 selecting = selecting,
                                 selected = album.id in selected,
+                                locked = album.id in locked,
                                 modifier = Modifier.combinedClickable(
-                                    enabled = enabled,
+                                    enabled = enabled && album.id !in locked,
                                     onClick = {
                                         if (selecting) selected = selected.toggled(album.id)
                                         else onPick(listOf(album))
@@ -170,7 +180,7 @@ internal fun CloudAlbumPickerDialog(
                     TextButton(onClick = onDismiss) { Text(stringResource(R.string.viewer_action_cancel)) }
                     if (selecting) {
                         Button(
-                            onClick = { onPick(albums.filter { it.id in selected }) },
+                            onClick = { onPick(albums.filter { it.id in selected && it.id !in locked }) },
                             enabled = enabled,
                             modifier = Modifier.padding(start = 8.dp),
                         ) { Text(stringResource(R.string.album_picker_add, selected.size)) }
@@ -186,6 +196,7 @@ private fun AlbumPickerCell(
     album: AlbumCard,
     selecting: Boolean,
     selected: Boolean,
+    locked: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -215,7 +226,11 @@ private fun AlbumPickerCell(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (selecting) {
+            if (locked) {
+                Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .60f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Lock, contentDescription = null, tint = androidx.compose.ui.graphics.Color.White)
+                }
+            } else if (selecting) {
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = if (selected) 0.22f else 0f)))
                 Icon(
                     if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
@@ -233,7 +248,7 @@ private fun AlbumPickerCell(
             modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp),
         )
         Text(
-            formatChildCount(context, album.itemsCount),
+            if (locked) stringResource(R.string.album_picker_already_member) else formatChildCount(context, album.itemsCount),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 4.dp),

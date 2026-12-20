@@ -4,6 +4,7 @@ namespace BarkCloud.Files.Persistence;
 
 public interface IAlbumStorage
 {
+    Task<List<AlbumMembershipKey>> ListMemberships(long owner, Guid[] ids, AlbumMembershipKey? after, int limit, CancellationToken ct);
     Task<Album?> GetAlbum(Guid id, CancellationToken cancellationToken = default);
     Task<bool> AlbumNameExists(long ownerId, string name, CancellationToken cancellationToken = default);
     Task<Album> AddAlbum(Album album, CancellationToken cancellationToken = default);
