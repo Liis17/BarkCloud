@@ -40,6 +40,19 @@ class SettingsProfileUiTest {
         }
     }
 
+    @Test fun widgetTrashRouteOpensTrashAndNavigatesBack() {
+        compose.setContent {
+            BarkCloudTheme {
+                NoticeHost {
+                    MainScreen(deepLink = DeepLinkEvent(Uri.parse("barkcloud://trash"), sequence = 1), onSignOut = {})
+                }
+            }
+        }
+        compose.onNodeWithText(compose.activity.getString(R.string.tab_trash)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.files_back)).performClick()
+        compose.onNodeWithContentDescription("Меню аккаунта").assertIsDisplayed()
+    }
+
     @Test fun settingsGroupsAreReachableAndAvatarBelongsToProfile() {
         compose.setContent {
             BarkCloudTheme {

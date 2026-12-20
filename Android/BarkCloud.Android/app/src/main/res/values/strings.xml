@@ -643,4 +643,14 @@
     <string name="cloud_props_audio">Музыка</string>
     <string name="cloud_props_documents">Документы</string>
     <string name="cloud_props_other">Другие файлы</string>
+    <string name="album_picker_already_member">Уже в этом альбоме</string>
+    <string name="gallery_trash_action">В корзину</string>
+    <string name="gallery_trash_count">В облаке: %1$d</string>
+    <string name="gallery_trash_device_check">Удалить также с устройства (%1$d)</string>
+    <string name="gallery_trash_copies_unknown">Не все локальные копии удалось проверить. Непроверенные файлы останутся на устройстве.</string>
+    <string name="gallery_trash_checking">Проверяем копии на устройстве…</string>
+    <string name="gallery_trash_local_only">Только с устройства (%1$d)</string>
+    <string name="gallery_selection_summary">Выбрано: %1$d · %2$s</string>
+    <string name="gallery_favorite_removed">Убрано из избранного: %1$d из %2$d</string>
+    <string name="gallery_trash_copies_changed">Копии на устройстве изменились. Откройте подтверждение ещё раз.</string>
 </resources>

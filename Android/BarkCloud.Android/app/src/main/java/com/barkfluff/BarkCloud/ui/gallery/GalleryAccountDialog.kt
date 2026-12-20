@@ -74,6 +74,7 @@ internal fun GalleryAccountDialog(
     onFreeDeviceSpace: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
+    cleanupEnabled: Boolean = true,
 ) {
     val scrollState = rememberScrollState()
     Dialog(
@@ -141,45 +142,40 @@ internal fun GalleryAccountDialog(
                 HorizontalDivider()
                 GalleryStorageCard(storage = storageInfo, loading = storageLoading)
 
-                HorizontalDivider()
-                val uploadsLabel = if (uploadState.pendingErrorCount > 0) {
-                    stringResource(R.string.gallery_open_uploads_error_count, uploadState.pendingErrorCount)
-                } else {
-                    stringResource(R.string.gallery_open_uploads)
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable(role = Role.Button, onClick = onOpenUploads)
-                        .semantics(mergeDescendants = true) { contentDescription = uploadsLabel },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(stringResource(R.string.gallery_uploads_title), style = MaterialTheme.typography.titleSmall)
-                    if (uploadState.pendingErrorCount > 0) {
-                        Text(
-                            stringResource(R.string.gallery_upload_error_count, uploadState.pendingErrorCount),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                if (uploadState.isActive) {
+                    HorizontalDivider()
+                    val uploadsLabel = if (uploadState.pendingErrorCount > 0) {
+                        stringResource(R.string.gallery_open_uploads_error_count, uploadState.pendingErrorCount)
+                    } else {
+                        stringResource(R.string.gallery_open_uploads)
                     }
-                }
-                if (uploadState.pendingJobs.isEmpty()) {
-                    Text(
-                        stringResource(R.string.gallery_uploads_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable(role = Role.Button, onClick = onOpenUploads)
+                            .semantics(mergeDescendants = true) { contentDescription = uploadsLabel },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.gallery_uploads_title), style = MaterialTheme.typography.titleSmall)
+                        if (uploadState.pendingErrorCount > 0) {
+                            Text(
+                                stringResource(R.string.gallery_upload_error_count, uploadState.pendingErrorCount),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                     GalleryAccountUploadRow(uploadState.pendingJobs, onOpenUploads)
                 }
 
                 HorizontalDivider()
-                FilledTonalButton(
+                androidx.compose.material3.TextButton(
                     onClick = onFreeDeviceSpace,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    enabled = cleanupEnabled,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = MaterialTheme.shapes.large,
                 ) {
                     Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -197,9 +193,9 @@ internal fun GalleryAccountDialog(
                 }
 
                 HorizontalDivider()
-                OutlinedButton(
+                androidx.compose.material3.TextButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = MaterialTheme.shapes.large,
                 ) {
                     Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(20.dp))

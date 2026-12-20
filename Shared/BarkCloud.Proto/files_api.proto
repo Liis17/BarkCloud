@@ -158,7 +158,21 @@ message StorageCutoverStatus {
 }
 message StorageCutoversResponse { repeated StorageCutoverStatus cutovers = 1; }
 
+message ListFileAlbumMembershipsRequest {
+  repeated string file_ids = 1; // Up to 200 distinct file IDs.
+  string page_token = 2;
+}
+message FileAlbumMembership {
+  string file_id = 1;
+  string album_id = 2;
+}
+message ListFileAlbumMembershipsResponse {
+  repeated FileAlbumMembership memberships = 1;
+  string next_page_token = 2;
+}
+
 service AlbumApi {
+  rpc ListFileAlbumMemberships (ListFileAlbumMembershipsRequest) returns (ListFileAlbumMembershipsResponse);
   rpc CreateAlbum         (CreateAlbumRequest)         returns (AlbumInfo);            // Создать альбом
   rpc UpdateAlbum         (UpdateAlbumRequest)         returns (AlbumInfo);            // Изменить имя / описание / обложку
   rpc DeleteAlbum         (DeleteAlbumRequest)         returns (CloudEmpty);           // Удалить альбом

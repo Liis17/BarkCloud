@@ -64,6 +64,10 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import com.barkfluff.BarkCloud.ui.components.PullRefreshHaptics
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -221,6 +225,29 @@ fun GalleryScreen(
     val selectedCloudIds = state.selected
         .filter { it.startsWith(CLOUD_SELECTION_PREFIX) }
         .map { it.removePrefix(CLOUD_SELECTION_PREFIX) }
+
+    val selectedAssets = remember(cloudAssets, state.selected) {
+        val ids = selectedCloudIds.toSet()
+        cloudAssets.filter { it.id in ids }
+    }
+    var allFavorites by remember(state.selected) { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var editingFavorites by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    LaunchedEffect(selectedAssets, state.selected) {
+        allFavorites = false
+        // Larger selections still support idempotent Add without hundreds of status lookups.
+        if (selectedCloudIds.size in 1..24 && selectedAssets.size == selectedCloudIds.size && selectedDeviceMediaKeys.isEmpty()) {
+            allFavorites = kotlinx.coroutines.withTimeoutOrNull(5_000) {
+                selectedAssets.chunked(4).all { batch ->
+                    coroutineScope { batch.map { asset -> async { app.cloudRepository.mediaFavorite(asset) } }.all { it.await() == true } }
+                }
+            } == true
+        }
+    }
+    if (showDetails && state.selecting) {
+        GallerySelectionDetails(selectedAssets, viewModel.selectedDeviceTargets(selectedDeviceMediaKeys)) { showDetails = false }
+    }
 
     val selectableKeys = remember(dateSections) { dateSections.flatMap { section -> section.items.map { it.key } } }
     val timelineByKey = remember(timeline) { timeline.associateBy { it.key } }
@@ -422,11 +449,6 @@ fun GalleryScreen(
 
     val localCopies = rememberLocalCopyDeleter()
 
-    /** Облачное удаление сначала удаляет копии на устройстве, иначе автозагрузка вернёт их в облако. */
-    fun deleteCloudOnly(fileIds: List<String>) {
-        scope.launch { if (localCopies.deleteLocalCopiesFirst(fileIds)) viewModel.deleteCloudOnly(fileIds) }
-    }
-
     LaunchedEffect(Unit) {
         val permissionGranted = permissions.all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
@@ -584,10 +606,25 @@ fun GalleryScreen(
                 modifier = Modifier.onSizeChanged { selectionToolbarHeightPx = it.height }
                     .windowInsetsPadding(WindowInsets.navigationBars),
                 actions = state.selectionActions,
-                isBusy = deletionState.isBusy || state.isQueueing || loadingAlbums,
+                isBusy = deletionState.isBusy || state.isQueueing || loadingAlbums || downloading || editingFavorites,
                 isQueueing = state.isQueueing,
                 isSharing = sharer.isPreparing,
                 isLoadingAlbums = loadingAlbums,
+                allFavorites = allFavorites,
+                hasDownload = selectedCloudIds.isNotEmpty() && selectedDeviceMediaKeys.isEmpty(),
+                onInfo = { showDetails = true },
+                onDownload = {
+                    if (!downloading) scope.launch {
+                        downloading = true
+                        val message = try {
+                            downloadGallerySelection(context, selectedCloudIds, selectedAssets)
+                            R.string.viewer_action_download_complete
+                        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                        catch (error: Exception) { com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error) }
+                        finally { downloading = false }
+                        snackbarHostState.showSnackbar(context.getString(message))
+                    }
+                },
                 onShare = {
                     sharer.share(
                         cloud = selectedCloudIds.mapNotNull { id -> (timelineByKey["$CLOUD_SELECTION_PREFIX$id"] as? PhotoTimelineItem.Cloud)?.asset },
@@ -604,10 +641,12 @@ fun GalleryScreen(
                 },
                 onFavorite = {
                     scope.launch {
-                        val added = viewModel.addFavorites(selectedCloudIds)
+                        editingFavorites = true
+                        val remove = allFavorites
+                        val added = try { viewModel.addFavorites(selectedCloudIds, remove = remove) } finally { editingFavorites = false }
                         viewModel.removeSelection(added.map { "$CLOUD_SELECTION_PREFIX$it" }.toSet())
                         snackbarHostState.showSnackbar(
-                            context.getString(R.string.gallery_favorite_result, added.size, selectedCloudIds.size),
+                            context.getString(if (remove) R.string.gallery_favorite_removed else R.string.gallery_favorite_result, added.size, selectedCloudIds.size),
                         )
                     }
                 },
@@ -635,6 +674,7 @@ fun GalleryScreen(
     albumPick?.let { choices ->
         CloudAlbumPickerDialog(
             albums = choices,
+            fileIds = selectedCloudIds,
             enabled = !deletionState.isBusy,
             onPick = { picked ->
                 albumPick = null
@@ -695,46 +735,65 @@ fun GalleryScreen(
     }
 
     if (deleteDialogOpen) {
+        val ids = remember { selectedCloudIds.toList() }
+        val localKeys = remember { selectedDeviceMediaKeys.toList() }
+        var copies by remember { mutableStateOf<List<com.barkfluff.BarkCloud.ui.components.VerifiedLocalCopy>?>(null) }
+        var failed by remember { mutableStateOf(false) }
+        var checked by remember { mutableStateOf(true) }
+        LaunchedEffect(ids) {
+            try {
+                val scan = localCopies.verifiedCopies(ids)
+                copies = scan.copies
+                failed = scan.incomplete
+            }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (_: Exception) { failed = true }
+        }
         AlertDialog(
             onDismissRequest = { deleteDialogOpen = false },
-            title = { Text(stringResource(R.string.gallery_delete_selected_title)) },
+            title = { Text(stringResource(if (ids.isEmpty()) R.string.gallery_delete_selected_title else R.string.gallery_trash_action)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    photoDeleteActions(state.selectionActions).forEach { action ->
-                        TextButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !deletionState.isBusy,
-                            onClick = {
-                                deleteDialogOpen = false
-                                when (action) {
-                                    PhotoDeleteAction.DEVICE -> beginDeviceDelete(
-                                        DeviceDeleteMode.KEEP_CLOUD,
-                                        selectedDeviceMediaKeys,
-                                        emptyList(),
-                                    )
-                                    PhotoDeleteAction.CLOUD -> deleteCloudOnly(selectedCloudIds)
-                                    PhotoDeleteAction.BOTH -> beginDeviceDelete(
-                                        DeviceDeleteMode.EVERYWHERE,
-                                        selectedDeviceMediaKeys,
-                                        selectedCloudIds,
-                                    )
-                                }
-                            },
-                        ) {
-                            Text(
-                                when (action) {
-                                    PhotoDeleteAction.DEVICE -> stringResource(R.string.gallery_delete_device_count, state.selectionActions.deviceCount)
-                                    PhotoDeleteAction.CLOUD -> stringResource(R.string.gallery_delete_cloud_count, state.selectionActions.cloudCount)
-                                    PhotoDeleteAction.BOTH -> stringResource(R.string.gallery_delete_both_count, state.selectionActions.deleteCount)
-                                },
-                            )
+                Column {
+                    if (ids.isNotEmpty()) {
+                        Text(stringResource(R.string.gallery_trash_count, ids.size))
+                        when {
+                            !copies.isNullOrEmpty() -> Row(
+                                Modifier.fillMaxWidth().then(Modifier.toggleable(value = checked, role = androidx.compose.ui.semantics.Role.Checkbox) { checked = it }),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                androidx.compose.material3.Checkbox(checked = checked, onCheckedChange = null)
+                                Text(stringResource(R.string.gallery_trash_device_check, copies.orEmpty().size), Modifier.padding(8.dp))
+                            }
+                            copies == null && !failed -> Text(stringResource(R.string.gallery_trash_checking))
                         }
-                    }
+                        if (failed) Text(stringResource(R.string.gallery_trash_copies_unknown))
+                        if (localKeys.isNotEmpty()) {
+                            TextButton(onClick = {
+                            deleteDialogOpen = false
+                            beginDeviceDelete(DeviceDeleteMode.KEEP_CLOUD, localKeys, emptyList())
+                            }) { Text(stringResource(R.string.gallery_trash_local_only, localKeys.size)) }
+                            TextButton(onClick = {
+                                deleteDialogOpen = false
+                                beginDeviceDelete(DeviceDeleteMode.EVERYWHERE, localKeys, ids)
+                            }) { Text(stringResource(R.string.gallery_delete_both_count, localKeys.size + ids.size)) }
+                        }
+                    } else Text(stringResource(R.string.gallery_delete_device_count, localKeys.size))
                 }
             },
             confirmButton = {
-                TextButton(onClick = { deleteDialogOpen = false }) { Text(stringResource(R.string.common_cancel)) }
+                TextButton(enabled = !deletionState.isBusy && (ids.isEmpty() || copies != null || failed), onClick = {
+                    val verified = if (checked) copies.orEmpty() else emptyList()
+                    deleteDialogOpen = false
+                    if (ids.isEmpty()) beginDeviceDelete(DeviceDeleteMode.KEEP_CLOUD, localKeys, emptyList())
+                    else scope.launch {
+                        try {
+                            if (verified.isEmpty() || localCopies.deleteVerifiedCopies(verified)) viewModel.deleteCloudOnly(ids)
+                        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                        catch (error: Exception) { snackbarHostState.showSnackbar(context.getString(com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error))) }
+                    }
+                }) { Text(stringResource(if (ids.isEmpty()) R.string.common_delete else R.string.gallery_trash_action)) }
             },
+            dismissButton = { TextButton(onClick = { deleteDialogOpen = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -831,11 +890,18 @@ internal fun GallerySelectionToolbar(
     onFavorite: () -> Unit,
     onAlbum: () -> Unit,
     onDelete: () -> Unit,
+    allFavorites: Boolean = false,
+    hasDownload: Boolean = false,
+    onInfo: () -> Unit = {},
+    onDownload: () -> Unit = {},
 ) {
     SelectionActionBar(
         modifier = modifier,
+        itemSpacing = 9.6.dp,
         actions = buildList {
             add(SelectionAction(Icons.Outlined.Share, stringResource(R.string.viewer_action_share), enabled = !isBusy, loading = isSharing, onClick = onShare))
+            add(SelectionAction(Icons.Outlined.Info, stringResource(R.string.viewer_action_info), enabled = !isBusy, onClick = onInfo))
+            if (hasDownload) add(SelectionAction(Icons.Outlined.FileDownload, stringResource(R.string.viewer_action_download), enabled = !isBusy, onClick = onDownload))
             if (actions.uploadCount > 0) {
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }
@@ -843,7 +909,7 @@ internal fun GallerySelectionToolbar(
                 add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, actions.cloudCount), enabled = !isBusy, loading = isLoadingAlbums, onClick = onAlbum))
             }
             if (actions.favoriteCount > 0) {
-                add(SelectionAction(Icons.Outlined.FavoriteBorder, stringResource(R.string.gallery_favorite_selected, actions.favoriteCount), enabled = !isBusy, onClick = onFavorite))
+                add(SelectionAction(if (allFavorites) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder, stringResource(if (allFavorites) R.string.favorites_remove_selected else R.string.gallery_favorite_selected, actions.favoriteCount), enabled = !isBusy, onClick = onFavorite))
             }
             if (actions.deleteCount > 0) {
                 add(SelectionAction(Icons.Outlined.Delete, stringResource(R.string.gallery_delete_selected, actions.deleteCount), enabled = !isBusy, onClick = onDelete))

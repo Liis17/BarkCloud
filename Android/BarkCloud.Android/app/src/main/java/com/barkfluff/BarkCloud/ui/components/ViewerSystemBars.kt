@@ -13,19 +13,27 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
-/**
- * Скрывает строку состояния, пока открыт полноэкранный просмотрщик (вызывается внутри его Dialog).
- * Свайп от края временно показывает её системным жестом.
- */
+/** Mirrors the viewer chrome without changing navigation bars or leaving the dialog window altered. */
 @Composable
-internal fun HideStatusBarInDialog() {
+internal fun ViewerStatusBarInDialog(visible: Boolean) {
     val view = LocalView.current
-    DisposableEffect(view) {
-        val window = (view.parent as? DialogWindowProvider)?.window ?: return@DisposableEffect onDispose { }
-        val controller = WindowCompat.getInsetsController(window, view)
+    val window = (view.parent as? DialogWindowProvider)?.window ?: return
+    val controller = androidx.compose.runtime.remember(window, view) { WindowCompat.getInsetsController(window, view) }
+    val type = WindowInsetsCompat.Type.statusBars()
+    DisposableEffect(window, view) {
+        val before = androidx.core.view.ViewCompat.getRootWindowInsets(view)?.isVisible(type)
+        val oldBehavior = controller.systemBarsBehavior
+        val oldLight = controller.isAppearanceLightStatusBars
+        controller.isAppearanceLightStatusBars = false
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.statusBars())
-        onDispose { controller.show(WindowInsetsCompat.Type.statusBars()) }
+        onDispose {
+            controller.systemBarsBehavior = oldBehavior
+            controller.isAppearanceLightStatusBars = oldLight
+            if (before == true) controller.show(type) else if (before == false) controller.hide(type)
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(controller, visible) {
+        if (visible) controller.show(type) else controller.hide(type)
     }
 }
 

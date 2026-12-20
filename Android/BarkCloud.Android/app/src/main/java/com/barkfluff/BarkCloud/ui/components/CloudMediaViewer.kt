@@ -158,6 +158,7 @@ internal fun CloudMediaViewerLayer(
         val infoExpanded = infoEnabled &&
             (panelState.currentValue == CloudMediaPanelAnchor.Expanded ||
                 panelState.targetValue == CloudMediaPanelAnchor.Expanded)
+        ViewerStatusBarInDialog(overlayVisible && !isZoomed && !infoExpanded)
         val offsetPx = panelState.offset.takeIf(Float::isFinite) ?: 0f
         val backdropAlpha = 1f - (offsetPx / heightPx.coerceAtLeast(1f)).coerceIn(0f, 1f) * 0.8f
 
@@ -346,7 +347,6 @@ fun CloudMediaViewer(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        HideStatusBarInDialog()
         NoticeHost {
             AnimatedVisibility(
                 visibleState = visibility,
@@ -474,11 +474,6 @@ private fun CloudMediaViewerContent(
     )
         ?: assetListTargetIndex?.let(assets::getOrNull)
         ?: return
-    val dateTimeText = remember(currentAsset.createdAtMillis) {
-        currentAsset.createdAtMillis.takeIf { it > 0L }?.let {
-            DateFormat.getDateTimeInstance().format(Date(it))
-        }.orEmpty()
-    }
     val infoState by infoViewModel.state.collectAsStateWithLifecycle()
     val jpegViewModel = currentAsset.jpegViewModel()
     val requiresJpeg = requiresJpegView(currentAsset.fileName, jpegViewModel != null)
@@ -703,7 +698,7 @@ private fun CloudMediaViewerContent(
                                     tint = Color.White,
                                 )
                             }
-                            Text(text = dateTimeText, color = Color.White, modifier = Modifier.weight(1f))
+                            Text(text = currentAsset.fileName, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, color = Color.White, modifier = Modifier.weight(1f))
                             CloudMediaActions(
                                 asset = currentAsset, infoEnabled = infoEnabled, onInfo = onInfo,
                                 onDelete = onDelete, scope = scope, overflowOnly = true,

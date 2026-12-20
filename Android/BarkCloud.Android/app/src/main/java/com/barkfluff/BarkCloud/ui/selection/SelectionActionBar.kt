@@ -38,10 +38,11 @@ internal data class SelectionAction(
 internal fun SelectionActionBar(
     actions: List<SelectionAction>,
     modifier: Modifier = Modifier,
+    itemSpacing: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     Box(modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
         HorizontalFloatingToolbar(expanded = true) {
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(itemSpacing)) {
                 actions.forEach { action ->
                     IconButton(
                         modifier = Modifier.size(48.dp).semantics { contentDescription = action.label },

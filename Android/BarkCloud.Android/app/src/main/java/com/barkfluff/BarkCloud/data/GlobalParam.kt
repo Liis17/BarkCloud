@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.data
 
 import android.content.Context
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,6 +15,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
     // (недействительный refresh) должна сразу вывести UI на вход, а не оставлять его без токенов.
     private val _sessionActive = sharedSessionActive.also { it.value = hasStoredSession() }
     val sessionActive: StateFlow<Boolean> = _sessionActive.asStateFlow()
+    val identityGeneration: StateFlow<Long> get() = sharedIdentityGeneration
     var onCacheIdentityChanging: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
     var onCacheIdentityChanged: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
 
@@ -46,6 +48,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
                 onCacheIdentityChanging?.invoke(previous, nextId)
                 cachedUserId = nextId
             }
+            sharedIdentityGeneration.update { it + 1 }
             onCacheIdentityChanged?.invoke(previous, nextId)
         }
 
@@ -63,6 +66,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
             cachedUserId = null
         }
         if (previous != null) onCacheIdentityChanged?.invoke(previous, null)
+        sharedIdentityGeneration.update { it + 1 }
         publishSessionState()
     }
 
@@ -100,6 +104,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
             cachedUserId = null
         }
         onCacheIdentityChanged?.invoke(previous, null)
+        sharedIdentityGeneration.update { it + 1 }
         publishSessionState()
     }
 
@@ -118,6 +123,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
     companion object {
         internal fun withTokenStore(store: TokenStoreAccess) = GlobalParam(store)
 
+        private val sharedIdentityGeneration = MutableStateFlow(0L)
         private val sharedSessionActive = MutableStateFlow(false)
     }
 }

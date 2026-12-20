@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
@@ -17,9 +18,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.LibraryAdd
 import androidx.compose.material3.DropdownMenu
@@ -98,6 +103,14 @@ internal fun CloudMediaActions(
     var menuOpen by remember(asset.id) { mutableStateOf(false) }
     var albums by remember(asset.id) { mutableStateOf<List<AlbumCard>?>(null) }
     var deleteConfirmation by remember(asset.id) { mutableStateOf(false) }
+    var favorite by remember(asset.viewerId) { mutableStateOf<Boolean?>(null) }
+    var changed by remember(asset.viewerId) { mutableStateOf(false) }
+    LaunchedEffect(asset.viewerId, overflowOnly, actions.favorite) {
+        if (!overflowOnly && actions.favorite) {
+            val result = app.cloudRepository.mediaFavorite(asset)
+            if (!changed) favorite = result
+        }
+    }
     val localCopies = rememberLocalCopyDeleter()
 
     val notices = rememberNoticeHostState()
@@ -139,18 +152,6 @@ internal fun CloudMediaActions(
     }
 
     val actionContent: @Composable () -> Unit = {
-        if (!overflowOnly && actions.album) {
-            CloudMediaActionButton(Icons.Outlined.LibraryAdd, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
-                runAction(CloudMediaAction.ALBUM) {
-                    albums = loadAllAlbums(app.albumRepository)
-                }
-            })
-        }
-        if (!overflowOnly && actions.favorite) {
-            CloudMediaActionButton(Icons.Outlined.FavoriteBorder, stringResource(R.string.media_add_favorite), runningAction == null, onClick = {
-                runAction(CloudMediaAction.FAVORITE, R.string.viewer_favorite_added) { app.cloudRepository.addFavorite(asset.id) }
-            })
-        }
         if (!overflowOnly && actions.share) {
             CloudMediaActionButton(
                 icon = Icons.Outlined.Share,
@@ -173,6 +174,47 @@ internal fun CloudMediaActions(
                     }
                 },
             )
+        }
+        if (!overflowOnly && actions.info) {
+            CloudMediaActionButton(
+                icon = Icons.Outlined.Info,
+                label = stringResource(R.string.viewer_action_info),
+                enabled = runningAction == null,
+                onClick = { menuOpen = false; onInfo() },
+            )
+        }
+        if (!overflowOnly && actions.album) {
+            CloudMediaActionButton(Icons.Outlined.LibraryAdd, stringResource(R.string.viewer_action_album), runningAction == null, onClick = {
+                runAction(CloudMediaAction.ALBUM) {
+                    albums = loadAllAlbums(app.albumRepository)
+                }
+            })
+        }
+        if (!overflowOnly && actions.download) {
+            CloudMediaActionButton(
+                icon = Icons.Outlined.FileDownload,
+                label = stringResource(R.string.viewer_action_download),
+                loading = runningAction == CloudMediaAction.DOWNLOAD,
+                enabled = runningAction == null,
+                onClick = {
+                    runAction(CloudMediaAction.DOWNLOAD, R.string.viewer_action_download_complete) {
+                        val target = cloudMediaStoreTarget(asset.isVideo, MimeIcon.mimeFor(asset.fileName))
+                        withCloudOriginal(asset, app.fileCache, { fileId -> app.sharedRepository.getSharedFileDownloadUrl(fileId) }) { original ->
+                            saveToMediaStore(context, original, asset.fileName, target)
+                        }
+                    }
+                },
+            )
+        }
+        if (!overflowOnly && actions.favorite) {
+            CloudMediaActionButton(if (favorite == true) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder, stringResource(if (favorite == true) R.string.favorites_remove else R.string.media_add_favorite), runningAction == null, onClick = {
+                runAction(CloudMediaAction.FAVORITE) {
+                    val remove = favorite == true
+                    if (remove) app.cloudRepository.removeFavorite(asset.id) else app.cloudRepository.addFavorite(asset.id)
+                    changed = true
+                    favorite = !remove
+                }
+            })
         }
         if (overflowOnly && actions.copy) {
             CloudMediaActionButton(
@@ -198,39 +240,14 @@ internal fun CloudMediaActions(
                 },
             )
         }
-        if (overflowOnly && actions.download) {
-            CloudMediaActionButton(
-                icon = Icons.Outlined.Download,
-                menuItem = true,
-                label = stringResource(R.string.viewer_action_download),
-                loading = runningAction == CloudMediaAction.DOWNLOAD,
-                enabled = runningAction == null,
-                onClick = {
-                    runAction(CloudMediaAction.DOWNLOAD, R.string.viewer_action_download_complete) {
-                        val target = cloudMediaStoreTarget(asset.isVideo, MimeIcon.mimeFor(asset.fileName))
-                        withCloudOriginal(asset, app.fileCache, { fileId -> app.sharedRepository.getSharedFileDownloadUrl(fileId) }) { original ->
-                            saveToMediaStore(context, original, asset.fileName, target)
-                        }
-                    }
-                },
-            )
-        }
-        if (overflowOnly && actions.info) {
-            CloudMediaActionButton(
-                icon = Icons.Outlined.Info,
-                menuItem = true,
-                label = stringResource(R.string.viewer_action_info),
-                enabled = runningAction == null,
-                onClick = { menuOpen = false; onInfo() },
-            )
-        }
-        if (!overflowOnly && actions.delete) {
+        if (overflowOnly && actions.delete) {
             CloudMediaActionButton(
                 icon = Icons.Outlined.Delete,
+                menuItem = true,
                 label = stringResource(R.string.viewer_action_delete),
                 loading = runningAction == CloudMediaAction.DELETE,
                 enabled = runningAction == null,
-                onClick = { deleteConfirmation = true },
+                onClick = { menuOpen = false; deleteConfirmation = true },
             )
         }
     }
@@ -250,11 +267,15 @@ internal fun CloudMediaActions(
             ) { actionContent() }
         }
     } else {
-        HorizontalFloatingToolbar(expanded = true, modifier = modifier) { actionContent() }
+        androidx.compose.material3.Surface(modifier = modifier, shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            androidx.compose.foundation.layout.Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)) { actionContent() }
+        }
     }
     albums?.let { choices ->
         CloudAlbumPickerDialog(
             albums = choices,
+            fileIds = listOf(asset.id),
             enabled = runningAction == null,
             onPick = { picked ->
                 runAction(CloudMediaAction.ALBUM, R.string.viewer_album_added) {

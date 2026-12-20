@@ -84,6 +84,7 @@ object ServerSettings {
             prefs?.getBoolean("allow_self_signed", false) ?: false,
         ).config ?: d
     }
+    val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val serverKey: String get() = cachedServerKey.get()
     val host: String get() = config.host
     val identityPort: Int get() = config.identityPort
@@ -108,6 +109,7 @@ object ServerSettings {
             .apply()
         if (changed) {
             cachedServerKey.invalidate()
+            changes.value += 1
             onChanged?.invoke()
         }
     }

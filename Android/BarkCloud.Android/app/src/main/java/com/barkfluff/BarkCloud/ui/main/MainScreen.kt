@@ -300,7 +300,7 @@ fun MainScreen(
             }
 
             navigation(startDestination = "trash/root", route = "trash") {
-                composable("trash/root") {
+                drillIn("trash/root") {
                     TrashScreen(onNavigateUp = { navController.popBackStack() })
                 }
             }

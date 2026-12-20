@@ -10,6 +10,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.barkfluff.BarkCloud.data.upload.UploadDestination
@@ -36,7 +38,7 @@ class GalleryAccountDialogUiTest {
                     avatarUrl = null,
                     storageInfo = null,
                     storageLoading = false,
-                    uploadState = UploadQueueUiState(listOf(job())),
+                    uploadState = UploadQueueUiState(listOf(job()), workerRunning = true),
                     reclaimableBytes = 0,
                     onOpenUploads = { opened.incrementAndGet() },
                     onFreeDeviceSpace = {},
@@ -49,6 +51,27 @@ class GalleryAccountDialogUiTest {
         compose.onNodeWithContentDescription("Открыть очередь загрузок").assertIsDisplayed().performClick()
         compose.onNodeWithContentDescription("Загрузка photo.jpg, статус: В очереди").performClick()
         compose.runOnIdle { assertEquals(2, opened.get()) }
+    }
+
+    @Test
+    fun emptyFinishedAndErrorOnlyQueuesAreHiddenAndKnownEmptyCleanupDisabled() {
+        val queue = mutableStateOf(UploadQueueUiState())
+        compose.setContent {
+            MaterialTheme {
+                GalleryAccountDialog("Test", "test", null, null, false, queue.value, 0L,
+                    {}, {}, {}, {}, cleanupEnabled = false)
+            }
+        }
+        fun checkHidden() {
+            compose.onNodeWithText("Нет ожидающих загрузок").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Открыть очередь загрузок", substring = true).assertDoesNotExist()
+            compose.onNodeWithText("Освободить место").assertIsNotEnabled()
+        }
+        checkHidden()
+        compose.runOnIdle { queue.value = UploadQueueUiState(listOf(job().copy(phase = UploadPhase.COMPLETED)), true) }
+        checkHidden()
+        compose.runOnIdle { queue.value = UploadQueueUiState(listOf(job().copy(phase = UploadPhase.FAILED)), true) }
+        checkHidden()
     }
 
     @Test

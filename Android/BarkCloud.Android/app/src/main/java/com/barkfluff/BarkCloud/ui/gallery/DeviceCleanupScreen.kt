@@ -224,7 +224,7 @@ internal fun DeviceCleanupContent(
             )
         }
         if (phase == CleanupPhase.Done) {
-            CleanupWin(Modifier.fillMaxSize().padding(top = HeaderHeight, bottom = PanelHeight))
+            CleanupWin(freedBytes, Modifier.fillMaxSize().padding(top = HeaderHeight, bottom = PanelHeight))
         }
         CleanupHeader(onClose)
         Box(Modifier.align(Alignment.BottomCenter).padding(bottom = PanelHeight)) { snackbarHost() }
@@ -260,13 +260,6 @@ private fun CleanupHeader(onClose: () -> Unit) {
             Text(
                 stringResource(R.string.gallery_cleanup_title),
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Medium),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                stringResource(R.string.gallery_cleanup_subtitle),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -329,7 +322,7 @@ private fun CleanupPanel(
                         R.string.gallery_cleanup_busy_title, formatSize(context, freedBytes),
                     ) to stringResource(R.string.gallery_cleanup_busy_hint)
                     CleanupPhase.Done -> stringResource(
-                        R.string.gallery_cleanup_done_title, formatSize(context, freedBytes),
+                        R.string.gallery_cleanup_win_title,
                     ) to stringResource(R.string.gallery_cleanup_done_hint)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -381,7 +374,7 @@ private fun CleanupPanel(
 
 /** Итог: диск с «выпрыгиванием» и прорисовкой галочки, как `.win` в макете. */
 @Composable
-private fun CleanupWin(modifier: Modifier) {
+private fun CleanupWin(freedBytes: Long, modifier: Modifier) {
     val appear = remember { Animatable(0f) }
     val pop = remember { Animatable(0.6f) }
     val draw = remember { Animatable(0f) }
@@ -414,11 +407,11 @@ private fun CleanupWin(modifier: Modifier) {
                 .background(colors.primaryContainer, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            val stroke = colors.primary
+            val stroke = colors.onPrimaryContainer
             Canvas(Modifier.size(56.dp)) { drawCheck(stroke, draw.value) }
         }
         Text(
-            stringResource(R.string.gallery_cleanup_win_title),
+            stringResource(R.string.gallery_cleanup_done_title, formatSize(LocalContext.current, freedBytes)),
             style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium),
             textAlign = TextAlign.Center,
         )
