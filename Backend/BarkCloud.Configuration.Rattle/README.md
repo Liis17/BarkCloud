@@ -31,3 +31,19 @@ PYTHONPATH=<generated> python tests/parity.py --a HOST:PORT --a-db DSN --b HOST:
 - 32 рабочих потока, у каждого одно соединение с базой. В оригинале — пул Npgsql до 100 соединений.
 - Между запросами не отправляет `DISCARD ALL`, а при сохранении — `SAVEPOINT`.
 - URL с путями Windows, `mailto:` и `file:` разбираются не так, как в `System.Uri`; `http` и `https` — одинаково.
+
+## Производительность
+
+Apple M4, оба сервиса в контейнерах linux/amd64 под Rosetta, 2 CPU и 512 МиБ, PostgreSQL 17, `ghz` с одним соединением. Медианы трёх повторов при 256 одновременных запросах:
+
+| RPC | .NET, RPS | Rattle, RPS | .NET, p99 мс | Rattle, p99 мс |
+|---|---:|---:|---:|---:|
+| `GetReadiness` | 33 587 | 55 479 | 24,8 | 13,2 |
+| `GetConfiguration` | 2 891 | 7 257 | 256,9 | 80,0 |
+| `GetAllConfigurations` | 1 267 | 3 236 | 507,0 | 164,2 |
+| `GetStorageProfiles` | 6 598 | 13 130 | 113,0 | 50,4 |
+| `UpdateConfiguration` | 426 | 2 064 | 1 491,6 | 181,8 |
+
+- На x86-64 без эмуляции сравнение не проводилось.
+- При 300 000 строк `SettingsHistory` оба сервиса дают около 61 RPS на `GetConfiguration`: упираются в PostgreSQL.
+- Компилятор резервирует 256 МиБ под таблицы обобщённого кода (`--table-space`). Под Rosetta этот резерв занят целиком, без эмуляции сервис занимает около 12 МБ.
