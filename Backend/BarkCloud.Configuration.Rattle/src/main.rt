@@ -1,0 +1,187 @@
+#![targets("x86_64-linux")]
+
+//! `BarkCloud.Configuration` in Rattle: the same gRPC API over the same tables of PostgreSQL.
+
+mod access;
+mod api;
+mod bytes;
+mod catalog;
+mod clock;
+mod crypto;
+mod defaults;
+mod failure;
+mod groups;
+mod hpack;
+mod http2;
+mod log;
+mod metrics;
+mod pg;
+mod profiles;
+mod proto;
+mod service;
+mod settings;
+mod text;
+mod uri;
+
+use access::Access;
+use catalog::Catalog;
+use defaults::variable;
+use failure::Failure;
+use metrics::Metrics;
+use pg::Connection;
+use service::Service;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+/// The EF Core migrations of the original, as one script that skips those already applied.
+const SCHEMA: &str = include_str!("schema.sql");
+const MAX_ATTEMPTS: i32 = 5;
+/// The port in the original's `appsettings.json`.
+const DEFAULT_PORT: u16 = 7003;
+
+#[unconfined]
+fn port_in(name: &str) -> Option<u16> {
+    let port = text::parse_int(&variable(name)?)?;
+    if port > 0 { u16::try_from(port).ok() } else { None }
+}
+
+#[unconfined]
+fn listening_port() -> u16 {
+    for name in ["CONFIGURATION_PORT", "RunSettings__Port", "SERVICE_PORT"] {
+        if let Some(port) = port_in(name) {
+            return port;
+        }
+    }
+    DEFAULT_PORT
+}
+
+#[unconfined]
+fn is_development() -> bool {
+    let name = match variable("DOTNET_ENVIRONMENT") {
+        Some(name) => Some(name),
+        None => variable("ASPNETCORE_ENVIRONMENT"),
+    };
+    match name {
+        Some(name) => name.eq_ignore_ascii_case("Development"),
+        None => false,
+    }
+}
+
+#[unconfined]
+fn database_settings() -> Result<pg::Settings, String> {
+    let settings = pg::Settings {
+        host: variable("CONFIGURATION_HOST").unwrap_or(String::new()),
+        port: port_in("CONFIGURATION_DBPORT").unwrap_or(5432),
+        database: variable("CONFIGURATION_DATABASE").unwrap_or(String::new()),
+        username: variable("CONFIGURATION_USERNAME").unwrap_or(String::new()),
+        password: variable("CONFIGURATION_PASSWORD").unwrap_or(String::new()),
+    };
+    for value in [&settings.host, &settings.database, &settings.username, &settings.password] {
+        if text::is_blank(value) {
+            return Err("Database settings are not configured. Set CONFIGURATION_HOST, CONFIGURATION_DATABASE, \
+                 CONFIGURATION_USERNAME, CONFIGURATION_PASSWORD."
+                .to_string());
+        }
+    }
+    Ok(settings)
+}
+
+/// Brings the database to the state that the service expects.
+#[unconfined]
+fn prepare(database: &pg::Settings, catalog: &Catalog, metrics: &Metrics) -> Result<(), Failure> {
+    let mut pg = Connection::open(database)?;
+    pg.run_script(SCHEMA)?;
+    metrics.increment("db_migration_succeeded");
+    metrics.set("db_healthy", 1);
+    log::info("Program", "Database migrations applied successfully.");
+    defaults::report_legacy(&mut pg, catalog)?;
+
+    let mut result = defaults::ensure_rows(&mut pg, catalog, metrics);
+    if result.is_ok() {
+        result = defaults::populate(&mut pg, catalog, metrics, is_development());
+    }
+    if let Err(failure) = &result {
+        metrics.increment("defaults_populator_failed");
+        let message = failure.message();
+        log::error("Program", &format!("Ошибка при авто-заполнении конфигураций. Старт прерван. {message}"));
+    }
+    result
+}
+
+/// Waits for a database that isn't there yet. Other failures end the start at once.
+#[unconfined]
+fn prepare_patiently(database: &pg::Settings, catalog: &Catalog, metrics: &Metrics) -> Result<(), String> {
+    let mut attempt = 1i32;
+    let mut delay = 2u64;
+    loop {
+        log::info(
+            "Program",
+            &format!(
+                "Attempting to connect to database and apply migrations (attempt {attempt}/{MAX_ATTEMPTS})..."
+            ),
+        );
+        metrics.increment("db_migration_attempts");
+        let failure = match prepare(database, catalog, metrics) {
+            Ok(()) => return Ok(()),
+            Err(failure) => failure,
+        };
+        let message = failure.message();
+        if !matches!(&failure, Failure::Database(_, _) | Failure::Lost(_)) {
+            return Err(message);
+        }
+        metrics.increment("db_migration_failed");
+        if attempt >= MAX_ATTEMPTS {
+            metrics.set("db_healthy", 0);
+            return Err(format!("Failed to connect to database after {MAX_ATTEMPTS} attempts. {message}"));
+        }
+        attempt = attempt.saturating_add(1);
+        log::warning(
+            "Program",
+            &format!(
+                "Failed to connect to database. Retrying in {delay} seconds... \
+                 (attempt {attempt}/{MAX_ATTEMPTS}) {message}"
+            ),
+        );
+        thread::sleep(Duration::from_secs(delay));
+        delay = delay.saturating_mul(2);
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let registry = variable("CONFIGURATION_ACCESS_KEYS").unwrap_or(String::new());
+    let access = Access::new(&registry, is_development())?;
+    let database = database_settings()?;
+    let catalog = Catalog::new();
+    let metrics = Arc::new(Metrics::new());
+    metrics::start_reports(metrics.clone());
+    metrics.set("service_started_unix", clock::unix_seconds());
+    metrics.set("db_healthy", 0);
+    prepare_patiently(&database, &catalog, &metrics)?;
+
+    let port = listening_port();
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => listener,
+        Err(error) => return Err(format!("Failed to bind to port {port}: {error}")),
+    };
+    let service = Arc::new(Service::new(catalog, metrics, access, database));
+    service::start_workers(&service);
+    log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
+    http2::listen(&listener, &service);
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let console = variable("ConsoleOutput");
+    log::configure(console.as_deref());
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("Program", &message);
+            1
+        }
+    }
+}

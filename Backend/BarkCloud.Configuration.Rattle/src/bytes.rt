@@ -1,0 +1,84 @@
+//! Reading and writing big-endian bytes.
+
+/// Gives the parts of a slice in order. Every method gives `None` once too few bytes are left.
+#[derive(Drop)]
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { rest: bytes }
+    }
+
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    pub fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.rest.split_at_checked(count)?;
+        self.rest = rest;
+        Some(taken)
+    }
+
+    pub fn byte(&mut self) -> Option<u8> {
+        let (first, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(*first)
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        let high = self.byte()?;
+        let low = self.byte()?;
+        Some(u16::from_be_bytes([high, low]))
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        let high = self.u16()?.to_be_bytes();
+        let low = self.u16()?.to_be_bytes();
+        let [a, b] = high;
+        let [c, d] = low;
+        Some(u32::from_be_bytes([a, b, c, d]))
+    }
+
+    pub fn i32(&mut self) -> Option<i32> {
+        Some(self.u32()?.cast_signed())
+    }
+
+    pub fn i64(&mut self) -> Option<i64> {
+        let high = u64::from(self.u32()?);
+        let low = u64::from(self.u32()?);
+        Some((high.wrapping_shl(32) | low).cast_signed())
+    }
+
+    /// The bytes before the next zero, which it passes over.
+    pub fn text(&mut self) -> Option<&'a [u8]> {
+        let mut length = 0usize;
+        for byte in self.rest {
+            if *byte == 0 {
+                break;
+            }
+            length = length.saturating_add(1);
+        }
+        let text = self.take(length)?;
+        self.byte()?;
+        Some(text)
+    }
+}
+
+/// A length as the wire formats write it. None of ours reaches 4 GiB.
+pub fn length_of(bytes: &[u8]) -> u32 {
+    u32::try_from(bytes.len()).unwrap_or(u32::MAX)
+}
+
+/// Overwrites the four bytes at `start`.
+pub fn set_u32(bytes: &mut [u8], start: usize, value: u32) {
+    let end = start.saturating_add(4);
+    if let Some(place) = bytes.get_mut(start..end) {
+        place.copy_from_slice(&value.to_be_bytes());
+    }
+}

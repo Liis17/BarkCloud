@@ -1,0 +1,572 @@
+//! The seventeen methods of `ConfigurationApi`: they read a request, call the storage and write the response.
+
+use crate::catalog::{self, Catalog};
+use crate::failure::Failure;
+use crate::groups;
+use crate::profiles::{self, Profile};
+use crate::proto::{Arguments, Message};
+use crate::service::{Counters, Service, Worker};
+use crate::settings::{self, Item};
+use crate::{clock, log, text};
+use std::str;
+
+#[derive(Clone, Copy)]
+pub enum Method {
+    GetReadiness,
+    GetConfiguration,
+    UpdateConfiguration,
+    GetReservedNames,
+    AddReservedName,
+    UpdateReservedName,
+    DeleteReservedName,
+    GetAllConfigurations,
+    GetConfigurationHistory,
+    RollbackConfiguration,
+    GetStorageProfiles,
+    SaveStorageProfile,
+    ActivateStorageProfile,
+    DisableStorageRole,
+    RelocateStorageProfiles,
+    SaveStorageQuotaGroup,
+    DeleteStorageQuotaGroup,
+}
+
+pub fn find(name: &str) -> Option<Method> {
+    Some(match name {
+        "GetReadiness" => Method::GetReadiness,
+        "GetConfiguration" => Method::GetConfiguration,
+        "UpdateConfiguration" => Method::UpdateConfiguration,
+        "GetReservedNames" => Method::GetReservedNames,
+        "AddReservedName" => Method::AddReservedName,
+        "UpdateReservedName" => Method::UpdateReservedName,
+        "DeleteReservedName" => Method::DeleteReservedName,
+        "GetAllConfigurations" => Method::GetAllConfigurations,
+        "GetConfigurationHistory" => Method::GetConfigurationHistory,
+        "RollbackConfiguration" => Method::RollbackConfiguration,
+        "GetStorageProfiles" => Method::GetStorageProfiles,
+        "SaveStorageProfile" => Method::SaveStorageProfile,
+        "ActivateStorageProfile" => Method::ActivateStorageProfile,
+        "DisableStorageRole" => Method::DisableStorageRole,
+        "RelocateStorageProfiles" => Method::RelocateStorageProfiles,
+        "SaveStorageQuotaGroup" => Method::SaveStorageQuotaGroup,
+        "DeleteStorageQuotaGroup" => Method::DeleteStorageQuotaGroup,
+        _ => return None,
+    })
+}
+
+const GET: Counters = Counters {
+    requests: "config_get_requests",
+    successes: "config_get_success",
+    errors: "config_get_errors",
+    duration: "config_get_duration_ms_total",
+};
+
+const UPDATE: Counters = Counters {
+    requests: "config_update_requests",
+    successes: "config_update_success",
+    errors: "config_update_errors",
+    duration: "config_update_duration_ms_total",
+};
+
+const GET_NAMES: Counters = Counters {
+    requests: "reserved_names_get_requests",
+    successes: "reserved_names_get_success",
+    errors: "reserved_names_get_errors",
+    duration: "reserved_names_get_duration_ms_total",
+};
+
+const ADD_NAME: Counters = Counters {
+    requests: "reserved_names_add_requests",
+    successes: "reserved_names_add_success",
+    errors: "reserved_names_add_errors",
+    duration: "reserved_names_add_duration_ms_total",
+};
+
+const UPDATE_NAME: Counters = Counters {
+    requests: "reserved_names_update_requests",
+    successes: "reserved_names_update_success",
+    errors: "reserved_names_update_errors",
+    duration: "reserved_names_update_duration_ms_total",
+};
+
+const DELETE_NAME: Counters = Counters {
+    requests: "reserved_names_delete_requests",
+    successes: "reserved_names_delete_success",
+    errors: "reserved_names_delete_errors",
+    duration: "reserved_names_delete_duration_ms_total",
+};
+
+/// `UpdateConfigurationResponse`, and the others that have just these fields.
+fn outcome(is_success: bool, text: &str) -> Message {
+    let mut message = Message::new();
+    message.bool(1, is_success);
+    message.text(2, text);
+    message
+}
+
+/// Most methods give a failure as a response, not as an error status.
+fn outcome_of(result: Result<(), Failure>, success: &str) -> Message {
+    match result {
+        Ok(()) => outcome(true, success),
+        Err(failure) => outcome(false, &failure.message()),
+    }
+}
+
+impl Method {
+    #[unconfined]
+    pub fn run(
+        self,
+        service: &Service,
+        worker: &mut Worker,
+        arguments: &Arguments<'_>,
+    ) -> Result<Message, Failure> {
+        match self {
+            Method::GetReadiness => Ok(outcome(true, "")),
+            Method::GetConfiguration => get_configuration(service, worker, arguments),
+            Method::UpdateConfiguration => Ok(update_configuration(service, worker, arguments)),
+            Method::GetReservedNames => get_reserved_names(service, worker),
+            Method::AddReservedName => Ok(add_reserved_name(service, worker, arguments)),
+            Method::UpdateReservedName => Ok(update_reserved_name(service, worker, arguments)),
+            Method::DeleteReservedName => Ok(delete_reserved_name(service, worker, arguments)),
+            Method::GetAllConfigurations => get_all_configurations(service, worker),
+            Method::GetConfigurationHistory => get_configuration_history(service, worker, arguments),
+            Method::RollbackConfiguration => {
+                Ok(outcome_of(roll_back(service, worker, arguments), "Настройка восстановлена"))
+            }
+            Method::GetStorageProfiles => get_storage_profiles(worker, arguments),
+            Method::SaveStorageProfile => Ok(save_storage_profile(service, worker, arguments)),
+            Method::ActivateStorageProfile => {
+                Ok(outcome_of(activate_storage_profile(worker, arguments), "S3-профиль активирован"))
+            }
+            Method::DisableStorageRole => {
+                Ok(outcome_of(disable_storage_role(worker, arguments), "Специализированная роль отключена"))
+            }
+            Method::RelocateStorageProfiles => match relocate_storage_profiles(worker, arguments) {
+                Ok(()) => Ok(outcome(true, "S3-профили переключены")),
+                Err(Failure::Invalid(message)) => Ok(outcome(false, &message)),
+                Err(failure) => Err(failure),
+            },
+            Method::SaveStorageQuotaGroup => {
+                Ok(outcome_of(save_storage_quota_group(worker, arguments), "Группа S3 сохранена"))
+            }
+            Method::DeleteStorageQuotaGroup => {
+                Ok(outcome_of(delete_storage_quota_group(worker, arguments), "Группа S3 удалена"))
+            }
+        }
+    }
+}
+
+/// Writes the fields that every response with settings has.
+fn put_item(message: &mut Message, item: &Item) {
+    message.text(1, item.section);
+    message.text(2, item.key);
+    message.text(3, &item.value);
+    message.time(4, item.edited_at);
+    message.text(5, &item.edited_by);
+    message.text(6, &item.edited_from);
+    message.int(7, item.service);
+}
+
+#[unconfined]
+fn get_configuration(
+    service: &Service,
+    worker: &mut Worker,
+    arguments: &Arguments<'_>,
+) -> Result<Message, Failure> {
+    let metrics = &service.metrics;
+    let start = GET.start(metrics);
+    metrics.set("last_config_get_unix", clock::unix_seconds());
+    let result = read_configuration(&service.catalog, worker, arguments.int(1));
+    GET.stop(metrics, start, result.is_ok());
+    let (message, count) = result?;
+    metrics.set("last_config_get_items", i64::try_from(count).unwrap_or(0));
+    Ok(message)
+}
+
+/// Gives the response and how many settings it has.
+#[unconfined]
+fn read_configuration(catalog: &Catalog, worker: &mut Worker, service: i32) -> Result<(Message, usize), Failure> {
+    let pg = worker.connection()?;
+    let mut items = settings::for_service(pg, catalog, service)?;
+    log::info(
+        "Features.GetConfiguration.GetConfigurationCommandHandler",
+        &format!(
+            "Конфигурация для сервиса {} получена. Параметров: {}",
+            catalog::service_name(service),
+            items.len(),
+        ),
+    );
+    items.push(settings::email_enabled(pg)?);
+
+    let mut response = Message::new();
+    let mut element = Message::new();
+    for item in &items {
+        element.clear();
+        put_item(&mut element, item);
+        response.message(1, &element);
+    }
+    Ok((response, items.len()))
+}
+
+const UPDATE_SOURCE: &str = "Features.UpdateConfiguration.UpdateConfigurationCommandHandler";
+
+#[unconfined]
+fn update_configuration(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Message {
+    let metrics = &service.metrics;
+    let start = UPDATE.start(metrics);
+    metrics.set("last_config_update_unix", clock::unix_seconds());
+    let update = settings::Update {
+        section: arguments.text(1),
+        key: arguments.text(2),
+        value: arguments.text(3),
+        service: arguments.int(4),
+        edited_by: arguments.text(5),
+        edited_from: arguments.text(6),
+    };
+    let name = format!("{}.{}", update.section, update.key);
+    let owner = update.service;
+
+    let Some(owner_name) = catalog::name_of(owner) else {
+        log::warning(
+            UPDATE_SOURCE,
+            &format!("Отклонено обновление конфигурации {name}: неизвестный ServiceId={owner}"),
+        );
+        UPDATE.stop(metrics, start, false);
+        return outcome(false, &format!("Неизвестный ServiceId: {owner}"));
+    };
+    log::info(UPDATE_SOURCE, &format!("Обновление конфигурации: {name} для сервиса {owner_name}"));
+    let result = match worker.connection() {
+        Ok(pg) => settings::update(pg, &service.catalog, metrics, update),
+        Err(failure) => Err(failure),
+    };
+    UPDATE.stop(metrics, start, result.is_ok());
+    match result {
+        Ok(()) => {
+            let message = format!("Конфигурация {name} успешно обновлена");
+            log::info(UPDATE_SOURCE, &message);
+            outcome(true, &message)
+        }
+        Err(failure) => {
+            let message = failure.message();
+            log::error(UPDATE_SOURCE, &format!("Ошибка обновления конфигурации {name}: {message}"));
+            outcome(false, &format!("Ошибка обновления конфигурации: {message}"))
+        }
+    }
+}
+
+#[unconfined]
+fn get_reserved_names(service: &Service, worker: &mut Worker) -> Result<Message, Failure> {
+    let metrics = &service.metrics;
+    let start = GET_NAMES.start(metrics);
+    let result = match worker.connection() {
+        Ok(pg) => settings::reserved_names(pg, metrics),
+        Err(failure) => Err(failure),
+    };
+    GET_NAMES.stop(metrics, start, result.is_ok());
+    let rows = result?;
+    log::info(
+        "Features.GetReservedNames.GetReservedNamesCommandHandler",
+        &format!("Зарезервированных имён: {}", rows.len()),
+    );
+    let mut response = Message::new();
+    for row in 0..rows.len() {
+        response.element(1, rows.text(row, 0));
+    }
+    Ok(response)
+}
+
+/// Logs a failure to change the names, and writes the response.
+fn name_outcome(result: Result<(), Failure>, source: &str, what: &str, success: &str) -> Message {
+    if let Err(failure) = &result {
+        log::error(source, &format!("{what}: {}", failure.message()));
+    }
+    outcome_of(result, success)
+}
+
+#[unconfined]
+fn add_reserved_name(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Message {
+    let source = "Features.AddReservedName.AddReservedNameCommandHandler";
+    let name = arguments.text(1);
+    let start = ADD_NAME.start(&service.metrics);
+    log::info(source, &format!("Добавление зарезервированного имени: {name}"));
+    let result = match worker.connection() {
+        Ok(pg) => settings::add_name(pg, &service.metrics, name),
+        Err(failure) => Err(failure),
+    };
+    ADD_NAME.stop(&service.metrics, start, result.is_ok());
+    let what = format!("Ошибка добавления зарезервированного имени {name}");
+    name_outcome(result, source, &what, &format!("Имя '{name}' успешно зарезервировано"))
+}
+
+#[unconfined]
+fn update_reserved_name(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Message {
+    let source = "Features.UpdateReservedName.UpdateReservedNameCommandHandler";
+    let (old, new) = (arguments.text(1), arguments.text(2));
+    let start = UPDATE_NAME.start(&service.metrics);
+    log::info(source, &format!("Переименование зарезервированного имени: {old} → {new}"));
+    let result = match worker.connection() {
+        Ok(pg) => settings::rename(pg, &service.metrics, old, new),
+        Err(failure) => Err(failure),
+    };
+    UPDATE_NAME.stop(&service.metrics, start, result.is_ok());
+    let what = format!("Ошибка переименования {old} → {new}");
+    name_outcome(result, source, &what, &format!("Имя '{old}' переименовано в '{new}'"))
+}
+
+#[unconfined]
+fn delete_reserved_name(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Message {
+    let source = "Features.DeleteReservedName.DeleteReservedNameCommandHandler";
+    let name = arguments.text(1);
+    let start = DELETE_NAME.start(&service.metrics);
+    log::info(source, &format!("Удаление зарезервированного имени: {name}"));
+    let result = match worker.connection() {
+        Ok(pg) => settings::remove_name(pg, &service.metrics, name),
+        Err(failure) => Err(failure),
+    };
+    DELETE_NAME.stop(&service.metrics, start, result.is_ok());
+    let what = format!("Ошибка удаления зарезервированного имени {name}");
+    name_outcome(result, source, &what, &format!("Имя '{name}' удалено из зарезервированных"))
+}
+
+#[unconfined]
+fn get_all_configurations(service: &Service, worker: &mut Worker) -> Result<Message, Failure> {
+    let items = settings::all(worker.connection()?, &service.catalog)?;
+    let mut response = Message::new();
+    let mut element = Message::new();
+    for item in &items {
+        let entry = service.catalog.resolve(item.service, item.section, item.key)?;
+        element.clear();
+        put_item(&mut element, item);
+        element.bool(8, entry.is_sensitive);
+        element.bool(9, !item.value.is_empty());
+        element.bool(10, entry.is_environment_managed);
+        element.text(11, entry.kind.name());
+        for target in entry.restart_targets {
+            element.element(12, *target);
+        }
+        response.message(1, &element);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+fn get_configuration_history(
+    service: &Service,
+    worker: &mut Worker,
+    arguments: &Arguments<'_>,
+) -> Result<Message, Failure> {
+    let owner = arguments.int(3);
+    if catalog::name_of(owner).is_none() {
+        // The original's exception goes through the interceptor for unexpected ones, which adds this text.
+        return Err(Failure::Other(format!(
+            "Status(StatusCode=\"InvalidArgument\", Detail=\"Unknown service id {owner}.\")"
+        )));
+    }
+    let entry = service.catalog.resolve(owner, arguments.text(1), arguments.text(2))?;
+    let count = arguments.int(4);
+    let count = if count <= 0 { 50 } else { count };
+    let revisions = settings::history(worker.connection()?, owner, &entry, count)?;
+
+    let mut response = Message::new();
+    let mut element = Message::new();
+    for revision in &revisions {
+        element.clear();
+        element.long(1, revision.id);
+        element.text(2, entry.section);
+        element.text(3, entry.key);
+        element.int(4, owner);
+        element.text(5, &revision.previous_value);
+        element.text(6, &revision.new_value);
+        element.time(7, revision.changed_at);
+        element.text(8, &revision.changed_by);
+        element.text(9, &revision.changed_from);
+        element.text(10, &revision.change_kind);
+        element.long(11, revision.source_revision.unwrap_or(0));
+        element.bool(12, revision.source_revision.is_some());
+        element.bool(13, entry.is_sensitive);
+        element.bool(14, !revision.previous_value.is_empty());
+        element.bool(15, !revision.new_value.is_empty());
+        response.message(1, &element);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+fn roll_back(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    let pg = worker.connection()?;
+    let (id, edited_by, edited_from) = (arguments.long(1), arguments.text(2), arguments.text(3));
+    settings::roll_back(pg, &service.catalog, &service.metrics, id, edited_by, edited_from)
+}
+
+fn profile_message(profile: &Profile) -> Message {
+    let mut message = Message::new();
+    message.text(1, &profile.id);
+    message.text(2, &profile.role);
+    message.int(3, profile.version);
+    message.text(4, &profile.service_url);
+    message.text(5, &profile.access_key);
+    message.text(6, &profile.secret_key);
+    message.text(7, &profile.bucket);
+    message.bool(8, profile.is_r2);
+    message.bool(9, profile.is_active);
+    message.bool(10, profile.is_legacy);
+    message.time(11, profile.created_at);
+    message.text(12, &profile.created_by);
+    message.text(13, &profile.created_from);
+    message.time(14, profile.edited_at);
+    message.text(15, &profile.edited_by);
+    message.text(16, &profile.edited_from);
+    message.bool(17, !profile.secret_key.is_empty());
+    message.text(19, &profile.region);
+    message.present_bool(20, profile.force_path_style);
+    message
+}
+
+#[unconfined]
+fn get_storage_profiles(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<Message, Failure> {
+    let pg = worker.connection()?;
+    let profiles = profiles::all(pg)?;
+    let groups = groups::all(pg)?;
+    let mut response = Message::new();
+    for profile in &profiles {
+        response.message(1, &profile_message(profile));
+    }
+    let mut element = Message::new();
+    let mut part = Message::new();
+    for group in &groups {
+        element.clear();
+        element.text(1, &group.id);
+        element.text(2, &group.name);
+        element.long(3, group.quota_bytes);
+        for bucket in &group.buckets {
+            part.clear();
+            part.text(1, &bucket.service_url);
+            part.text(2, &bucket.name);
+            element.message(4, &part);
+        }
+        response.message(3, &element);
+    }
+    if !arguments.bool(1) {
+        return Ok(response);
+    }
+    for profile in &profiles {
+        for revision in &profiles::history(pg, &profile.id)? {
+            element.clear();
+            element.long(1, revision.id);
+            element.text(2, &revision.profile_id);
+            element.time(3, revision.changed_at);
+            element.text(4, &revision.changed_by);
+            element.text(5, &revision.changed_from);
+            element.text(6, &revision.change_kind);
+            element.long(7, revision.source_revision.unwrap_or(0));
+            element.bool(8, revision.source_revision.is_some());
+            response.message(2, &element);
+        }
+    }
+    Ok(response)
+}
+
+#[unconfined]
+fn save_storage_profile(service: &Service, worker: &mut Worker, arguments: &Arguments<'_>) -> Message {
+    let input = profiles::Input {
+        role: arguments.text(1),
+        service_url: arguments.text(2),
+        access_key: arguments.text(3),
+        secret_key: arguments.text(4),
+        bucket: arguments.text(5),
+        is_r2: arguments.bool(6),
+        is_legacy: arguments.bool(7),
+        profile_id: arguments.text(8),
+        confirms_legacy_mutation: arguments.bool(9),
+        region: arguments.optional_text(14),
+        force_path_style: arguments.optional_bool(15),
+    };
+    let result = match worker.connection() {
+        Ok(pg) => profiles::save(pg, &service.metrics, input, arguments.text(10), arguments.text(11)),
+        Err(failure) => Err(failure),
+    };
+    match result {
+        Ok(profile) => {
+            let mut response = outcome(true, "S3-профиль сохранён");
+            response.message(3, &profile_message(&profile));
+            response
+        }
+        Err(failure) => outcome(false, &failure.message()),
+    }
+}
+
+#[unconfined]
+fn activate_storage_profile(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    profiles::activate(worker.connection()?, arguments.text(1), arguments.text(2), arguments.text(3))
+}
+
+#[unconfined]
+fn disable_storage_role(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    profiles::disable_role(worker.connection()?, arguments.text(1), arguments.text(2), arguments.text(3))
+}
+
+/// Reads a message inside another one.
+fn nested<'a>(bytes: &'a [u8]) -> Result<Arguments<'a>, Failure> {
+    match Arguments::read(bytes) {
+        Some(arguments) => Ok(arguments),
+        None => Err(Failure::Other("Exception was thrown by handler.".to_string())),
+    }
+}
+
+#[unconfined]
+fn relocate_storage_profiles(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    let Some(destination) = arguments.all(4).pop() else {
+        return Err(Failure::invalid("Укажите целевой S3."));
+    };
+    let destination = nested(destination)?;
+    let input = profiles::Input {
+        role: "",
+        service_url: destination.text(4),
+        access_key: destination.text(5),
+        secret_key: destination.text(6),
+        bucket: destination.text(7),
+        is_r2: destination.bool(8),
+        is_legacy: false,
+        profile_id: "",
+        confirms_legacy_mutation: false,
+        region: Some(destination.text(19)),
+        force_path_style: Some(destination.optional_bool(20).unwrap_or(true)),
+    };
+    let mut ids = Vec::new();
+    for id in arguments.all(3) {
+        ids.push(str::from_utf8(id).unwrap_or(""));
+    }
+    let from = profiles::Move {
+        source_url: arguments.text(1),
+        source_bucket: arguments.text(2),
+        profile_ids: &ids,
+        migration: arguments.text(5),
+        edited_by: arguments.text(6),
+    };
+    profiles::relocate(worker.connection()?, from, input)
+}
+
+#[unconfined]
+fn save_storage_quota_group(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    let quota_bytes = groups::parse_quota(arguments.text(3), arguments.text(4))?;
+    let mut buckets = Vec::new();
+    for bucket in arguments.all(5) {
+        let bucket = nested(bucket)?;
+        buckets.push(groups::BucketInput { service_url: bucket.text(1), name: bucket.text(2) });
+    }
+    let id = arguments.text(1);
+    let input = groups::Input {
+        id: if text::is_blank(id) { "" } else { id },
+        name: arguments.text(2),
+        quota_bytes,
+        buckets: &buckets,
+        edited_by: arguments.text(6),
+        edited_from: arguments.text(7),
+    };
+    groups::save(worker.connection()?, input)
+}
+
+#[unconfined]
+fn delete_storage_quota_group(worker: &mut Worker, arguments: &Arguments<'_>) -> Result<(), Failure> {
+    groups::remove(worker.connection()?, arguments.text(1))
+}

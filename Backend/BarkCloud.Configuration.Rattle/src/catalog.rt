@@ -1,0 +1,395 @@
+//! The settings that exist, and how their values are checked.
+
+use crate::failure::Failure;
+use crate::text;
+use crate::uri::Uri;
+
+pub const UNKNOWN: i32 = 0;
+pub const IDENTITY: i32 = 1;
+pub const USERS: i32 = 2;
+pub const NOTIFICATION: i32 = 3;
+pub const FILES: i32 = 5;
+pub const WEB: i32 = 6;
+pub const TORRENT: i32 = 7;
+
+/// A service's name in the enumeration `ServiceId`. Any other number is written as it is.
+pub fn service_name(service: i32) -> String {
+    match name_of(service) {
+        Some(name) => name.to_string(),
+        None => service.to_string(),
+    }
+}
+
+pub fn name_of(service: i32) -> Option<&'static str> {
+    match service {
+        0 => Some("Unknown"),
+        1 => Some("Identity"),
+        2 => Some("Users"),
+        3 => Some("Notification"),
+        5 => Some("Files"),
+        6 => Some("Web"),
+        7 => Some("Torrent"),
+        _ => None,
+    }
+}
+
+/// A table of settings, and the alias that EF Core gives it in queries.
+#[derive(Clone, Copy)]
+pub struct Scope {
+    pub service: i32,
+    pub table: &'static str,
+    pub alias: &'static str,
+}
+
+/// In the order in which the original goes through them.
+pub fn scopes() -> [Scope; 7] {
+    [
+        Scope { service: UNKNOWN, table: "GlobalSettings", alias: "g" },
+        Scope { service: IDENTITY, table: "IdentitySettings", alias: "i" },
+        Scope { service: USERS, table: "UsersSettings", alias: "u" },
+        Scope { service: NOTIFICATION, table: "NotificationSettings", alias: "n" },
+        Scope { service: FILES, table: "FilesSettings", alias: "f" },
+        Scope { service: WEB, table: "WebSettings", alias: "w" },
+        Scope { service: TORRENT, table: "TorrentSettings", alias: "t" },
+    ]
+}
+
+pub fn scope_of(service: i32) -> Option<Scope> {
+    for scope in scopes() {
+        if scope.service == service {
+            return Some(scope);
+        }
+    }
+    None
+}
+
+pub fn scope_named(table: &str) -> Option<Scope> {
+    for scope in scopes() {
+        if scope.table == table {
+            return Some(scope);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Boolean,
+    Integer,
+    Url,
+    Password,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Text => "string",
+            Kind::Boolean => "boolean",
+            Kind::Integer => "integer",
+            Kind::Url => "url",
+            Kind::Password => "password",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub service: i32,
+    pub section: &'static str,
+    pub key: &'static str,
+    /// `section:key`, or just the section if there is no key.
+    pub storage_key: &'static str,
+    pub kind: Kind,
+    pub is_sensitive: bool,
+    pub is_environment_managed: bool,
+    pub is_computed: bool,
+    pub restart_targets: &'static [&'static str],
+}
+
+fn restart_targets(service: i32) -> &'static [&'static str] {
+    match service {
+        0 => &["identity", "users", "notification", "files", "torrent", "web"],
+        1 => &["identity"],
+        2 => &["users"],
+        3 => &["notification"],
+        5 => &["files"],
+        6 => &["web"],
+        7 => &["torrent"],
+        _ => &[],
+    }
+}
+
+#[derive(Drop)]
+pub struct Catalog {
+    entries: Vec<Entry>,
+}
+
+/// An entry that the operator edits, unless it is changed below.
+fn plain(service: i32, section: &'static str, key: &'static str, storage_key: &'static str, kind: Kind) -> Entry {
+    Entry {
+        service,
+        section,
+        key,
+        storage_key,
+        kind,
+        is_sensitive: false,
+        is_environment_managed: false,
+        is_computed: false,
+        restart_targets: restart_targets(service),
+    }
+}
+
+fn managed(entry: Entry) -> Entry {
+    let mut entry = entry;
+    entry.is_environment_managed = true;
+    entry
+}
+
+fn secret(entry: Entry) -> Entry {
+    let mut entry = entry;
+    entry.is_sensitive = true;
+    entry
+}
+
+fn restarting(entry: Entry, targets: &'static [&'static str]) -> Entry {
+    let mut entry = entry;
+    entry.restart_targets = targets;
+    entry
+}
+
+fn port(service: i32) -> Entry {
+    managed(plain(service, "RunSettings", "Port", "RunSettings:Port", Kind::Integer))
+}
+
+fn http1_port(service: i32) -> Entry {
+    managed(plain(service, "RunSettings", "Http1Port", "RunSettings:Http1Port", Kind::Integer))
+}
+
+fn database(service: i32, section: &'static str) -> Entry {
+    managed(secret(plain(service, section, "", section, Kind::Password)))
+}
+
+fn rabbit_username(service: i32) -> Entry {
+    managed(plain(service, "RabbitMQ", "Username", "RabbitMQ:Username", Kind::Text))
+}
+
+fn rabbit_password(service: i32) -> Entry {
+    managed(secret(plain(service, "RabbitMQ", "Password", "RabbitMQ:Password", Kind::Password)))
+}
+
+fn identity_host(service: i32) -> Entry {
+    plain(service, "IdentityService", "Host", "IdentityService:Host", Kind::Url)
+}
+
+fn users_host(service: i32) -> Entry {
+    plain(service, "UsersService", "Host", "UsersService:Host", Kind::Url)
+}
+
+fn files_host(service: i32) -> Entry {
+    plain(service, "FilesService", "Host", "FilesService:Host", Kind::Url)
+}
+
+fn external_host(service: i32) -> Entry {
+    plain(service, "ExternalEndpoint", "Host", "ExternalEndpoint:Host", Kind::Url)
+}
+
+fn add_global(entries: &mut Vec<Entry>) {
+    entries.push(plain(UNKNOWN, "JwtSettings", "Issuer", "JwtSettings:Issuer", Kind::Text));
+    entries.push(plain(UNKNOWN, "JwtSettings", "Audience", "JwtSettings:Audience", Kind::Text));
+    entries.push(plain(UNKNOWN, "JwtSettings", "ExpiryMinutes", "JwtSettings:ExpiryMinutes", Kind::Integer));
+    entries.push(plain(UNKNOWN, "RabbitMQ", "Host", "RabbitMQ:Host", Kind::Text));
+    entries.push(plain(UNKNOWN, "RabbitMQ", "VirtualHost", "RabbitMQ:VirtualHost", Kind::Text));
+    entries.push(plain(UNKNOWN, "Seq", "ServerUrl", "Seq:ServerUrl", Kind::Url));
+    entries.push(restarting(
+        plain(UNKNOWN, "Features", "RegistrationEnabled", "Features:RegistrationEnabled", Kind::Boolean),
+        &[],
+    ));
+    // Web reads the flag on each request, and Torrent only when it starts.
+    entries.push(restarting(
+        plain(UNKNOWN, "Features", "TorrentEnabled", "Features:TorrentEnabled", Kind::Boolean),
+        &["torrent"],
+    ));
+    let mut email = managed(plain(UNKNOWN, "Features", "EmailEnabled", "Features:EmailEnabled", Kind::Boolean));
+    email.is_computed = true;
+    entries.push(email);
+}
+
+fn add_identity(entries: &mut Vec<Entry>) {
+    entries.push(port(IDENTITY));
+    entries.push(database(IDENTITY, "IdentityDb"));
+    entries.push(rabbit_username(IDENTITY));
+    entries.push(rabbit_password(IDENTITY));
+    entries.push(identity_host(IDENTITY));
+    entries.push(users_host(IDENTITY));
+    entries.push(external_host(IDENTITY));
+    entries.push(plain(IDENTITY, "WebAuthn", "RpId", "WebAuthn:RpId", Kind::Text));
+    entries.push(plain(IDENTITY, "WebAuthn", "ServerName", "WebAuthn:ServerName", Kind::Text));
+    entries.push(plain(IDENTITY, "WebAuthn", "Origins", "WebAuthn:Origins", Kind::Text));
+}
+
+fn email(key: &'static str, storage_key: &'static str, kind: Kind) -> Entry {
+    restarting(plain(NOTIFICATION, "Email", key, storage_key, kind), &["notification", "identity", "web"])
+}
+
+fn add_notification(entries: &mut Vec<Entry>) {
+    entries.push(port(NOTIFICATION));
+    entries.push(rabbit_username(NOTIFICATION));
+    entries.push(rabbit_password(NOTIFICATION));
+    entries.push(email("Host", "Email:Host", Kind::Text));
+    entries.push(email("Port", "Email:Port", Kind::Integer));
+    entries.push(email("SenderEmail", "Email:SenderEmail", Kind::Text));
+    entries.push(secret(email("SenderPassword", "Email:SenderPassword", Kind::Password)));
+    entries.push(plain(NOTIFICATION, "Email", "AllowInsecure", "Email:AllowInsecure", Kind::Boolean));
+}
+
+fn add_users(entries: &mut Vec<Entry>) {
+    entries.push(identity_host(USERS));
+    entries.push(port(USERS));
+    entries.push(database(USERS, "UsersDb"));
+    entries.push(rabbit_username(USERS));
+    entries.push(rabbit_password(USERS));
+    entries.push(files_host(USERS));
+    entries.push(external_host(USERS));
+}
+
+fn add_files(entries: &mut Vec<Entry>) {
+    entries.push(identity_host(FILES));
+    entries.push(port(FILES));
+    entries.push(http1_port(FILES));
+    entries.push(database(FILES, "FilesDb"));
+    entries.push(rabbit_username(FILES));
+    entries.push(rabbit_password(FILES));
+    entries.push(users_host(FILES));
+    entries.push(external_host(FILES));
+    entries.push(plain(FILES, "TempFiles", "ExpiresAt", "TempFiles:ExpiresAt", Kind::Integer));
+    entries.push(plain(FILES, "Uploads", "TempDirectory", "Uploads:TempDirectory", Kind::Text));
+    entries.push(plain(FILES, "VideoVariants", "Enabled", "VideoVariants:Enabled", Kind::Boolean));
+    entries.push(plain(FILES, "VideoVariants", "MaxSourceSizeMb", "VideoVariants:MaxSourceSizeMb", Kind::Integer));
+    entries.push(plain(
+        FILES,
+        "VideoVariants",
+        "MaxDurationMinutes",
+        "VideoVariants:MaxDurationMinutes",
+        Kind::Integer,
+    ));
+}
+
+fn add_torrent(entries: &mut Vec<Entry>) {
+    entries.push(identity_host(TORRENT));
+    entries.push(port(TORRENT));
+    entries.push(http1_port(TORRENT));
+    entries.push(database(TORRENT, "TorrentDb"));
+    entries.push(rabbit_username(TORRENT));
+    entries.push(rabbit_password(TORRENT));
+    entries.push(users_host(TORRENT));
+    entries.push(files_host(TORRENT));
+    entries.push(external_host(TORRENT));
+    entries.push(managed(plain(TORRENT, "Torrent", "DownloadPath", "Torrent:DownloadPath", Kind::Text)));
+    entries.push(managed(plain(TORRENT, "Torrent", "PeerPort", "Torrent:PeerPort", Kind::Integer)));
+}
+
+fn add_web(entries: &mut Vec<Entry>) {
+    entries.push(identity_host(WEB));
+    entries.push(users_host(WEB));
+    entries.push(files_host(WEB));
+    entries.push(plain(WEB, "TorrentService", "Host", "TorrentService:Host", Kind::Url));
+}
+
+fn unknown_setting(service: i32, section: &str, key: &str) -> Failure {
+    Failure::Invalid(format!("Unknown settings key [{}] {section}:{key}.", service_name(service)))
+}
+
+fn as_owned_by(entry: Entry, service: i32) -> Entry {
+    let mut entry = entry;
+    entry.service = service;
+    entry.restart_targets = restart_targets(service);
+    entry
+}
+
+impl Catalog {
+    pub fn new() -> Catalog {
+        let mut entries = Vec::new();
+        add_global(&mut entries);
+        add_identity(&mut entries);
+        add_notification(&mut entries);
+        add_users(&mut entries);
+        add_files(&mut entries);
+        add_torrent(&mut entries);
+        add_web(&mut entries);
+        Catalog { entries }
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        self.entries.as_slice()
+    }
+
+    /// A service has the global settings too, under its own number.
+    pub fn resolve(&self, service: i32, section: &str, key: &str) -> Result<Entry, Failure> {
+        for entry in &self.entries {
+            if entry.service == service && entry.key == key && entry.section == section {
+                return Ok(*entry);
+            }
+        }
+        for entry in &self.entries {
+            if entry.service == UNKNOWN && entry.key == key && entry.section == section {
+                return Ok(as_owned_by(*entry, service));
+            }
+        }
+        Err(unknown_setting(service, section, key))
+    }
+
+    pub fn resolve_stored(&self, service: i32, storage_key: &str) -> Result<Entry, Failure> {
+        for entry in &self.entries {
+            if entry.service == service && entry.storage_key == storage_key {
+                return Ok(*entry);
+            }
+        }
+        for entry in &self.entries {
+            if entry.service == UNKNOWN && entry.storage_key == storage_key {
+                return Ok(as_owned_by(*entry, service));
+            }
+        }
+        Err(unknown_setting(service, storage_key, ""))
+    }
+}
+
+/// Checks a value and gives it as it is stored. An empty value is always allowed.
+pub fn normalize(entry: &Entry, value: &str) -> Result<String, Failure> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    match entry.kind {
+        Kind::Boolean => {
+            if value.eq_ignore_ascii_case("true") {
+                Ok("true".to_string())
+            } else if value.eq_ignore_ascii_case("false") {
+                Ok("false".to_string())
+            } else {
+                Err(Failure::invalid("Значение должно быть true или false."))
+            }
+        }
+        Kind::Integer => match text::parse_int(value) {
+            Some(number) => normalize_int(entry, number),
+            None => Err(Failure::invalid("Значение должно быть целым числом.")),
+        },
+        Kind::Url => match Uri::parse(value) {
+            Ok(uri) if uri.is_web() => Ok(text::trim_slashes(value).to_string()),
+            _ => Err(Failure::invalid("Значение должно быть абсолютным HTTP(S) URL.")),
+        },
+        Kind::Text => Ok(value.to_string()),
+        Kind::Password => Ok(value.to_string()),
+    }
+}
+
+fn normalize_int(entry: &Entry, value: i32) -> Result<String, Failure> {
+    let is_port = entry.key == "Port" || entry.key == "Http1Port" || entry.key == "PeerPort";
+    if is_port && (value < 1 || value > 65_535) {
+        return Err(Failure::invalid("Порт должен быть в диапазоне от 1 до 65535."));
+    }
+    if value <= 0 {
+        return Err(Failure::invalid("Значение должно быть положительным целым числом."));
+    }
+    Ok(value.to_string())
+}

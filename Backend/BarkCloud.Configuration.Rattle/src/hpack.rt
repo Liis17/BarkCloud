@@ -1,0 +1,318 @@
+//! HPACK, the header compression of HTTP/2, from RFC 7541.
+
+use crate::bytes::Reader;
+use std::collections::VecDeque;
+
+/// How many bytes of headers a client may have us remember, which is the protocol's default.
+const TABLE_SIZE: usize = 4096;
+/// What an entry costs besides its text.
+const ENTRY_COST: usize = 32;
+const STATIC_COUNT: usize = 61;
+
+/// How many Huffman codes have each length, from one bit up. The code is canonical, so this and the
+/// order of the symbols say everything.
+const CODE_COUNTS: [u32; 30] = [
+    0, 0, 0, 0, 10, 26, 32, 6, 0, 5, 3, 2, 6, 2, 3,
+    0, 0, 0, 3, 8, 13, 26, 29, 12, 4, 15, 19, 29, 0, 4,
+];
+
+/// The symbols in order of their codes, without the end of the string, which is the last.
+const SYMBOLS: [u8; 256] = [
+    48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51, 52, 53, 54, 55,
+    56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109, 110, 112, 114, 117, 58, 66, 67, 68,
+    69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89,
+    106, 107, 113, 118, 119, 120, 121, 122, 38, 42, 44, 59, 88, 90, 33, 34, 40, 41, 63, 39,
+    43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92, 195, 208, 128, 130,
+    131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177, 179, 209, 216, 217, 227, 229, 230, 129,
+    132, 133, 134, 136, 146, 154, 156, 160, 163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190,
+    196, 198, 228, 232, 233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157,
+    158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239, 9, 142, 144, 145, 148, 159,
+    171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193, 200, 201, 202, 205, 210, 213, 218, 219,
+    238, 240, 242, 243, 255, 203, 204, 211, 212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250,
+    251, 252, 253, 254, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+    21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22,
+];
+
+/// An entry of the static table, from 1.
+fn static_entry(index: usize) -> (&'static str, &'static str) {
+    match index {
+        1 => (":authority", ""),
+        2 => (":method", "GET"),
+        3 => (":method", "POST"),
+        4 => (":path", "/"),
+        5 => (":path", "/index.html"),
+        6 => (":scheme", "http"),
+        7 => (":scheme", "https"),
+        8 => (":status", "200"),
+        9 => (":status", "204"),
+        10 => (":status", "206"),
+        11 => (":status", "304"),
+        12 => (":status", "400"),
+        13 => (":status", "404"),
+        14 => (":status", "500"),
+        15 => ("accept-charset", ""),
+        16 => ("accept-encoding", "gzip, deflate"),
+        17 => ("accept-language", ""),
+        18 => ("accept-ranges", ""),
+        19 => ("accept", ""),
+        20 => ("access-control-allow-origin", ""),
+        21 => ("age", ""),
+        22 => ("allow", ""),
+        23 => ("authorization", ""),
+        24 => ("cache-control", ""),
+        25 => ("content-disposition", ""),
+        26 => ("content-encoding", ""),
+        27 => ("content-language", ""),
+        28 => ("content-length", ""),
+        29 => ("content-location", ""),
+        30 => ("content-range", ""),
+        31 => ("content-type", ""),
+        32 => ("cookie", ""),
+        33 => ("date", ""),
+        34 => ("etag", ""),
+        35 => ("expect", ""),
+        36 => ("expires", ""),
+        37 => ("from", ""),
+        38 => ("host", ""),
+        39 => ("if-match", ""),
+        40 => ("if-modified-since", ""),
+        41 => ("if-none-match", ""),
+        42 => ("if-range", ""),
+        43 => ("if-unmodified-since", ""),
+        44 => ("last-modified", ""),
+        45 => ("link", ""),
+        46 => ("location", ""),
+        47 => ("max-forwards", ""),
+        48 => ("proxy-authenticate", ""),
+        49 => ("proxy-authorization", ""),
+        50 => ("range", ""),
+        51 => ("referer", ""),
+        52 => ("refresh", ""),
+        53 => ("retry-after", ""),
+        54 => ("server", ""),
+        55 => ("set-cookie", ""),
+        56 => ("strict-transport-security", ""),
+        57 => ("transfer-encoding", ""),
+        58 => ("user-agent", ""),
+        59 => ("vary", ""),
+        60 => ("via", ""),
+        61 => ("www-authenticate", ""),
+        _ => ("", ""),
+    }
+}
+
+fn decode_huffman(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut text = Vec::with_capacity(bytes.len().saturating_mul(2));
+    // The bits since the last symbol, how many they are, the first code of this length and the place
+    // of its symbol.
+    let mut code = 0u32;
+    let mut length = 0usize;
+    let mut first = 0u32;
+    let mut place = 0u32;
+    let mut is_padding = true;
+    for byte in bytes {
+        for shift in 0u32..8 {
+            let bit = u32::from(*byte).wrapping_shr(7u32.wrapping_sub(shift)) & 1;
+            code = code.wrapping_shl(1) | bit;
+            first = first.wrapping_shl(1);
+            is_padding = is_padding && bit == 1;
+            let count = match CODE_COUNTS.get(length) {
+                Some(count) => *count,
+                None => return None,
+            };
+            length = length.saturating_add(1);
+            let offset = code.wrapping_sub(first);
+            if offset < count {
+                let index = usize::try_from(place.wrapping_add(offset)).ok()?;
+                text.push(*SYMBOLS.get(index)?);
+                code = 0;
+                length = 0;
+                first = 0;
+                place = 0;
+                is_padding = true;
+            } else {
+                first = first.wrapping_add(count);
+                place = place.wrapping_add(count);
+            }
+        }
+    }
+    // What is left has to be the start of the end of the string, which is all ones.
+    if length < 8 && is_padding { Some(text) } else { None }
+}
+
+/// The fields of a request that we use.
+#[derive(Drop)]
+pub struct Request {
+    pub method: Vec<u8>,
+    pub path: Vec<u8>,
+    pub content_type: Vec<u8>,
+    pub access_key: Option<Vec<u8>>,
+}
+
+impl Request {
+    pub fn new() -> Request {
+        Request { method: Vec::new(), path: Vec::new(), content_type: Vec::new(), access_key: None }
+    }
+
+    fn accept(&mut self, name: &[u8], value: &[u8]) {
+        if name == ":path".as_bytes() {
+            self.path = value.to_vec();
+        } else if name == ":method".as_bytes() {
+            self.method = value.to_vec();
+        } else if name == "content-type".as_bytes() {
+            self.content_type = value.to_vec();
+        } else if name == "x-config-access-key".as_bytes() && self.access_key.is_none() {
+            self.access_key = Some(value.to_vec());
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Entry {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl Entry {
+    fn cost(&self) -> usize {
+        self.name.len().saturating_add(self.value.len()).saturating_add(ENTRY_COST)
+    }
+}
+
+/// A connection's state. Blocks have to be decoded in the order that they came in.
+#[derive(Drop)]
+pub struct Decoder {
+    /// Newest first.
+    entries: VecDeque<Entry>,
+    size: usize,
+    capacity: usize,
+}
+
+fn read_number(reader: &mut Reader<'_>, first: u8, mask: u8) -> Option<usize> {
+    let start = first & mask;
+    let mut number = usize::from(start);
+    if start < mask {
+        return Some(number);
+    }
+    for shift in [0u32, 7, 14, 21] {
+        let byte = reader.byte()?;
+        number = number.saturating_add(usize::from(byte & 127).wrapping_shl(shift));
+        if byte < 128 {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn read_text(reader: &mut Reader<'_>) -> Option<Vec<u8>> {
+    let first = reader.byte()?;
+    let length = read_number(reader, first, 127)?;
+    let bytes = reader.take(length)?;
+    if first >= 128 { decode_huffman(bytes) } else { Some(bytes.to_vec()) }
+}
+
+impl Decoder {
+    pub fn new() -> Decoder {
+        Decoder { entries: VecDeque::new(), size: 0, capacity: TABLE_SIZE }
+    }
+
+    /// Gives `None` if the block is malformed, which breaks the whole connection.
+    pub fn decode(&mut self, block: &[u8], request: &mut Request) -> Option<()> {
+        let mut reader = Reader::new(block);
+        while !reader.is_empty() {
+            let first = reader.byte()?;
+            if first >= 128 {
+                let index = read_number(&mut reader, first, 127)?;
+                self.accept_entry(index, request)?;
+            } else if first >= 64 {
+                let index = read_number(&mut reader, first, 63)?;
+                let name = self.read_name(&mut reader, index)?;
+                let value = read_text(&mut reader)?;
+                request.accept(&name, &value);
+                self.remember(Entry { name, value });
+            } else if first >= 32 {
+                let capacity = read_number(&mut reader, first, 31)?;
+                if capacity > TABLE_SIZE {
+                    return None;
+                }
+                self.capacity = capacity;
+                self.forget_beyond(capacity);
+            } else {
+                let index = read_number(&mut reader, first, 15)?;
+                let name = self.read_name(&mut reader, index)?;
+                let value = read_text(&mut reader)?;
+                request.accept(&name, &value);
+            }
+        }
+        Some(())
+    }
+
+    fn accept_entry(&self, index: usize, request: &mut Request) -> Option<()> {
+        if index == 0 {
+            return None;
+        }
+        if index <= STATIC_COUNT {
+            let (name, value) = static_entry(index);
+            request.accept(name.as_bytes(), value.as_bytes());
+            return Some(());
+        }
+        let entry = self.entries.get(index.wrapping_sub(STATIC_COUNT).wrapping_sub(1))?;
+        request.accept(&entry.name, &entry.value);
+        Some(())
+    }
+
+    fn read_name(&self, reader: &mut Reader<'_>, index: usize) -> Option<Vec<u8>> {
+        if index == 0 {
+            return read_text(reader);
+        }
+        if index <= STATIC_COUNT {
+            let (name, _) = static_entry(index);
+            return Some(name.as_bytes().to_vec());
+        }
+        let entry = self.entries.get(index.wrapping_sub(STATIC_COUNT).wrapping_sub(1))?;
+        Some(entry.name.clone())
+    }
+
+    fn remember(&mut self, entry: Entry) {
+        let cost = entry.cost();
+        if cost > self.capacity {
+            self.forget_beyond(0);
+            return;
+        }
+        self.forget_beyond(self.capacity.saturating_sub(cost));
+        self.size = self.size.saturating_add(cost);
+        self.entries.push_front(entry);
+    }
+
+    fn forget_beyond(&mut self, size: usize) {
+        while self.size > size {
+            match self.entries.pop_back() {
+                Some(entry) => self.size = self.size.saturating_sub(entry.cost()),
+                None => self.size = 0,
+            }
+        }
+    }
+}
+
+fn put_number(out: &mut Vec<u8>, value: usize) {
+    if value < 127 {
+        out.push(u8::try_from(value).unwrap_or(0));
+        return;
+    }
+    out.push(127);
+    let mut rest = value.wrapping_sub(127);
+    while rest >= 128 {
+        out.push(u8::try_from(rest % 128).unwrap_or(0) | 128);
+        rest = rest / 128;
+    }
+    out.push(u8::try_from(rest).unwrap_or(0));
+}
+
+/// Writes a field that neither side remembers, so our encoder has no state.
+pub fn encode(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(0);
+    put_number(out, name.len());
+    out.extend_from_slice(name.as_bytes());
+    put_number(out, value.len());
+    out.extend_from_slice(value.as_bytes());
+}
