@@ -1,0 +1,86 @@
+//! Counters and gauges, which a thread writes to the log every five seconds.
+
+use crate::{clock, log};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Drop)]
+struct Values {
+    counters: BTreeMap<&'static str, i64>,
+    gauges: BTreeMap<&'static str, i64>,
+}
+
+#[derive(Drop)]
+pub struct Metrics {
+    values: Mutex<Values>,
+}
+
+impl Metrics {
+    pub fn new() -> Metrics {
+        Metrics { values: Mutex::new(Values { counters: BTreeMap::new(), gauges: BTreeMap::new() }) }
+    }
+
+    pub fn increment(&self, name: &'static str) {
+        self.add(name, 1);
+    }
+
+    pub fn add(&self, name: &'static str, value: i64) {
+        let mut values = self.values.lock();
+        if let Some(total) = values.counters.get_mut(&name) {
+            *total = total.wrapping_add(value);
+            return;
+        }
+        values.counters.insert(name, value);
+    }
+
+    /// Gauges stay when a report resets the counters.
+    pub fn set(&self, name: &'static str, value: i64) {
+        self.values.lock().gauges.insert(name, value);
+    }
+
+    fn report(&self) -> Option<String> {
+        let mut text = String::new();
+        {
+            let mut values = self.values.lock();
+            for (name, value) in &values.counters {
+                if *value != 0 {
+                    add_value(&mut text, *name, *value);
+                }
+            }
+            values.counters.clear();
+            for (name, value) in &values.gauges {
+                add_value(&mut text, *name, *value);
+            }
+        }
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+fn add_value(text: &mut String, name: &str, value: i64) {
+    if !text.is_empty() {
+        text.push_str(", ");
+    }
+    text.push_str(&format!("\"{name}\": {value}"));
+}
+
+pub fn start_reports(metrics: Arc<Metrics>) {
+    thread::spawn_endless(move || report_forever(&metrics));
+}
+
+fn report_forever(metrics: &Metrics) {
+    loop {
+        thread::sleep(Duration::from_secs(5));
+        if let Some(values) = metrics.report() {
+            let (date, time) = clock::date_and_time(clock::unix_seconds());
+            log::info(
+                "Metrics",
+                &format!(
+                    "ServiceMetrics {{\"ServiceName\": \"BarkCloud.Configuration\", \
+                     \"Metrics\": {{{values}}}, \"Timestamp\": \"{date}T{time}Z\"}}"
+                ),
+            );
+        }
+    }
+}

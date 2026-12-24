@@ -1,0 +1,112 @@
+//! Which service may call what, by the keys in `CONFIGURATION_ACCESS_KEYS`.
+
+use crate::{catalog, crypto, log, text};
+
+const SOURCE: &str = "Infrastructure.ConfigurationAccessInterceptor";
+
+#[derive(Drop)]
+pub struct Access {
+    keys: Vec<(i32, String)>,
+}
+
+/// `Enum.TryParse` without regard to case, except that `Unknown` isn't a caller.
+fn service_named(name: &str) -> Option<i32> {
+    for scope in catalog::scopes() {
+        if scope.service != catalog::UNKNOWN && catalog::service_name(scope.service).eq_ignore_ascii_case(name) {
+            return Some(scope.service);
+        }
+    }
+    None
+}
+
+/// Reads one entry `Name=secret`. The error tells why it is skipped.
+fn read_entry(entry: &str) -> Result<(i32, String), String> {
+    let (name, secret) = match entry.split_once("=") {
+        Some((name, secret)) if !name.is_empty() => (name.trim(), secret.trim()),
+        _ => return Err(format!("некорректная запись «{entry}» (нет «Name=secret»)")),
+    };
+    if secret.is_empty() {
+        return Err(format!("пустой секрет у сервиса {name}"));
+    }
+    match service_named(name) {
+        Some(service) => Ok((service, secret.to_string())),
+        None => Err(format!("неизвестное имя сервиса {name}")),
+    }
+}
+
+impl Access {
+    /// The error is why the service must not start.
+    pub fn new(registry: &str, is_development: bool) -> Result<Access, String> {
+        if text::is_blank(registry) && !is_development {
+            return Err("CONFIGURATION_ACCESS_KEYS обязателен вне Development. \
+                 Задайте формат «Identity=key1;Users=key2;Files=key3;Torrent=key4;Web=key5;Notification=key6» \
+                 и раздайте каждому сервису его ключ через CONFIGURATION_ACCESS_KEY."
+                .to_string());
+        }
+
+        let mut keys: Vec<(i32, String)> = Vec::new();
+        let mut repeated = Vec::new();
+        for entry in registry.split(';') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            match read_entry(entry) {
+                Ok((service, secret)) => {
+                    for (other, _) in &keys {
+                        if *other == service && !repeated.contains(&service) {
+                            repeated.push(service);
+                        }
+                    }
+                    keys.push((service, secret));
+                }
+                Err(reason) => {
+                    log::warning(SOURCE, &format!("Пропущена запись реестра CONFIGURATION_ACCESS_KEYS: {reason}"));
+                }
+            }
+        }
+        if !repeated.is_empty() {
+            let mut names = String::new();
+            for service in repeated {
+                if !names.is_empty() {
+                    names.push_str(", ");
+                }
+                names.push_str(&catalog::service_name(service));
+            }
+            return Err(format!(
+                "CONFIGURATION_ACCESS_KEYS содержит дубликаты сервисов: {names}. У каждого сервиса — один ключ."
+            ));
+        }
+        if keys.is_empty() {
+            log::warning(
+                SOURCE,
+                "Реестр CONFIGURATION_ACCESS_KEYS пуст — ConfigurationApi недоступен (fail-closed). \
+                 Задайте формат «Identity=key1;Users=key2;…» и раздайте сервисам их ключи.",
+            );
+        }
+        Ok(Access { keys })
+    }
+
+    /// Whose key it is.
+    pub fn caller(&self, key: &[u8]) -> Option<i32> {
+        if key.is_empty() {
+            return None;
+        }
+        for (service, secret) in &self.keys {
+            if crypto::are_equal(key, secret.as_bytes()) {
+                return Some(*service);
+            }
+        }
+        None
+    }
+}
+
+/// `wanted` is the service whose settings `GetConfiguration` asks for.
+pub fn is_allowed(method: &str, caller: i32, wanted: i32) -> bool {
+    match method {
+        "GetReadiness" => true,
+        "GetConfiguration" => wanted == catalog::UNKNOWN || wanted == caller,
+        "GetStorageProfiles" => caller == catalog::WEB || caller == catalog::FILES,
+        _ => caller == catalog::WEB,
+    }
+}

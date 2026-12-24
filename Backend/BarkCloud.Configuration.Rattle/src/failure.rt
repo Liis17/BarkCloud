@@ -1,0 +1,50 @@
+//! What can go wrong while a request is handled.
+
+#[derive(Drop)]
+pub enum Failure {
+    /// An `InvalidOperationException` of the original: a rule of the domain was broken.
+    Invalid(String),
+    /// Any other exception that carries only a message.
+    Other(String),
+    /// An error that PostgreSQL reported: its SQLSTATE and its message.
+    Database(String, String),
+    /// The connection to PostgreSQL can't be used any more.
+    Lost(String),
+}
+
+/// What EF Core says of any failed `SaveChanges`.
+pub const SAVE_FAILED: &str =
+    "An error occurred while saving the entity changes. See the inner exception for details.";
+
+pub const UNIQUE_VIOLATION: &str = "23505";
+
+impl Failure {
+    pub fn invalid(message: &str) -> Failure {
+        Failure::Invalid(message.to_string())
+    }
+
+    /// The text that the original gives a client as `Exception.Message`.
+    pub fn message(&self) -> String {
+        match self {
+            Failure::Invalid(message) => message.clone(),
+            Failure::Other(message) => message.clone(),
+            Failure::Database(code, message) => format!("{code}: {message}"),
+            Failure::Lost(message) => message.clone(),
+        }
+    }
+
+    /// The same failure as EF Core reports it from `SaveChanges`.
+    pub fn while_saving(self) -> Failure {
+        match self {
+            Failure::Database(_, _) => Failure::Other(SAVE_FAILED.to_string()),
+            other => other,
+        }
+    }
+
+    pub fn is_unique_violation(&self) -> bool {
+        match self {
+            Failure::Database(code, _) => code.as_str() == UNIQUE_VIOLATION,
+            _ => false,
+        }
+    }
+}

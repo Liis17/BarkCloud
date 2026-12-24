@@ -1,0 +1,387 @@
+//! Absolute URIs, parsed and written as .NET's `System.Uri` does on Linux.
+//!
+//! It is exact for the web URLs that settings and S3 endpoints hold. Of other schemes it keeps what a
+//! comparison of endpoints needs.
+
+use crate::text;
+
+const NO_FORMAT: &str = "Invalid URI: The format of the URI could not be determined.";
+const BAD_SCHEME: &str = "Invalid URI: The URI scheme is not valid.";
+const BAD_HOST: &str = "Invalid URI: The hostname could not be parsed.";
+const BAD_AUTHORITY: &str = "Invalid URI: The Authority/Host could not be parsed.";
+const BAD_PORT: &str = "Invalid URI: Invalid port specified.";
+const EMPTY: &str = "Invalid URI: The URI is empty.";
+
+#[derive(Drop)]
+pub struct Uri {
+    scheme: String,
+    /// With its `@`, if it has one.
+    user: String,
+    pub host: String,
+    port: Option<u32>,
+    path: String,
+    has_authority: bool,
+}
+
+fn is_scheme(text: &str) -> bool {
+    let mut is_first = true;
+    for byte in text.as_bytes() {
+        let is_fine = byte.is_ascii_alphabetic()
+            || (!is_first && (byte.is_ascii_digit() || matches!(*byte, b'+' | b'-' | b'.')));
+        if !is_fine {
+            return false;
+        }
+        is_first = false;
+    }
+    !is_first
+}
+
+fn default_port(scheme: &str) -> Option<u32> {
+    match scheme {
+        "http" => Some(80),
+        "ws" => Some(80),
+        "https" => Some(443),
+        "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn split_at(text: &str, place: usize) -> (&str, &str) {
+    match text.split_at_checked(place) {
+        Some(parts) => parts,
+        None => (text, ""),
+    }
+}
+
+impl Uri {
+    /// The error is the message of the original's `UriFormatException`.
+    pub fn parse(source: &str) -> Result<Uri, &'static str> {
+        let source = source.trim_matches(|character: char| matches!(character, ' ' | '\t' | '\r' | '\n'));
+        if source.is_empty() {
+            return Err(EMPTY);
+        }
+        if source.starts_with("/") {
+            return Ok(file_path(source));
+        }
+        let Some((scheme, rest)) = source.split_once(":") else { return Err(NO_FORMAT) };
+        if scheme.contains("/") {
+            return Err(NO_FORMAT);
+        }
+        if !is_scheme(scheme) {
+            return Err(BAD_SCHEME);
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        let is_web = scheme.as_str() == "http" || scheme.as_str() == "https";
+        let Some(rest) = rest.strip_prefix("//") else {
+            if is_web {
+                return Err(if rest.starts_with("\\\\") { BAD_HOST } else { BAD_AUTHORITY });
+            }
+            return Ok(Uri {
+                scheme,
+                user: String::new(),
+                host: String::new(),
+                port: None,
+                path: rest.to_string(),
+                has_authority: false,
+            });
+        };
+
+        let end = rest.find(|character: char| matches!(character, '/' | '\\' | '?' | '#'));
+        let (authority, after) = split_at(rest, end.unwrap_or(rest.len()));
+        let (user, address) = match authority.find('@') {
+            Some(at) => split_at(authority, at.saturating_add(1)),
+            None => ("", authority),
+        };
+        let (host, port) = split_port(address)?;
+        let host = parse_host(host)?;
+        let mut port = parse_port(port)?;
+        if port.is_some() && port == default_port(scheme.as_str()) {
+            port = None;
+        }
+        let end = after.find(|character: char| matches!(character, '?' | '#'));
+        let (path, _) = split_at(after, end.unwrap_or(after.len()));
+        Ok(Uri { scheme, user: user.to_string(), host, port, path: normalize_path(path), has_authority: true })
+    }
+
+    pub fn is_web(&self) -> bool {
+        self.scheme.as_str() == "http" || self.scheme.as_str() == "https"
+    }
+
+    /// `GetLeftPart(UriPartial.Path)`: everything before the query.
+    fn left_part(&self) -> String {
+        let slashes = if self.has_authority { "//" } else { "" };
+        let port = match self.port {
+            Some(port) => format!(":{port}"),
+            None => String::new(),
+        };
+        format!("{}:{slashes}{}{}{port}{}", self.scheme, self.user, self.host, self.path)
+    }
+}
+
+/// On Linux, an absolute path is the URI of a file.
+fn file_path(source: &str) -> Uri {
+    Uri {
+        scheme: "file".to_string(),
+        user: String::new(),
+        host: String::new(),
+        port: None,
+        path: normalize_path(source),
+        has_authority: true,
+    }
+}
+
+/// Splits `host:port`, where the host may be an IPv6 address in brackets.
+fn split_port(address: &str) -> Result<(&str, &str), &'static str> {
+    if !address.starts_with("[") {
+        return Ok(address.split_once(":").unwrap_or((address, "")));
+    }
+    let Some(end) = address.find(']') else { return Err(BAD_HOST) };
+    let (host, rest) = split_at(address, end.saturating_add(1));
+    if rest.is_empty() {
+        return Ok((host, ""));
+    }
+    match rest.strip_prefix(":") {
+        Some(port) => Ok((host, port)),
+        None => Err(BAD_HOST),
+    }
+}
+
+fn parse_port(text: &str) -> Result<Option<u32>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text::parse_digits(text) {
+        Some(port) if port <= 65_535 => Ok(u32::try_from(port).ok()),
+        _ => Err(BAD_PORT),
+    }
+}
+
+fn parse_host(host: &str) -> Result<String, &'static str> {
+    if host.is_empty() {
+        return Err(BAD_HOST);
+    }
+    if let Some(inner) = host.strip_prefix("[") {
+        let inner = inner.strip_suffix("]").unwrap_or(inner);
+        // .NET drops a zone.
+        let address = match inner.split_once("%") {
+            Some((address, _)) => address,
+            None => inner,
+        };
+        if !is_ipv6(address) {
+            return Err(BAD_HOST);
+        }
+        return Ok(format!("[{}]", address.to_ascii_lowercase()));
+    }
+    if let Some(address) = parse_ipv4(host) {
+        return Ok(address);
+    }
+
+    let mut has_wide = false;
+    let mut label = 0usize;
+    let mut has_empty_label = false;
+    for character in host.chars() {
+        if character == '.' {
+            has_empty_label = has_empty_label || label == 0;
+            label = 0;
+            continue;
+        }
+        label = label.saturating_add(1);
+        if !character.is_ascii() {
+            has_wide = true;
+        } else if !(character.is_ascii_alphanumeric() || character == '-' || character == '_') {
+            return Err(BAD_HOST);
+        }
+    }
+    if has_empty_label {
+        return Err(BAD_HOST);
+    }
+    // .NET keeps the case of an international name.
+    Ok(if has_wide { host.to_string() } else { host.to_ascii_lowercase() })
+}
+
+/// Whether it has the shape of an IPv6 address. We keep its text, which .NET would shorten.
+fn is_ipv6(text: &str) -> bool {
+    let mut groups = 0usize;
+    let mut has_gap = false;
+    let mut is_after_colon = false;
+    let mut digits = 0usize;
+    let mut has_dot = false;
+    for byte in text.as_bytes() {
+        if *byte == b':' {
+            if has_dot || (is_after_colon && has_gap) {
+                return false;
+            }
+            has_gap = has_gap || is_after_colon;
+            if digits > 0 {
+                groups = groups.saturating_add(1);
+            }
+            digits = 0;
+            is_after_colon = true;
+            continue;
+        }
+        is_after_colon = false;
+        if *byte == b'.' {
+            has_dot = true;
+            continue;
+        }
+        digits = digits.saturating_add(1);
+        if !byte.is_ascii_hexdigit() || (digits > 4 && !has_dot) {
+            return false;
+        }
+    }
+    if digits > 0 {
+        groups = groups.saturating_add(if has_dot { 2 } else { 1 });
+    }
+    if has_gap { groups < 8 } else { groups == 8 }
+}
+
+fn parse_ipv4_part(text: &str) -> Option<u64> {
+    let (digits, radix) = if let Some(rest) = text.strip_prefix("0x") {
+        (rest, 16u32)
+    } else if let Some(rest) = text.strip_prefix("0X") {
+        (rest, 16)
+    } else if text.len() > 1 && text.starts_with("0") {
+        (text, 8)
+    } else {
+        (text, 10)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut number = 0u64;
+    for character in digits.chars() {
+        let digit = u64::from(character.to_digit(radix)?);
+        number = number.checked_mul(u64::from(radix))?.checked_add(digit)?;
+    }
+    Some(number)
+}
+
+/// Reads one to four numbers as the C library does, where the last fills the bytes that are left.
+fn parse_ipv4(host: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in host.split('.') {
+        parts.push(parse_ipv4_part(part)?);
+    }
+    let last = parts.pop()?;
+    let mut address = 0u64;
+    let mut left = 4u32;
+    for part in &parts {
+        if *part > 255 || left <= 1 {
+            return None;
+        }
+        address = address.wrapping_shl(8) | *part;
+        left = left.wrapping_sub(1);
+    }
+    let bits = left.wrapping_mul(8);
+    if last >= 1u64.wrapping_shl(bits) {
+        return None;
+    }
+    let address = address.wrapping_shl(bits) | last;
+    let [_, _, _, _, a, b, c, d] = address.to_be_bytes();
+    Some(format!("{a}.{b}.{c}.{d}"))
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_allowed(byte: u8) -> bool {
+    is_unreserved(byte)
+        || matches!(byte, b'/' | b':' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*')
+        || matches!(byte, b'+' | b',' | b';' | b'=' | b'[' | b']')
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    let value = char::from(byte).to_digit(16)?;
+    u8::try_from(value).ok()
+}
+
+/// Escapes what has to be, unescapes what needn't be, and removes `.` and `..`.
+fn normalize_path(path: &str) -> String {
+    let mut escaped = String::new();
+    let bytes = path.as_bytes();
+    let mut index = 0usize;
+    while let Some(byte) = bytes.get(index) {
+        let byte = *byte;
+        index = index.saturating_add(1);
+        if byte == b'\\' {
+            escaped.push('/');
+        } else if is_allowed(byte) {
+            escaped.push(char::from(byte));
+        } else if byte == b'%' {
+            index = index.saturating_add(unescape(&mut escaped, bytes, index));
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    remove_dots(escaped.as_str())
+}
+
+/// Handles what follows a percent sign, and gives how many bytes that was.
+fn unescape(out: &mut String, bytes: &[u8], index: usize) -> usize {
+    let digits = match (bytes.get(index), bytes.get(index.saturating_add(1))) {
+        (Some(high), Some(low)) => Some((*high, *low)),
+        _ => None,
+    };
+    let Some((high, low)) = digits else {
+        out.push_str("%25");
+        return 0;
+    };
+    let (Some(high_value), Some(low_value)) = (hex_value(high), hex_value(low)) else {
+        out.push_str("%25");
+        return 0;
+    };
+    let value = high_value.wrapping_mul(16) | low_value;
+    if is_unreserved(value) {
+        out.push(char::from(value));
+    } else if value >= 128 {
+        out.push_str(&format!("%{value:02X}"));
+    } else {
+        // An escaped reserved character stays as it was written.
+        out.push('%');
+        out.push(char::from(high));
+        out.push(char::from(low));
+    }
+    2
+}
+
+fn remove_dots(path: &str) -> String {
+    let Some(path) = path.strip_prefix("/") else { return "/".to_string() };
+    let mut segments = Vec::new();
+    let mut ends_in_folder = false;
+    for segment in path.split('/') {
+        ends_in_folder = segment == "." || segment == "..";
+        if segment == ".." {
+            segments.pop();
+        } else if segment != "." {
+            segments.push(segment);
+        }
+    }
+    let mut clean = String::new();
+    for segment in &segments {
+        clean.push('/');
+        clean.push_str(*segment);
+    }
+    if ends_in_folder || clean.is_empty() {
+        clean.push('/');
+    }
+    clean
+}
+
+/// `S3Endpoint.Normalize`: the endpoint that S3 clients use, where R2 always has HTTPS.
+pub fn normalize_endpoint(value: &str, is_r2: bool) -> Result<String, &'static str> {
+    let mut uri = Uri::parse(value.trim())?;
+    if is_r2 {
+        if uri.host.is_empty() {
+            return Err(BAD_HOST);
+        }
+        uri.scheme = "https".to_string();
+        uri.port = None;
+        uri.has_authority = true;
+        if uri.user.as_str() == "@" {
+            uri.user = String::new();
+        }
+    }
+    Ok(text::trim_slashes(uri.left_part().as_str()).to_string())
+}

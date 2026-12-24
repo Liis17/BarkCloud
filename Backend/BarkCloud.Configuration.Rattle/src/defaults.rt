@@ -1,0 +1,473 @@
+//! What the service does with the database before it listens: the rows that must exist, and their values.
+
+use crate::catalog::{self, Catalog, Entry};
+use crate::failure::Failure;
+use crate::metrics::Metrics;
+use crate::pg::{Connection, Parameter, Rows};
+use crate::settings::select_settings;
+use crate::uri::Uri;
+use crate::{clock, log, profiles, text};
+use std::env;
+
+const SOURCE: &str = "Infrastructure.ConfigurationDefaultsPopulator";
+
+/// An environment variable, or nothing if it isn't set.
+#[unconfined]
+pub fn variable(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+#[unconfined]
+fn variable_or(name: &str, fallback: &str) -> String {
+    match variable(name) {
+        Some(value) => value,
+        None => fallback.to_string(),
+    }
+}
+
+/// An environment variable that isn't blank.
+#[unconfined]
+fn filled(name: &str) -> Option<String> {
+    match variable(name) {
+        Some(value) if !text::is_blank(&value) => Some(value),
+        _ => None,
+    }
+}
+
+#[unconfined]
+fn port_from(name: &str, fallback: i32) -> i32 {
+    match text::parse_int(&variable_or(name, "")) {
+        Some(port) if port > 0 => port,
+        _ => fallback,
+    }
+}
+
+/// Warns of rows in the old common table that nothing reads any more.
+#[unconfined]
+pub fn report_legacy(pg: &mut Connection, catalog: &Catalog) -> Result<(), Failure> {
+    let sql = r#"SELECT DISTINCT "ServiceId", "Section", "Key"
+FROM "ConfigurationsLegacy"
+ORDER BY "ServiceId", "Section", "Key""#;
+    let rows = pg.query(sql, &[])?;
+    let mut unknown = String::new();
+    for row in 0..rows.len() {
+        let (service, section, key) = (rows.int(row, 0), rows.text(row, 1), rows.text(row, 2));
+        let is_known = (service == catalog::UNKNOWN && section == "ReservedNames" && key == "Usernames")
+            || (service == catalog::FILES && is_old_bucket(section, key))
+            || (catalog::name_of(service).is_some() && catalog.resolve(service, section, key).is_ok());
+        if !is_known {
+            if !unknown.is_empty() {
+                unknown.push_str(", ");
+            }
+            unknown.push_str(&format!("[{service}] {section}:{key}"));
+        }
+    }
+    if !unknown.is_empty() {
+        log::warning(
+            "Program",
+            &format!(
+                "В ConfigurationsLegacy оставлены неизвестные ключи, которые Configuration больше не читает: {unknown}"
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn is_old_bucket(section: &str, key: &str) -> bool {
+    matches!(section, "S3Buckets:user-avatars" | "S3Buckets:cloud-files")
+        && matches!(key, "ServiceUrl" | "AccessKey" | "SecretKey" | "BucketName" | "ForcePathStyle")
+}
+
+#[unconfined]
+fn count(pg: &mut Connection, condition: &str) -> Result<i64, Failure> {
+    let mut total = 0i64;
+    for scope in catalog::scopes() {
+        let sql = format!("SELECT count(*)::int\nFROM \"{}\"{condition}", scope.table);
+        total = total.saturating_add(i64::from(pg.query(&sql, &[])?.int(0, 0)));
+    }
+    Ok(total)
+}
+
+fn find_row(rows: &Rows, key: &str) -> Option<usize> {
+    for row in 0..rows.len() {
+        if rows.text(row, 0) == key {
+            return Some(row);
+        }
+    }
+    None
+}
+
+#[unconfined]
+fn push_value(pg: &mut Connection, table: &str, key: &str, value: &str, now: i64, is_new: bool) {
+    let sql = if is_new {
+        format!("INSERT INTO \"{table}\" (\"EditedAt\", \"EditedBy\", \"Value\", \"Key\")\nVALUES ($1, $2, $3, $4)")
+    } else {
+        format!("UPDATE \"{table}\" SET \"EditedAt\" = $1, \"EditedBy\" = $2, \"Value\" = $3\nWHERE \"Key\" = $4")
+    };
+    let parameters =
+        [Parameter::Time(now), Parameter::Text("system"), Parameter::Text(value), Parameter::Text(key)];
+    pg.push(&sql, &parameters);
+}
+
+/// Adds the rows that the catalog has and a table hasn't, and fills the empty ones that have a default.
+#[unconfined]
+fn seed(
+    pg: &mut Connection,
+    catalog: &Catalog,
+    metrics: &Metrics,
+    defaults: Option<&Defaults>,
+) -> Result<(), Failure> {
+    let now = clock::now();
+    let mut tables = Vec::new();
+    for scope in catalog::scopes() {
+        tables.push((scope, pg.query(&select_settings(scope), &[])?));
+    }
+    for (scope, rows) in &tables {
+        // Reads have no ORDER BY, so rows are written in the order in which EF Core writes them: by key.
+        let mut entries = Vec::new();
+        for entry in catalog.entries() {
+            if entry.service == scope.service && !entry.is_computed {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by(|left, right| left.storage_key.cmp(right.storage_key));
+        for entry in entries {
+            let row = find_row(rows, entry.storage_key);
+            if let Some(row) = row && !rows.text(row, 3).is_empty() {
+                continue;
+            }
+            let value = match defaults {
+                Some(defaults) => defaults.value_of(entry).unwrap_or(String::new()),
+                None => String::new(),
+            };
+            if row.is_none() || !value.is_empty() {
+                push_value(pg, scope.table, entry.storage_key, &value, now, row.is_none());
+            }
+        }
+    }
+    if let Err(failure) = pg.finish() {
+        return Err(failure.while_saving());
+    }
+    metrics.set("configurations_total", count(pg, "")?);
+    Ok(())
+}
+
+/// Adds every missing row, empty for now.
+#[unconfined]
+pub fn ensure_rows(pg: &mut Connection, catalog: &Catalog, metrics: &Metrics) -> Result<(), Failure> {
+    let before = count(pg, "")?;
+    seed(pg, catalog, metrics, None)?;
+    let added = count(pg, "")?.saturating_sub(before);
+    if added > 0 {
+        metrics.add("configurations_seeded_total", added);
+    }
+    log::info(SOURCE, &format!("Добавлено недостающих записей конфигурации: {added}"));
+    Ok(())
+}
+
+/// Services with a database: the setting's section, the database and its user.
+fn database_of(service: i32) -> Option<(&'static str, &'static str, &'static str)> {
+    match service {
+        catalog::IDENTITY => Some(("IdentityDb", "identity", "barkcloud_identity")),
+        catalog::USERS => Some(("UsersDb", "users", "barkcloud_users")),
+        catalog::FILES => Some(("FilesDb", "files", "barkcloud_files")),
+        catalog::TORRENT => Some(("TorrentDb", "torrent", "barkcloud_torrent")),
+        _ => None,
+    }
+}
+
+fn upper_name(service: i32) -> String {
+    catalog::service_name(service).to_ascii_uppercase()
+}
+
+/// The deployment has to give a password for each database and each user of RabbitMQ.
+#[unconfined]
+fn check_environment(is_development: bool) -> Result<(), Failure> {
+    let with_databases = [catalog::IDENTITY, catalog::USERS, catalog::FILES, catalog::TORRENT];
+    for service in with_databases {
+        if filled(&format!("{}_DB_PASSWORD", upper_name(service))).is_none() {
+            return Err(Failure::Invalid(format!(
+                "{} PostgreSQL password is required in the Configuration environment.",
+                catalog::service_name(service),
+            )));
+        }
+    }
+    for service in [catalog::IDENTITY, catalog::USERS, catalog::FILES, catalog::TORRENT, catalog::NOTIFICATION] {
+        if filled(&format!("RABBITMQ_{}_PASSWORD", upper_name(service))).is_none() {
+            return Err(Failure::Invalid(format!(
+                "{} RabbitMQ password is required in the Configuration environment.",
+                catalog::service_name(service),
+            )));
+        }
+    }
+    if is_development {
+        return Ok(());
+    }
+    for service in with_databases {
+        let name = format!("EXTERNAL_{}_HOST", upper_name(service));
+        if filled(&name).is_none() {
+            return Err(Failure::Invalid(format!(
+                "ExternalEndpoint:Host для сервиса {} обязателен. Задайте {name}.",
+                catalog::service_name(service),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What the defaults depend on besides the environment.
+#[derive(Drop)]
+struct Defaults {
+    issuer: String,
+    audience: String,
+    /// The gRPC port of each service that has one.
+    ports: Vec<(i32, i32)>,
+}
+
+/// Writes a value of a connection string, quoted if it has to be.
+fn put_quoted(out: &mut String, value: &str) {
+    let mut is_plain = true;
+    let mut has_double = false;
+    let mut has_single = false;
+    for character in value.chars() {
+        has_double = has_double || character == '"';
+        has_single = has_single || character == '\'';
+        is_plain = is_plain
+            && !matches!(character, '"' | '\'' | '=' | ';')
+            && !character.is_whitespace()
+            && !character.is_control();
+    }
+    if is_plain {
+        out.push_str(value);
+    } else if has_double && !has_single {
+        out.push('\'');
+        out.push_str(value);
+        out.push('\'');
+    } else {
+        out.push('"');
+        for character in value.chars() {
+            if character == '"' {
+                out.push('"');
+            }
+            out.push(character);
+        }
+        out.push('"');
+    }
+}
+
+impl Defaults {
+    fn port_of(&self, service: i32) -> i32 {
+        for (owner, port) in &self.ports {
+            if *owner == service {
+                return *port;
+            }
+        }
+        0
+    }
+
+    fn address_of(&self, service: i32, container: &str) -> String {
+        format!("http://{container}:{}", self.port_of(service))
+    }
+
+    /// An entry's default, if it has one.
+    #[unconfined]
+    fn value_of(&self, entry: &Entry) -> Option<String> {
+        if let Some((section, database, username)) = database_of(entry.service) && entry.section == section {
+            return connection_string(entry.service, database, username);
+        }
+        let value = match (entry.section, entry.key) {
+            ("RunSettings", "Port") => self.port_of(entry.service).to_string(),
+            ("RunSettings", _) if entry.service == catalog::FILES => port_from("FILES_HTTP1PORT", 7026).to_string(),
+            ("RunSettings", _) => port_from("TORRENT_HTTP1PORT", 7028).to_string(),
+            ("JwtSettings", "Issuer") => self.issuer.clone(),
+            ("JwtSettings", "Audience") => self.audience.clone(),
+            ("JwtSettings", "ExpiryMinutes") => "60".to_string(),
+            ("RabbitMQ", "Host") => filled("RABBITMQ_HOST").unwrap_or("cloud-rabbitmq".to_string()),
+            ("RabbitMQ", "VirtualHost") => filled("RABBITMQ_VIRTUAL_HOST").unwrap_or("/".to_string()),
+            ("RabbitMQ", "Username") => {
+                format!("barkcloud_{}", catalog::service_name(entry.service).to_ascii_lowercase())
+            }
+            ("RabbitMQ", _) => return filled(&format!("RABBITMQ_{}_PASSWORD", upper_name(entry.service))),
+            ("Seq", _) => "http://cloud-seq:5341".to_string(),
+            ("Features", "RegistrationEnabled" | "TorrentEnabled") => "true".to_string(),
+            ("VideoVariants", "Enabled") => "false".to_string(),
+            ("Email", "AllowInsecure") => "true".to_string(),
+            ("Email", "Host") => return filled("EMAIL_HOST"),
+            ("Email", "Port") => return filled("EMAIL_PORT"),
+            ("Email", "SenderEmail") => return filled("EMAIL_SENDER_EMAIL"),
+            ("Email", _) => return filled("EMAIL_SENDER_PASSWORD"),
+            ("ExternalEndpoint", _) => return external_host(entry.service),
+            ("WebAuthn", "ServerName") => "BarkCloud".to_string(),
+            ("WebAuthn", key) => {
+                let host = Uri::parse(&variable_or("EXTERNAL_IDENTITY_HOST", "")).ok()?.host.clone();
+                if key == "RpId" { host } else { format!("https://{host}") }
+            }
+            ("IdentityService", _) => self.address_of(catalog::IDENTITY, "cloud-identity"),
+            ("UsersService", _) => self.address_of(catalog::USERS, "cloud-users"),
+            ("FilesService", _) => self.address_of(catalog::FILES, "cloud-files"),
+            ("TorrentService", _) => self.address_of(catalog::TORRENT, "cloud-torrent"),
+            ("TempFiles", _) => "60".to_string(),
+            ("Torrent", "DownloadPath") => "/mnt/torrents".to_string(),
+            ("Torrent", _) => port_from("TORRENT_PEER_PORT", 6881).to_string(),
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
+#[unconfined]
+fn connection_string(service: i32, database: &str, username: &str) -> Option<String> {
+    let password = variable(&format!("{}_DB_PASSWORD", upper_name(service)))?;
+    if password.is_empty() {
+        return None;
+    }
+    let port = text::parse_int(&variable_or("POSTGRES_PORT", "")).unwrap_or(5432);
+    let mut value = String::new();
+    value.push_str("Host=");
+    put_quoted(&mut value, &variable_or("POSTGRES_HOST", "cloud-postgres"));
+    value.push_str(&format!(";Port={port};Database={database};Username={username};Password="));
+    put_quoted(&mut value, &password);
+    value.push_str(";Maximum Pool Size=20;Connection Idle Lifetime=60;Connection Pruning Interval=10");
+    Some(value)
+}
+
+#[unconfined]
+fn external_host(service: i32) -> Option<String> {
+    if let Some(host) = filled(&format!("EXTERNAL_{}_HOST", upper_name(service))) {
+        return Some(host);
+    }
+    Some(format!("https://{}.example.com", catalog::service_name(service).to_ascii_lowercase()))
+}
+
+/// The port that a service was deployed with, so that upgrades keep it.
+#[unconfined]
+fn stored_port(pg: &mut Connection, service: i32, fallback: i32) -> Result<i32, Failure> {
+    let Some(scope) = catalog::scope_of(service) else { return Ok(fallback) };
+    let sql = format!("SELECT \"Value\"\nFROM \"{}\"\nWHERE \"Key\" = 'RunSettings:Port'\nLIMIT 1", scope.table);
+    let rows = pg.query(&sql, &[])?;
+    Ok(match text::parse_int(rows.text(0, 0)) {
+        Some(port) if port > 0 && port <= 65_535 => port,
+        _ => fallback,
+    })
+}
+
+#[unconfined]
+fn read_defaults(pg: &mut Connection) -> Result<Defaults, Failure> {
+    let mut issuer = "BarkCloud".to_string();
+    let mut audience = "BarkCloudMicroservices".to_string();
+    let rows = pg.query("SELECT \"Key\", \"Value\"\nFROM \"GlobalSettings\"", &[])?;
+    if let Some(row) = find_row(&rows, "JwtSettings:Issuer") && !text::is_blank(rows.text(row, 1)) {
+        issuer = rows.string(row, 1);
+    }
+    if let Some(row) = find_row(&rows, "JwtSettings:Audience") && !text::is_blank(rows.text(row, 1)) {
+        audience = rows.string(row, 1);
+    }
+
+    let mut ports = Vec::new();
+    for (service, name, fallback) in [
+        (catalog::IDENTITY, "IDENTITY_PORT", 7020),
+        (catalog::USERS, "USERS_PORT", 7021),
+        (catalog::FILES, "FILES_PORT", 7025),
+        (catalog::TORRENT, "TORRENT_PORT", 7027),
+    ] {
+        let fallback = stored_port(pg, service, fallback)?;
+        ports.push((service, port_from(name, fallback)));
+    }
+    ports.push((catalog::NOTIFICATION, stored_port(pg, catalog::NOTIFICATION, 7022)?));
+    Ok(Defaults { issuer, audience, ports })
+}
+
+/// The deployment owns these values, so a changed password replaces the one that was stored.
+fn is_refreshed(entry: &Entry) -> bool {
+    let is_database = match database_of(entry.service) {
+        Some((section, _, _)) => entry.section == section,
+        None => false,
+    };
+    entry.is_environment_managed && (entry.section == "RabbitMQ" || is_database)
+}
+
+#[unconfined]
+fn refresh(pg: &mut Connection, catalog: &Catalog, defaults: &Defaults) -> Result<(), Failure> {
+    let mut tables = Vec::new();
+    for scope in catalog::scopes() {
+        tables.push((scope, pg.query(&select_settings(scope), &[])?));
+    }
+    let now = clock::now();
+    for (scope, rows) in &tables {
+        for entry in catalog.entries() {
+            if entry.service != scope.service || !is_refreshed(entry) {
+                continue;
+            }
+            if let Some(row) = find_row(rows, entry.storage_key)
+                && let Some(value) = defaults.value_of(entry)
+                && value.as_str() != rows.text(row, 3)
+            {
+                push_value(pg, scope.table, entry.storage_key, &value, now, false);
+            }
+        }
+    }
+    match pg.finish() {
+        Ok(_) => Ok(()),
+        Err(failure) => Err(failure.while_saving()),
+    }
+}
+
+/// Gives every setting that has a default a value, and makes the first S3 profile.
+#[unconfined]
+pub fn populate(
+    pg: &mut Connection,
+    catalog: &Catalog,
+    metrics: &Metrics,
+    is_development: bool,
+) -> Result<(), Failure> {
+    check_environment(is_development)?;
+    let defaults = read_defaults(pg)?;
+    let empty = " WHERE \"Value\" = ''";
+    let before = count(pg, empty)?;
+    seed(pg, catalog, metrics, Some(&defaults))?;
+    refresh(pg, catalog, &defaults)?;
+    let after = count(pg, empty)?;
+    let populated = before.saturating_sub(after);
+    metrics.add("defaults_populated_total", populated);
+    metrics.set("configurations_empty_at_startup", after);
+    add_universal_profile(pg, metrics)?;
+    log::info(SOURCE, &format!("Авто-заполнение завершено. Заполнено: {populated}"));
+    Ok(())
+}
+
+#[unconfined]
+fn add_universal_profile(pg: &mut Connection, metrics: &Metrics) -> Result<(), Failure> {
+    if profiles::has_universal(pg)? {
+        return Ok(());
+    }
+    let (Some(host), Some(port), Some(access_key), Some(secret_key)) = (
+        filled("MINIO_HOST"),
+        filled("MINIO_PORT"),
+        filled("MINIO_ROOT_USER"),
+        filled("MINIO_ROOT_PASSWORD"),
+    ) else {
+        log::warning(SOURCE, "Universal S3 profile was not seeded because MINIO_* is incomplete.");
+        return Ok(());
+    };
+    let scheme = host.to_ascii_lowercase();
+    let url = if scheme.starts_with("http://") || scheme.starts_with("https://") {
+        text::trim_slashes(&host).to_string()
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let input = profiles::Input {
+        role: "universal",
+        service_url: &url,
+        access_key: &access_key,
+        secret_key: &secret_key,
+        bucket: "cloud-universal",
+        is_r2: false,
+        is_legacy: false,
+        profile_id: "",
+        confirms_legacy_mutation: false,
+        region: None,
+        force_path_style: None,
+    };
+    profiles::save(pg, metrics, input, "system", "seed")?;
+    Ok(())
+}

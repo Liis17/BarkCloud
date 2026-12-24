@@ -1,0 +1,293 @@
+//! gRPC over the HTTP/2 connections: the queue of calls, the threads that answer them, and their statuses.
+
+use crate::access::{self, Access};
+use crate::api;
+use crate::catalog::{self, Catalog};
+use crate::failure::Failure;
+use crate::hpack::{self, Request};
+use crate::http2::{self, Client, Response};
+use crate::log;
+use crate::metrics::Metrics;
+use crate::pg::{self, Connection};
+use crate::proto::Arguments;
+use std::collections::VecDeque;
+use std::str;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const PREFIX: &str = "/barkcloud.configuration.ConfigurationApi/";
+const READINESS: &str = "/barkcloud.configuration.ConfigurationApi/GetReadiness";
+const PREFIX_SIZE: usize = 5;
+/// How many calls use the database at a time.
+const WORKERS: usize = 32;
+const STACK_SIZE: usize = 524_288;
+/// `BaseGrpcException`'s own code, which any unexpected failure gets.
+const UNEXPECTED: &str = "BDF4009D-24D0-4E0C-A10C-AEF33E0D0022";
+
+const UNKNOWN: u8 = 2;
+const PERMISSION_DENIED: u8 = 7;
+const RESOURCE_EXHAUSTED: u8 = 8;
+const UNIMPLEMENTED: u8 = 12;
+const INTERNAL: u8 = 13;
+const UNAUTHENTICATED: u8 = 16;
+
+/// A request that came whole.
+#[derive(Drop)]
+pub struct Job {
+    pub client: Arc<Client>,
+    pub stream: u32,
+    pub request: Request,
+    pub body: Vec<u8>,
+    pub is_too_long: bool,
+}
+
+#[derive(Drop)]
+pub struct Service {
+    pub catalog: Catalog,
+    pub metrics: Arc<Metrics>,
+    access: Access,
+    database: pg::Settings,
+    jobs: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+}
+
+/// A thread's connection to the database, which opens when it is first needed.
+#[derive(Drop)]
+pub struct Worker {
+    database: pg::Settings,
+    connection: Option<Connection>,
+}
+
+impl Worker {
+    #[unconfined]
+    pub fn connection(&mut self) -> Result<&mut Connection, Failure> {
+        if self.connection.is_none() {
+            self.connection = Some(Connection::open(&self.database)?);
+        }
+        match &mut self.connection {
+            Some(connection) => Ok(connection),
+            None => Err(Failure::Lost("Failed to connect".to_string())),
+        }
+    }
+
+    /// Ends what the last call left open.
+    #[unconfined]
+    fn reset(&mut self) {
+        let is_broken = match &mut self.connection {
+            Some(connection) => {
+                connection.reset();
+                connection.is_broken()
+            }
+            None => false,
+        };
+        if is_broken {
+            self.connection = None;
+        }
+    }
+}
+
+/// An error status, and whether `x-error-code` goes with it.
+#[derive(Drop)]
+struct Refusal {
+    status: u8,
+    message: String,
+    is_unexpected: bool,
+}
+
+fn refusal(status: u8, message: &str) -> Refusal {
+    Refusal { status, message: message.to_string(), is_unexpected: false }
+}
+
+/// `grpc-message` is ASCII, with the other bytes percent-encoded.
+fn percent_encode(message: &str) -> String {
+    let mut encoded = String::new();
+    for byte in message.as_bytes() {
+        if matches!(*byte, b' '..=b'~') && *byte != b'%' {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    encoded
+}
+
+fn respond_with_status(job: &Job, status: u16) {
+    let head = http2::response_head(status);
+    job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+}
+
+/// The bytes of the only message in a request.
+fn message_in(job: &Job) -> Result<&[u8], Refusal> {
+    if job.is_too_long {
+        let message = "Received message exceeds the maximum configured message size.";
+        return Err(refusal(RESOURCE_EXHAUSTED, message));
+    }
+    let Some((prefix, message)) = job.body.split_at_checked(PREFIX_SIZE) else {
+        return Err(refusal(INTERNAL, "Incomplete message."));
+    };
+    let [is_compressed, a, b, c, d] = prefix else { return Err(refusal(INTERNAL, "Incomplete message.")) };
+    if *is_compressed != 0 {
+        return Err(refusal(UNIMPLEMENTED, "Compressed messages are not supported."));
+    }
+    let length = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX);
+    match message.get(..length) {
+        Some(message) => Ok(message),
+        None => Err(refusal(INTERNAL, "Incomplete message.")),
+    }
+}
+
+fn milliseconds_since(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_millis()).unwrap_or(0)
+}
+
+impl Service {
+    pub fn new(catalog: Catalog, metrics: Arc<Metrics>, access: Access, database: pg::Settings) -> Service {
+        Service { catalog, metrics, access, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    }
+
+    fn new_worker(&self) -> Worker {
+        Worker { database: self.database.clone(), connection: None }
+    }
+
+    /// Takes a request from a connection's reader, which doesn't wait for the answer.
+    #[unconfined]
+    pub fn accept(&self, job: Job) {
+        if job.request.path.as_slice() == READINESS.as_bytes() {
+            // This needs no database, so another thread would only cost time.
+            self.answer(&job, &mut self.new_worker());
+            return;
+        }
+        self.jobs.lock().push_back(job);
+        self.changed.notify_one();
+    }
+
+    #[unconfined]
+    fn next_job(&self) -> Job {
+        loop {
+            let mut jobs = self.jobs.lock();
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            let listener = self.changed.listen();
+            jobs.unlock();
+            listener.wait();
+        }
+    }
+
+    #[unconfined]
+    fn work(&self) {
+        let mut worker = self.new_worker();
+        loop {
+            let job = self.next_job();
+            self.answer(&job, &mut worker);
+            worker.reset();
+        }
+    }
+
+    #[unconfined]
+    fn answer(&self, job: &Job, worker: &mut Worker) {
+        let path = str::from_utf8(&job.request.path).unwrap_or("");
+        if !job.request.content_type.starts_with("application/grpc".as_bytes()) {
+            respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
+            return;
+        }
+        if job.request.method.as_slice() != "POST".as_bytes() {
+            respond_with_status(job, 405);
+            return;
+        }
+
+        let mut head = http2::response_head(200);
+        hpack::encode(&mut head, "content-type", "application/grpc");
+        match self.call(job, path, worker) {
+            Ok(body) => {
+                let mut tail = Vec::new();
+                hpack::encode(&mut tail, "grpc-status", "0");
+                job.client.respond(job.stream, Response { head, body, tail });
+            }
+            Err(refusal) => {
+                hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
+                hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
+                if refusal.is_unexpected {
+                    hpack::encode(&mut head, "x-error-code", UNEXPECTED);
+                }
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+        }
+    }
+
+    /// Gives the response's message with its prefix.
+    #[unconfined]
+    fn call(&self, job: &Job, path: &str, worker: &mut Worker) -> Result<Vec<u8>, Refusal> {
+        let Some(name) = path.strip_prefix(PREFIX) else {
+            return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
+        };
+        let Some(method) = api::find(name) else {
+            return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
+        };
+        let Some(arguments) = Arguments::read(message_in(job)?) else {
+            return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
+        };
+
+        let key = match &job.request.access_key {
+            Some(key) => key.as_slice(),
+            None => &[],
+        };
+        let Some(caller) = self.access.caller(key) else {
+            return Err(refusal(UNAUTHENTICATED, "Invalid configuration access key"));
+        };
+        if !access::is_allowed(name, caller, arguments.int(1)) {
+            let caller = catalog::service_name(caller);
+            let message = format!("Service {caller} is not allowed to call {path}");
+            return Err(refusal(PERMISSION_DENIED, &message));
+        }
+
+        self.metrics.increment("grpc_requests_total");
+        let start = Instant::now();
+        let result = method.run(self, worker, &arguments);
+        self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
+        match result {
+            Ok(message) => Ok(message.into_framed()),
+            Err(failure) => {
+                self.metrics.increment("grpc_requests_errors");
+                let message = failure.message();
+                log::error(
+                    "ServerExceptionInterceptor",
+                    &format!("КРИТИЧЕСКАЯ ОШИБКА при вызове {path}. {message}"),
+                );
+                Err(Refusal { status: UNKNOWN, message, is_unexpected: true })
+            }
+        }
+    }
+}
+
+#[unconfined]
+pub fn start_workers(service: &Arc<Service>) {
+    for _ in 0..WORKERS {
+        let service = service.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || service.work());
+    }
+}
+
+/// Counts a call and its outcome under its own names.
+#[derive(Clone, Copy)]
+pub struct Counters {
+    pub requests: &'static str,
+    pub successes: &'static str,
+    pub errors: &'static str,
+    pub duration: &'static str,
+}
+
+impl Counters {
+    #[unconfined]
+    pub fn start(self, metrics: &Metrics) -> Instant {
+        metrics.increment(self.requests);
+        Instant::now()
+    }
+
+    #[unconfined]
+    pub fn stop(self, metrics: &Metrics, start: Instant, is_success: bool) {
+        metrics.increment(if is_success { self.successes } else { self.errors });
+        metrics.add(self.duration, milliseconds_since(start));
+    }
+}

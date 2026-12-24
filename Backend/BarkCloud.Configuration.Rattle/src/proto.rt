@@ -1,0 +1,269 @@
+//! Protocol Buffers, as far as `configuration_api.proto` needs them.
+
+use crate::bytes::{Reader, length_of};
+use crate::clock;
+use std::str;
+
+/// A field's value as it is on the wire.
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+    /// A fixed-size number, which none of our messages has.
+    Other,
+}
+
+impl<'a> Value<'a> {
+    /// `None` if it isn't text, which makes the message malformed.
+    pub fn text(self) -> Option<&'a str> {
+        match self {
+            Value::Bytes(bytes) => str::from_utf8(bytes).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(self) -> Option<&'a [u8]> {
+        match self {
+            Value::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub fn bool(self) -> Option<bool> {
+        match self {
+            Value::Number(number) => Some(number != 0),
+            _ => None,
+        }
+    }
+
+    pub fn long(self) -> Option<i64> {
+        match self {
+            Value::Number(number) => Some(number.cast_signed()),
+            _ => None,
+        }
+    }
+
+    pub fn int(self) -> Option<i32> {
+        match self {
+            Value::Number(number) => {
+                let [_, _, _, _, a, b, c, d] = number.to_be_bytes();
+                Some(i32::from_be_bytes([a, b, c, d]))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn read_number(reader: &mut Reader<'_>) -> Option<u64> {
+    let mut number = 0u64;
+    let mut shift = 0u32;
+    while shift < 70 {
+        let byte = reader.byte()?;
+        if shift < 64 {
+            number |= u64::from(byte & 127).wrapping_shl(shift);
+        }
+        if byte < 128 {
+            return Some(number);
+        }
+        shift = shift.wrapping_add(7);
+    }
+    None
+}
+
+/// Gives a message's fields in order.
+#[derive(Drop)]
+pub struct Fields<'a> {
+    reader: Reader<'a>,
+}
+
+impl<'a> Fields<'a> {
+    pub fn new(message: &'a [u8]) -> Fields<'a> {
+        Fields { reader: Reader::new(message) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reader.is_empty()
+    }
+
+    /// The next field's number and value, or `None` if the message is malformed.
+    pub fn next_field(&mut self) -> Option<(u64, Value<'a>)> {
+        let tag = read_number(&mut self.reader)?;
+        let number = tag.wrapping_shr(3);
+        if number == 0 {
+            return None;
+        }
+        let value = match tag & 7 {
+            0 => Value::Number(read_number(&mut self.reader)?),
+            1 => {
+                self.reader.take(8)?;
+                Value::Other
+            }
+            2 => {
+                let length = usize::try_from(read_number(&mut self.reader)?).ok()?;
+                Value::Bytes(self.reader.take(length)?)
+            }
+            5 => {
+                self.reader.take(4)?;
+                Value::Other
+            }
+            _ => return None,
+        };
+        Some((number, value))
+    }
+}
+
+/// Writes a message. As proto3 has it, a field with its default value isn't written.
+#[derive(Drop)]
+pub struct Message {
+    bytes: Vec<u8>,
+}
+
+fn put_number(out: &mut Vec<u8>, number: u64) {
+    let mut rest = number;
+    while rest >= 128 {
+        let [_, _, _, _, _, _, _, low] = rest.to_be_bytes();
+        out.push(low | 128);
+        rest = rest.wrapping_shr(7);
+    }
+    let [_, _, _, _, _, _, _, low] = rest.to_be_bytes();
+    out.push(low);
+}
+
+impl Message {
+    pub fn new() -> Message {
+        Message { bytes: Vec::new() }
+    }
+
+    /// The message after the prefix that gRPC gives it: a flag for compression, and its length.
+    pub fn into_framed(self) -> Vec<u8> {
+        let mut framed = Vec::with_capacity(self.bytes.len().saturating_add(5));
+        framed.push(0);
+        framed.extend_from_slice(&length_of(self.bytes.as_slice()).to_be_bytes());
+        framed.extend_from_slice(self.bytes.as_slice());
+        framed
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    fn tag(&mut self, field: u64, kind: u64) {
+        put_number(&mut self.bytes, field.wrapping_shl(3) | kind);
+    }
+
+    fn sized(&mut self, field: u64, bytes: &[u8]) {
+        self.tag(field, 2);
+        put_number(&mut self.bytes, u64::try_from(bytes.len()).unwrap_or(0));
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    pub fn text(&mut self, field: u64, value: &str) {
+        if !value.is_empty() {
+            self.sized(field, value.as_bytes());
+        }
+    }
+
+    /// An element of a repeated field, which is written even if it is empty.
+    pub fn element(&mut self, field: u64, value: &str) {
+        self.sized(field, value.as_bytes());
+    }
+
+    pub fn message(&mut self, field: u64, message: &Message) {
+        self.sized(field, message.bytes.as_slice());
+    }
+
+    pub fn long(&mut self, field: u64, value: i64) {
+        if value != 0 {
+            self.tag(field, 0);
+            put_number(&mut self.bytes, value.cast_unsigned());
+        }
+    }
+
+    pub fn int(&mut self, field: u64, value: i32) {
+        self.long(field, i64::from(value));
+    }
+
+    pub fn bool(&mut self, field: u64, value: bool) {
+        if value {
+            self.present_bool(field, value);
+        }
+    }
+
+    /// An `optional` field that is present.
+    pub fn present_bool(&mut self, field: u64, value: bool) {
+        self.tag(field, 0);
+        self.bytes.push(if value { 1 } else { 0 });
+    }
+
+    /// A `google.protobuf.Timestamp`.
+    pub fn time(&mut self, field: u64, micros: i64) {
+        let (seconds, nanos) = clock::to_unix(micros);
+        let mut time = Message::new();
+        time.long(1, seconds);
+        time.int(2, nanos);
+        self.message(field, &time);
+    }
+}
+
+/// A whole request. As in protobuf, a field's last value counts, and one of another type is ignored.
+#[derive(Drop)]
+pub struct Arguments<'a> {
+    fields: Vec<(u64, Value<'a>)>,
+}
+
+impl<'a> Arguments<'a> {
+    /// `None` if the message is malformed.
+    pub fn read(message: &'a [u8]) -> Option<Arguments<'a>> {
+        let mut reader = Fields::new(message);
+        let mut fields = Vec::new();
+        while !reader.is_empty() {
+            fields.push(reader.next_field()?);
+        }
+        Some(Arguments { fields })
+    }
+
+    fn last<T: Copy>(&self, field: u64, convert: fn(Value<'a>) -> Option<T>) -> Option<T> {
+        let mut found = None;
+        for (number, value) in &self.fields {
+            if *number == field && let Some(value) = convert(*value) {
+                found = Some(value);
+            }
+        }
+        found
+    }
+
+    pub fn optional_text(&self, field: u64) -> Option<&'a str> {
+        self.last(field, Value::text)
+    }
+
+    pub fn text(&self, field: u64) -> &'a str {
+        self.optional_text(field).unwrap_or("")
+    }
+
+    pub fn optional_bool(&self, field: u64) -> Option<bool> {
+        self.last(field, Value::bool)
+    }
+
+    pub fn bool(&self, field: u64) -> bool {
+        self.optional_bool(field).unwrap_or(false)
+    }
+
+    pub fn int(&self, field: u64) -> i32 {
+        self.last(field, Value::int).unwrap_or(0)
+    }
+
+    pub fn long(&self, field: u64) -> i64 {
+        self.last(field, Value::long).unwrap_or(0)
+    }
+
+    /// The elements of a repeated field.
+    pub fn all(&self, field: u64) -> Vec<&'a [u8]> {
+        let mut found = Vec::new();
+        for (number, value) in &self.fields {
+            if *number == field && let Some(bytes) = value.bytes() {
+                found.push(bytes);
+            }
+        }
+        found
+    }
+}

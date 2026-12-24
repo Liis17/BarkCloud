@@ -1,0 +1,312 @@
+//! Groups of S3 buckets that share a quota.
+
+use crate::failure::Failure;
+use crate::pg::{self, Connection, Parameter, Rows};
+use crate::profiles::{self, Profile};
+use crate::{clock, text, uri};
+
+#[derive(Drop, Clone)]
+pub struct Bucket {
+    pub service_url: String,
+    pub name: String,
+}
+
+#[derive(Drop)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub quota_bytes: i64,
+    pub buckets: Vec<Bucket>,
+}
+
+/// A bucket that a client named.
+#[derive(Clone, Copy)]
+pub struct BucketInput<'a> {
+    pub service_url: &'a str,
+    pub name: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    /// Blank for a new group.
+    pub id: &'a str,
+    pub name: &'a str,
+    pub quota_bytes: i64,
+    pub buckets: &'a [BucketInput<'a>],
+    pub edited_by: &'a str,
+    pub edited_from: &'a str,
+}
+
+const GROUPS: &str = r#"SELECT s."Id", s."CreatedAt", s."CreatedBy", s."EditedAt", s."EditedBy", s."EditedFrom", s."Name", s."QuotaBytes", s0."GroupId", s0."ServiceUrl", s0."BucketName"
+FROM "StorageQuotaGroups" AS s
+LEFT JOIN "StorageQuotaGroupBuckets" AS s0 ON s."Id" = s0."GroupId""#;
+
+const ADD_GROUP: &str = r#"INSERT INTO "StorageQuotaGroups" ("Id", "CreatedAt", "CreatedBy", "EditedAt", "EditedBy", "EditedFrom", "Name", "QuotaBytes")
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#;
+
+const UPDATE_GROUP: &str = r#"UPDATE "StorageQuotaGroups" SET "EditedAt" = $1, "EditedBy" = $2, "EditedFrom" = $3, "Name" = $4, "QuotaBytes" = $5
+WHERE "Id" = $6"#;
+
+const ADD_BUCKET: &str = r#"INSERT INTO "StorageQuotaGroupBuckets" ("BucketName", "GroupId", "ServiceUrl")
+VALUES ($1, $2, $3)"#;
+
+const REMOVE_BUCKET: &str = r#"DELETE FROM "StorageQuotaGroupBuckets"
+WHERE "BucketName" = $1 AND "GroupId" = $2 AND "ServiceUrl" = $3"#;
+
+const FIND_GROUP: &str = r#"SELECT s."Id", s."CreatedAt", s."CreatedBy", s."EditedAt", s."EditedBy", s."EditedFrom", s."Name", s."QuotaBytes"
+FROM "StorageQuotaGroups" AS s
+WHERE s."Id" = $1
+LIMIT 2"#;
+
+const REMOVE_GROUP: &str = r#"DELETE FROM "StorageQuotaGroups"
+WHERE "Id" = $1"#;
+
+/// `StorageProfileQuota.ParseBytes`.
+pub fn parse_quota(value: &str, unit: &str) -> Result<i64, Failure> {
+    let digits = value.trim();
+    let Some(amount) = text::parse_digits(digits) else {
+        return Err(Failure::invalid("Квота должна быть целым неотрицательным числом."));
+    };
+    let gigabyte = 1_073_741_824i64;
+    let unit = text::to_lower(unit.trim());
+    let multiplier = match unit.as_str() {
+        "gb" => gigabyte,
+        "tb" => gigabyte.wrapping_mul(1024),
+        "pb" => gigabyte.wrapping_mul(1_048_576),
+        _ => return Err(Failure::invalid("Единица квоты должна быть ГБ, ТБ или ПБ.")),
+    };
+    match amount.checked_mul(multiplier) {
+        Some(bytes) => Ok(bytes),
+        None => Err(Failure::invalid("Значение квоты превышает допустимый размер.")),
+    }
+}
+
+/// Joins the rows of each group, which come one after another.
+fn read_groups(rows: &Rows) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for row in 0..rows.len() {
+        let id = rows.text(row, 0);
+        let is_new = match groups.last() {
+            Some(group) => group.id.as_str() != id,
+            None => true,
+        };
+        if is_new {
+            groups.push(Group {
+                id: id.to_string(),
+                name: rows.string(row, 6),
+                quota_bytes: rows.long(row, 7),
+                buckets: Vec::new(),
+            });
+        }
+        if !rows.is_null(row, 8) && let Some(group) = groups.last_mut() {
+            group.buckets.push(Bucket { service_url: rows.string(row, 9), name: rows.string(row, 10) });
+        }
+    }
+    groups
+}
+
+#[unconfined]
+pub fn all(pg: &mut Connection) -> Result<Vec<Group>, Failure> {
+    let sql = format!("{GROUPS}\nORDER BY s.\"Name\", s.\"Id\", s0.\"GroupId\", s0.\"ServiceUrl\"");
+    Ok(read_groups(&pg.query(&sql, &[])?))
+}
+
+fn is_same(left: &Bucket, right: &Bucket) -> bool {
+    text::equals_ignoring_case(&left.service_url, &right.service_url) && left.name.as_str() == right.name.as_str()
+}
+
+fn has(buckets: &[Bucket], wanted: &Bucket) -> bool {
+    for bucket in buckets {
+        if is_same(bucket, wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+fn endpoint(url: &str, is_r2: bool) -> Result<String, Failure> {
+    match uri::normalize_endpoint(url, is_r2) {
+        Ok(endpoint) => Ok(endpoint),
+        Err(_) => Err(Failure::invalid("Укажите корректный endpoint бакета.")),
+    }
+}
+
+/// The endpoint under which a bucket is stored: that of a profile, or else the one that the group has.
+fn find_endpoint(
+    profiles: &[Profile],
+    group: Option<&Group>,
+    input: BucketInput<'_>,
+    name: &str,
+) -> Result<String, Failure> {
+    for profile in profiles {
+        if profile.bucket.as_str() == name {
+            let own = endpoint(&profile.service_url, profile.is_r2)?;
+            if text::equals_ignoring_case(&own, &endpoint(input.service_url, profile.is_r2)?) {
+                return Ok(own);
+            }
+        }
+    }
+    if let Some(group) = group {
+        for bucket in &group.buckets {
+            if bucket.name.as_str() == name {
+                let own = endpoint(&bucket.service_url, false)?;
+                if text::equals_ignoring_case(&own, &endpoint(input.service_url, false)?) {
+                    return Ok(bucket.service_url.clone());
+                }
+            }
+        }
+    }
+    Err(Failure::Invalid(format!("Бакет {name} отсутствует в S3-профилях.")))
+}
+
+fn new_id() -> String {
+    let mut id = String::new();
+    id.push_str("grp-");
+    for byte in pg::random_bytes(16) {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
+}
+
+/// Checks a group's buckets against the profiles and the other groups.
+fn check_buckets(
+    profiles: &[Profile],
+    groups: &[Group],
+    group: Option<&Group>,
+    input: Input<'_>,
+) -> Result<Vec<Bucket>, Failure> {
+    let own_id = match group {
+        Some(group) => group.id.as_str(),
+        None => "",
+    };
+    let mut buckets = Vec::new();
+    for wanted in input.buckets {
+        let name = wanted.name.trim();
+        if name.is_empty() {
+            return Err(Failure::invalid("Укажите имя бакета."));
+        }
+        let service_url = find_endpoint(profiles, group, *wanted, name)?;
+        let bucket = Bucket { service_url, name: name.to_string() };
+        if has(&buckets, &bucket) {
+            return Err(Failure::Invalid(format!("Бакет {name} указан несколько раз.")));
+        }
+        for other in groups {
+            if other.id.as_str() != own_id && has(&other.buckets, &bucket) {
+                return Err(Failure::Invalid(format!("Бакет {name} уже входит в группу {}.", other.name)));
+            }
+        }
+        buckets.push(bucket);
+    }
+    Ok(buckets)
+}
+
+#[unconfined]
+pub fn save(pg: &mut Connection, input: Input<'_>) -> Result<(), Failure> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(Failure::invalid("Укажите название группы."));
+    }
+    if text::utf16_length(name) > 100 {
+        return Err(Failure::invalid("Название группы не должно превышать 100 символов."));
+    }
+
+    pg.begin();
+    let profiles = profiles::lock_all(pg)?;
+    let sql = format!("{GROUPS}\nORDER BY s.\"Id\", s0.\"GroupId\", s0.\"ServiceUrl\"");
+    let groups = read_groups(&pg.query(&sql, &[])?);
+    let mut group = None;
+    if !text::is_blank(input.id) {
+        for item in &groups {
+            if item.id.as_str() == input.id {
+                group = Some(item);
+            }
+        }
+        if group.is_none() {
+            return Err(Failure::invalid("Группа S3 не найдена."));
+        }
+    }
+    for item in &groups {
+        let is_other = match group {
+            Some(group) => group.id.as_str() != item.id.as_str(),
+            None => true,
+        };
+        if is_other && item.name.as_str() == name {
+            return Err(Failure::invalid("Группа с таким названием уже существует."));
+        }
+    }
+    let buckets = check_buckets(&profiles, &groups, group, input)?;
+
+    let actor = text::actor(input.edited_by);
+    let source = input.edited_from.trim();
+    let now = clock::now();
+    let id = match group {
+        Some(group) => group.id.clone(),
+        None => new_id(),
+    };
+    let old: &[Bucket] = match group {
+        Some(group) => group.buckets.as_slice(),
+        None => &[],
+    };
+    for bucket in old {
+        if !has(&buckets, bucket) {
+            let parameters =
+                [Parameter::Text(&bucket.name), Parameter::Text(&id), Parameter::Text(&bucket.service_url)];
+            pg.push(REMOVE_BUCKET, &parameters);
+        }
+    }
+    if group.is_some() {
+        pg.push(
+            UPDATE_GROUP,
+            &[
+                Parameter::Time(now),
+                Parameter::Text(&actor),
+                Parameter::Text(source),
+                Parameter::Text(name),
+                Parameter::Long(input.quota_bytes),
+                Parameter::Text(&id),
+            ],
+        );
+    } else {
+        pg.push(
+            ADD_GROUP,
+            &[
+                Parameter::Text(&id),
+                Parameter::Time(now),
+                Parameter::Text(&actor),
+                Parameter::Time(now),
+                Parameter::Text(&actor),
+                Parameter::Text(source),
+                Parameter::Text(name),
+                Parameter::Long(input.quota_bytes),
+            ],
+        );
+    }
+    for bucket in &buckets {
+        if !has(old, bucket) {
+            let parameters =
+                [Parameter::Text(&bucket.name), Parameter::Text(&id), Parameter::Text(&bucket.service_url)];
+            pg.push(ADD_BUCKET, &parameters);
+        }
+    }
+    match pg.finish() {
+        Ok(_) => pg.commit(),
+        Err(failure) if failure.is_unique_violation() => {
+            Err(Failure::invalid("Группа или бакет уже изменены другим сохранением, обновите страницу"))
+        }
+        Err(failure) => Err(failure.while_saving()),
+    }
+}
+
+/// The group's buckets go with it, by the foreign key.
+#[unconfined]
+pub fn remove(pg: &mut Connection, id: &str) -> Result<(), Failure> {
+    pg.begin();
+    if pg.query(FIND_GROUP, &[Parameter::Text(id)])?.len() == 0 {
+        return Err(Failure::invalid("Группа S3 не найдена."));
+    }
+    pg.push(REMOVE_GROUP, &[Parameter::Text(id)]);
+    match pg.finish() {
+        Ok(_) => pg.commit(),
+        Err(failure) => Err(failure.while_saving()),
+    }
+}

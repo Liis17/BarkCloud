@@ -1,0 +1,717 @@
+//! The versioned S3 profiles and their history.
+
+use crate::failure::Failure;
+use crate::metrics::Metrics;
+use crate::pg::{Connection, Parameter, Rows};
+use crate::uri::{self, Uri};
+use crate::{clock, text};
+
+#[derive(Drop, Clone)]
+pub struct Profile {
+    pub id: String,
+    pub role: String,
+    pub version: i32,
+    pub service_url: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub bucket: String,
+    pub is_r2: bool,
+    pub region: String,
+    pub force_path_style: bool,
+    pub is_active: bool,
+    pub is_legacy: bool,
+    pub created_at: i64,
+    pub created_by: String,
+    pub created_from: String,
+    pub edited_at: i64,
+    pub edited_by: String,
+    pub edited_from: String,
+}
+
+/// What a client wants a profile to be.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    pub role: &'a str,
+    pub service_url: &'a str,
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+    pub bucket: &'a str,
+    pub is_r2: bool,
+    pub is_legacy: bool,
+    /// Blank if the client named none.
+    pub profile_id: &'a str,
+    pub confirms_legacy_mutation: bool,
+    pub region: Option<&'a str>,
+    pub force_path_style: Option<bool>,
+}
+
+#[derive(Drop)]
+pub struct Revision {
+    pub id: i64,
+    pub profile_id: String,
+    pub changed_at: i64,
+    pub changed_by: String,
+    pub changed_from: String,
+    pub change_kind: String,
+    pub source_revision: Option<i64>,
+}
+
+const UNIVERSAL: &str = "universal";
+
+const ROLES: [&str; 11] = [
+    "universal",
+    "avatars",
+    "images",
+    "videos",
+    "audio",
+    "documents",
+    "other",
+    "previews",
+    "video-variants",
+    "user-avatars-old",
+    "cloud-files-old",
+];
+
+/// These columns in this order, in every query that reads profiles.
+const ALL_PROFILES: &str = r#"SELECT s."ProfileId", s."AccessKey", s."BucketName", s."CreatedAt", s."CreatedBy", s."CreatedFrom", s."EditedAt", s."EditedBy", s."EditedFrom", s."ForcePathStyle", s."IsActive", s."IsLegacy", s."IsR2", s."Region", s."Role", s."SecretKey", s."ServiceUrl", s."Version"
+FROM "StorageProfiles" AS s
+ORDER BY s."Role", s."Version" DESC"#;
+
+/// The original selects `*`, and finds the columns by name. We name them.
+const LOCKED_PROFILES: &str = r#"SELECT "ProfileId", "AccessKey", "BucketName", "CreatedAt", "CreatedBy", "CreatedFrom", "EditedAt", "EditedBy", "EditedFrom", "ForcePathStyle", "IsActive", "IsLegacy", "IsR2", "Region", "Role", "SecretKey", "ServiceUrl", "Version" FROM "StorageProfiles" FOR UPDATE"#;
+
+const ADD_PROFILE: &str = r#"INSERT INTO "StorageProfiles" ("ProfileId", "AccessKey", "BucketName", "CreatedAt", "CreatedBy", "CreatedFrom", "EditedAt", "EditedBy", "EditedFrom", "ForcePathStyle", "IsActive", "IsLegacy", "IsR2", "Region", "Role", "SecretKey", "ServiceUrl", "Version")
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#;
+
+const UPDATE_PROFILE: &str = r#"UPDATE "StorageProfiles" SET "AccessKey" = $1, "BucketName" = $2, "EditedAt" = $3, "EditedBy" = $4, "EditedFrom" = $5, "ForcePathStyle" = $6, "IsActive" = $7, "IsR2" = $8, "Region" = $9, "SecretKey" = $10, "ServiceUrl" = $11
+WHERE "ProfileId" = $12"#;
+
+const ADD_REVISION: &str = r#"INSERT INTO "StorageProfileRevisions" ("ChangeKind", "ChangedAt", "ChangedBy", "ChangedFrom", "NewValue", "PreviousValue", "ProfileId", "SourceRevisionId")
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING "Id""#;
+
+const HISTORY: &str = r#"SELECT s."Id", s."ChangeKind", s."ChangedAt", s."ChangedBy", s."ChangedFrom", s."NewValue", s."PreviousValue", s."ProfileId", s."SourceRevisionId"
+FROM "StorageProfileRevisions" AS s
+WHERE s."ProfileId" = $1
+ORDER BY s."ChangedAt" DESC, s."Id" DESC
+LIMIT $2"#;
+
+fn is_compatibility(role: &str) -> bool {
+    role == "user-avatars-old" || role == "cloud-files-old"
+}
+
+impl Profile {
+    /// One of the profiles that only old objects use.
+    fn is_old(&self) -> bool {
+        self.is_legacy || is_compatibility(&self.role)
+    }
+
+    fn is_at(&self, url: &str, bucket: &str) -> Result<bool, Failure> {
+        let own = endpoint(&self.service_url, self.is_r2)?;
+        Ok(text::equals_ignoring_case(&own, url) && self.bucket.as_str() == bucket)
+    }
+
+    fn snapshot(&self) -> String {
+        let mut json = String::new();
+        json.push_str("{\"ProfileId\":");
+        text::push_json(&mut json, &self.id);
+        json.push_str(",\"Role\":");
+        text::push_json(&mut json, &self.role);
+        json.push_str(&format!(",\"Version\":{},\"ServiceUrl\":", self.version));
+        text::push_json(&mut json, &self.service_url);
+        json.push_str(",\"AccessKey\":");
+        text::push_json(&mut json, &self.access_key);
+        json.push_str(",\"SecretKey\":");
+        text::push_json(&mut json, &self.secret_key);
+        json.push_str(",\"BucketName\":");
+        text::push_json(&mut json, &self.bucket);
+        json.push_str(&format!(",\"IsR2\":{},\"Region\":", self.is_r2));
+        text::push_json(&mut json, &self.region);
+        json.push_str(&format!(
+            ",\"ForcePathStyle\":{},\"IsActive\":{},\"IsLegacy\":{}}}",
+            self.force_path_style, self.is_active, self.is_legacy,
+        ));
+        json
+    }
+}
+
+/// A malformed endpoint isn't an `InvalidOperationException`, so some callers let it through.
+fn endpoint(url: &str, is_r2: bool) -> Result<String, Failure> {
+    match uri::normalize_endpoint(url, is_r2) {
+        Ok(endpoint) => Ok(endpoint),
+        Err(message) => Err(Failure::Other(message.to_string())),
+    }
+}
+
+fn read_all(rows: &Rows) -> Vec<Profile> {
+    let mut profiles = Vec::with_capacity(rows.len());
+    for row in 0..rows.len() {
+        profiles.push(Profile {
+            id: rows.string(row, 0),
+            access_key: rows.string(row, 1),
+            bucket: rows.string(row, 2),
+            created_at: rows.long(row, 3),
+            created_by: rows.string(row, 4),
+            created_from: rows.string(row, 5),
+            edited_at: rows.long(row, 6),
+            edited_by: rows.string(row, 7),
+            edited_from: rows.string(row, 8),
+            force_path_style: rows.bool(row, 9),
+            is_active: rows.bool(row, 10),
+            is_legacy: rows.bool(row, 11),
+            is_r2: rows.bool(row, 12),
+            region: rows.string(row, 13),
+            role: rows.string(row, 14),
+            secret_key: rows.string(row, 15),
+            service_url: rows.string(row, 16),
+            version: rows.int(row, 17),
+        });
+    }
+    profiles
+}
+
+#[unconfined]
+pub fn all(pg: &mut Connection) -> Result<Vec<Profile>, Failure> {
+    Ok(read_all(&pg.query(ALL_PROFILES, &[])?))
+}
+
+/// Reads all the profiles in the open transaction, and keeps others from changing them.
+#[unconfined]
+pub fn lock_all(pg: &mut Connection) -> Result<Vec<Profile>, Failure> {
+    Ok(read_all(&pg.query(LOCKED_PROFILES, &[])?))
+}
+
+#[unconfined]
+pub fn has_universal(pg: &mut Connection) -> Result<bool, Failure> {
+    let sql = r#"SELECT EXISTS (
+    SELECT 1
+    FROM "StorageProfiles" AS s
+    WHERE s."Role" = 'universal')"#;
+    Ok(pg.query(sql, &[])?.bool(0, 0))
+}
+
+/// The last hundred changes of a profile, newest first.
+#[unconfined]
+pub fn history(pg: &mut Connection, id: &str) -> Result<Vec<Revision>, Failure> {
+    let rows = pg.query(HISTORY, &[Parameter::Text(id), Parameter::Int(100)])?;
+    let mut revisions = Vec::with_capacity(rows.len());
+    for row in 0..rows.len() {
+        revisions.push(Revision {
+            id: rows.long(row, 0),
+            change_kind: rows.string(row, 1),
+            changed_at: rows.long(row, 2),
+            changed_by: rows.string(row, 3),
+            changed_from: rows.string(row, 4),
+            profile_id: rows.string(row, 7),
+            source_revision: if rows.is_null(row, 8) { None } else { Some(rows.long(row, 8)) },
+        });
+    }
+    Ok(revisions)
+}
+
+fn check_role(role: &str) -> Result<(), Failure> {
+    for known in ROLES {
+        if known == role {
+            return Ok(());
+        }
+    }
+    Err(Failure::Invalid(format!("Unknown storage role '{role}'.")))
+}
+
+fn check_complete(service_url: &str, access_key: &str, secret_key: &str, bucket: &str) -> Result<(), Failure> {
+    let mut blank = 0usize;
+    for value in [service_url, access_key, secret_key, bucket] {
+        if text::is_blank(value) {
+            blank = blank.saturating_add(1);
+        }
+    }
+    if blank == 4 {
+        return Err(Failure::invalid("Storage profile is empty. Use the separate disable action."));
+    }
+    if blank > 0 {
+        return Err(Failure::invalid("Storage profile requires URL, bucket name, access key and secret key."));
+    }
+    match Uri::parse(service_url) {
+        Ok(uri) if uri.is_web() => Ok(()),
+        _ => Err(Failure::invalid("Storage profile URL must be an absolute HTTP(S) URL.")),
+    }
+}
+
+/// Who changes profiles, and what is queued to be saved.
+#[derive(Drop)]
+struct Changes<'a> {
+    pg: &'a mut Connection,
+    actor: &'a str,
+    source: &'a str,
+}
+
+impl Changes<'_> {
+    #[unconfined]
+    fn add_revision(&mut self, before: &str, after: &Profile, kind: &str) {
+        self.pg.push(
+            ADD_REVISION,
+            &[
+                Parameter::Text(kind),
+                Parameter::Time(clock::now()),
+                Parameter::Text(self.actor),
+                Parameter::Text(self.source),
+                Parameter::Text(&after.snapshot()),
+                Parameter::Text(before),
+                Parameter::Text(&after.id),
+                Parameter::OptionalLong(None),
+            ],
+        );
+    }
+
+    #[unconfined]
+    fn add(&mut self, profile: &Profile, kind: &str) {
+        self.pg.push(
+            ADD_PROFILE,
+            &[
+                Parameter::Text(&profile.id),
+                Parameter::Text(&profile.access_key),
+                Parameter::Text(&profile.bucket),
+                Parameter::Time(profile.created_at),
+                Parameter::Text(&profile.created_by),
+                Parameter::Text(&profile.created_from),
+                Parameter::Time(profile.edited_at),
+                Parameter::Text(&profile.edited_by),
+                Parameter::Text(&profile.edited_from),
+                Parameter::Bool(profile.force_path_style),
+                Parameter::Bool(profile.is_active),
+                Parameter::Bool(profile.is_legacy),
+                Parameter::Bool(profile.is_r2),
+                Parameter::Text(&profile.region),
+                Parameter::Text(&profile.role),
+                Parameter::Text(&profile.secret_key),
+                Parameter::Text(&profile.service_url),
+                Parameter::Int(profile.version),
+            ],
+        );
+        self.add_revision("", profile, kind);
+    }
+
+    /// Saves a profile that was changed since `before`, which is its snapshot.
+    #[unconfined]
+    fn update(&mut self, before: &str, profile: &mut Profile, kind: &str) {
+        profile.edited_at = clock::now();
+        profile.edited_by = self.actor.to_string();
+        profile.edited_from = self.source.to_string();
+        self.pg.push(
+            UPDATE_PROFILE,
+            &[
+                Parameter::Text(&profile.access_key),
+                Parameter::Text(&profile.bucket),
+                Parameter::Time(profile.edited_at),
+                Parameter::Text(&profile.edited_by),
+                Parameter::Text(&profile.edited_from),
+                Parameter::Bool(profile.force_path_style),
+                Parameter::Bool(profile.is_active),
+                Parameter::Bool(profile.is_r2),
+                Parameter::Text(&profile.region),
+                Parameter::Text(&profile.secret_key),
+                Parameter::Text(&profile.service_url),
+                Parameter::Text(&profile.id),
+            ],
+        );
+        self.add_revision(before, profile, kind);
+    }
+
+    #[unconfined]
+    fn save(self) -> Result<(), Failure> {
+        if let Err(failure) = self.pg.finish() {
+            return Err(failure.while_saving());
+        }
+        self.pg.commit()
+    }
+}
+
+/// An input whose values are complete.
+#[derive(Drop)]
+struct Wanted {
+    service_url: String,
+    access_key: String,
+    secret_key: String,
+    bucket: String,
+    is_r2: bool,
+    region: String,
+    force_path_style: bool,
+}
+
+impl Wanted {
+    fn new(input: Input<'_>, secret: &str, region: &str, force_path_style: bool) -> Wanted {
+        Wanted {
+            service_url: text::trim_slashes(input.service_url.trim()).to_string(),
+            access_key: input.access_key.trim().to_string(),
+            secret_key: secret.to_string(),
+            bucket: input.bucket.trim().to_string(),
+            is_r2: input.is_r2,
+            region: region.to_string(),
+            force_path_style,
+        }
+    }
+
+    fn is_elsewhere(&self, profile: &Profile) -> bool {
+        !text::equals_ignoring_case(&profile.service_url, &self.service_url)
+            || profile.bucket.as_str() != self.bucket.as_str()
+            || profile.is_r2 != self.is_r2
+            || profile.region.as_str() != self.region.as_str()
+            || profile.force_path_style != self.force_path_style
+    }
+
+    fn apply(&self, profile: &mut Profile) {
+        profile.service_url = self.service_url.clone();
+        profile.access_key = self.access_key.clone();
+        profile.secret_key = self.secret_key.clone();
+        profile.bucket = self.bucket.clone();
+        profile.is_r2 = self.is_r2;
+        profile.region = self.region.clone();
+        profile.force_path_style = self.force_path_style;
+    }
+
+    #[unconfined]
+    fn create(&self, role: &str, profiles: &[Profile], actor: &str, source: &str) -> Profile {
+        let mut version = 0i32;
+        for profile in profiles {
+            if profile.role.as_str() == role && profile.version > version {
+                version = profile.version;
+            }
+        }
+        let version = version.saturating_add(1);
+        let now = clock::now();
+        let is_legacy = is_compatibility(role);
+        Profile {
+            id: format!("{role}-v{version}"),
+            role: role.to_string(),
+            version,
+            service_url: self.service_url.clone(),
+            access_key: self.access_key.clone(),
+            secret_key: self.secret_key.clone(),
+            bucket: self.bucket.clone(),
+            is_r2: self.is_r2,
+            region: self.region.clone(),
+            force_path_style: self.force_path_style,
+            is_active: !is_legacy,
+            is_legacy,
+            created_at: now,
+            created_by: actor.to_string(),
+            created_from: source.to_string(),
+            edited_at: now,
+            edited_by: actor.to_string(),
+            edited_from: source.to_string(),
+        }
+    }
+}
+
+fn not_found(id: &str) -> Failure {
+    Failure::Invalid(format!("Storage profile '{id}' was not found."))
+}
+
+fn find(profiles: &[Profile], id: &str) -> Result<Profile, Failure> {
+    for profile in profiles {
+        if profile.id.as_str() == id {
+            return Ok(profile.clone());
+        }
+    }
+    Err(not_found(id))
+}
+
+/// The profile that an input changes: the one that it names, or else its role's active or newest one.
+fn find_target(profiles: &[Profile], input: Input<'_>) -> Result<Option<Profile>, Failure> {
+    if !text::is_blank(input.profile_id) {
+        return Ok(Some(find(profiles, input.profile_id)?));
+    }
+    let mut best: Option<&Profile> = None;
+    for profile in profiles {
+        if profile.role.as_str() != input.role {
+            continue;
+        }
+        let is_better = match best {
+            Some(best) if best.is_active == profile.is_active => profile.version > best.version,
+            Some(best) => !best.is_active,
+            None => true,
+        };
+        if is_better {
+            best = Some(profile);
+        }
+    }
+    Ok(match best {
+        Some(profile) => Some(profile.clone()),
+        None => None,
+    })
+}
+
+#[unconfined]
+pub fn save(
+    pg: &mut Connection,
+    metrics: &Metrics,
+    input: Input<'_>,
+    edited_by: &str,
+    source: &str,
+) -> Result<Profile, Failure> {
+    check_role(input.role)?;
+    if input.is_legacy != is_compatibility(input.role) {
+        return Err(Failure::invalid("Legacy flag is allowed only for compatibility storage roles."));
+    }
+    let actor = text::actor(edited_by);
+    pg.begin();
+    let profiles = lock_all(pg)?;
+    let target = find_target(&profiles, input)?;
+    let mut changes = Changes { pg, actor: &actor, source };
+
+    let Some(target) = target else {
+        check_complete(input.service_url, input.access_key, input.secret_key, input.bucket)?;
+        let region = input.region.unwrap_or("").trim();
+        let wanted = Wanted::new(input, input.secret_key, region, input.force_path_style.unwrap_or(true));
+        let created = wanted.create(input.role, &profiles, &actor, source);
+        changes.add(&created, "Create");
+        changes.save()?;
+        metrics.increment("storage_profile_writes");
+        return Ok(created);
+    };
+
+    if target.role.as_str() != input.role {
+        return Err(Failure::Invalid(format!(
+            "Storage profile '{}' belongs to role '{}'.",
+            target.id, target.role,
+        )));
+    }
+    let secret = if input.secret_key.is_empty() { target.secret_key.as_str() } else { input.secret_key };
+    check_complete(input.service_url, input.access_key, secret, input.bucket)?;
+    let region = match input.region {
+        Some(region) => region.trim(),
+        None => target.region.as_str(),
+    };
+    let wanted = Wanted::new(input, secret, region, input.force_path_style.unwrap_or(target.force_path_style));
+    let is_elsewhere = wanted.is_elsewhere(&target);
+    let has_other_keys = target.access_key.as_str() != wanted.access_key.as_str()
+        || target.secret_key.as_str() != secret;
+    if target.is_old() && (is_elsewhere || has_other_keys) && !input.confirms_legacy_mutation {
+        return Err(Failure::invalid("Изменение legacy-профиля требует подтверждения."));
+    }
+
+    let saved = if is_elsewhere && target.is_old() {
+        let before = target.snapshot();
+        let mut profile = target.clone();
+        wanted.apply(&mut profile);
+        changes.update(&before, &mut profile, "LegacyCorrection");
+        profile
+    } else if is_elsewhere {
+        for old in &profiles {
+            if old.role.as_str() == input.role && old.is_active {
+                let before = old.snapshot();
+                let mut old = old.clone();
+                old.is_active = false;
+                changes.update(&before, &mut old, "Superseded");
+            }
+        }
+        let created = wanted.create(input.role, &profiles, &actor, source);
+        changes.add(&created, "NewVersion");
+        created
+    } else {
+        rotate_keys(&mut changes, &profiles, &target, input, secret)?
+    };
+    changes.save()?;
+    metrics.increment("storage_profile_writes");
+    Ok(saved)
+}
+
+/// Gives new keys to every profile of the same bucket. The original keeps the spaces around the access
+/// key here, and so do we.
+#[unconfined]
+fn rotate_keys(
+    changes: &mut Changes<'_>,
+    profiles: &[Profile],
+    target: &Profile,
+    input: Input<'_>,
+    secret: &str,
+) -> Result<Profile, Failure> {
+    let mut rotates = false;
+    let mut has_old = false;
+    for profile in profiles {
+        if is_same_place(profile, target) {
+            rotates = rotates
+                || profile.access_key.as_str() != input.access_key.trim()
+                || profile.secret_key.as_str() != secret;
+            has_old = has_old || profile.is_old();
+        }
+    }
+    if rotates && has_old && !input.confirms_legacy_mutation {
+        return Err(Failure::invalid(
+            "Ротация затрагивает legacy-профиль той же физической локации и требует подтверждения.",
+        ));
+    }
+
+    let mut saved = target.clone();
+    for profile in profiles {
+        let has_keys = profile.access_key.as_str() == input.access_key && profile.secret_key.as_str() == secret;
+        if has_keys || !is_same_place(profile, target) {
+            continue;
+        }
+        let before = profile.snapshot();
+        let mut profile = profile.clone();
+        profile.access_key = input.access_key.to_string();
+        profile.secret_key = secret.to_string();
+        changes.update(&before, &mut profile, "CredentialsRotation");
+        if profile.id.as_str() == target.id.as_str() {
+            saved = profile;
+        }
+    }
+    Ok(saved)
+}
+
+fn is_same_place(left: &Profile, right: &Profile) -> bool {
+    text::equals_ignoring_case(&left.service_url, &right.service_url)
+        && left.bucket.as_str() == right.bucket.as_str()
+        && left.is_r2 == right.is_r2
+}
+
+#[unconfined]
+pub fn activate(pg: &mut Connection, id: &str, edited_by: &str, source: &str) -> Result<(), Failure> {
+    let actor = text::actor(edited_by);
+    pg.begin();
+    let profiles = lock_all(pg)?;
+    let selected = find(&profiles, id)?;
+    if selected.is_old() {
+        return Err(Failure::invalid("Legacy-профиль нельзя использовать для новых объектов."));
+    }
+    check_complete(&selected.service_url, &selected.access_key, &selected.secret_key, &selected.bucket)?;
+
+    let mut changes = Changes { pg, actor: &actor, source };
+    for profile in &profiles {
+        let is_selected = profile.id.as_str() == selected.id.as_str();
+        if profile.role.as_str() == selected.role.as_str() && profile.is_active != is_selected {
+            let before = profile.snapshot();
+            let mut profile = profile.clone();
+            profile.is_active = is_selected;
+            changes.update(&before, &mut profile, if is_selected { "Activate" } else { "Deactivate" });
+        }
+    }
+    changes.save()
+}
+
+#[unconfined]
+pub fn disable_role(pg: &mut Connection, role: &str, edited_by: &str, source: &str) -> Result<(), Failure> {
+    check_role(role)?;
+    if role == UNIVERSAL {
+        return Err(Failure::invalid("Universal storage profile cannot be disabled."));
+    }
+    if is_compatibility(role) {
+        return Err(Failure::invalid("Legacy roles are never used for new objects."));
+    }
+
+    let actor = text::actor(edited_by);
+    pg.begin();
+    let profiles = lock_all(pg)?;
+    let mut changes = Changes { pg, actor: &actor, source };
+    for profile in &profiles {
+        if profile.role.as_str() == role && profile.is_active {
+            let before = profile.snapshot();
+            let mut profile = profile.clone();
+            profile.is_active = false;
+            changes.update(&before, &mut profile, "DisableRole");
+        }
+    }
+    changes.save()
+}
+
+/// Where a migration moved objects from, and which profiles have to follow them.
+#[derive(Clone, Copy)]
+pub struct Move<'a> {
+    pub source_url: &'a str,
+    pub source_bucket: &'a str,
+    pub profile_ids: &'a [&'a str],
+    pub migration: &'a str,
+    pub edited_by: &'a str,
+}
+
+fn is_listed(ids: &[&str], id: &str) -> bool {
+    for listed in ids {
+        if *listed == id {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+pub fn relocate(pg: &mut Connection, from: Move<'_>, destination: Input<'_>) -> Result<(), Failure> {
+    let ids = from.profile_ids;
+    if text::is_blank(from.migration) || ids.is_empty() {
+        return Err(Failure::invalid("Укажите миграцию и исходные профили."));
+    }
+    check_complete(destination.service_url, destination.access_key, destination.secret_key, destination.bucket)?;
+    pg.begin();
+    let profiles = lock_all(pg)?;
+
+    let mut is_source_r2 = false;
+    for profile in &profiles {
+        if is_listed(ids, &profile.id) {
+            is_source_r2 = profile.is_r2;
+            break;
+        }
+    }
+    let source_url = endpoint(from.source_url, is_source_r2)?;
+    let target_url = endpoint(destination.service_url, destination.is_r2)?;
+    let region = destination.region.unwrap_or("").trim();
+    let wanted =
+        Wanted::new(destination, destination.secret_key, region, destination.force_path_style.unwrap_or(true));
+    let bucket = wanted.bucket.as_str();
+    if text::equals_ignoring_case(&source_url, &target_url) && from.source_bucket == bucket {
+        return Err(Failure::invalid("Нельзя перенести бакет в самого себя."));
+    }
+
+    let actor = text::actor(from.edited_by);
+    let audit_source = format!("s3-migration:{}", from.migration);
+    let mut distinct = Vec::new();
+    for id in ids {
+        if !is_listed(&distinct, *id) {
+            distinct.push(*id);
+        }
+    }
+    let has_repeats = distinct.len() != ids.len();
+
+    let mut sources = Vec::new();
+    let mut moved = 0usize;
+    let mut has_unlisted = false;
+    let mut is_taken = false;
+    for profile in &profiles {
+        let is_expected = is_listed(ids, &profile.id);
+        if profile.is_at(&source_url, from.source_bucket)? {
+            has_unlisted = has_unlisted || !is_expected;
+            sources.push(profile);
+        }
+        if profile.is_at(&target_url, bucket)? {
+            is_taken = is_taken || !is_expected;
+            let is_done = is_expected
+                && profile.edited_from.as_str() == audit_source.as_str()
+                && profile.access_key.as_str() == wanted.access_key.as_str()
+                && profile.secret_key.as_str() == wanted.secret_key.as_str()
+                && profile.is_r2 == wanted.is_r2
+                && profile.region.as_str() == wanted.region.as_str()
+                && profile.force_path_style == wanted.force_path_style;
+            if is_done {
+                moved = moved.saturating_add(1);
+            }
+        }
+    }
+    // A lost response must not turn a committed relocation into a second mutation.
+    if sources.is_empty() && !has_repeats && moved == distinct.len() {
+        return pg.commit();
+    }
+    if has_repeats || has_unlisted || sources.len() != distinct.len() {
+        return Err(Failure::invalid("Исходные S3-профили изменились. Переключение отменено."));
+    }
+    if is_taken {
+        return Err(Failure::invalid("Целевой бакет уже используется другим S3-профилем."));
+    }
+
+    let mut changes = Changes { pg, actor: &actor, source: &audit_source };
+    for profile in sources {
+        let before = profile.snapshot();
+        let mut profile = profile.clone();
+        wanted.apply(&mut profile);
+        changes.update(&before, &mut profile, "MigrationRelocation");
+    }
+    changes.save()
+}

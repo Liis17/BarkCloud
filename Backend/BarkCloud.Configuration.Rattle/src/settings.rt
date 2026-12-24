@@ -1,0 +1,483 @@
+//! The settings of each service, their history, and the reserved names.
+
+use crate::catalog::{self, Catalog, Entry, Scope};
+use crate::failure::Failure;
+use crate::metrics::Metrics;
+use crate::pg::{Connection, Parameter, Rows};
+use crate::{clock, text};
+
+/// A setting as the API gives it.
+#[derive(Drop, Clone)]
+pub struct Item {
+    pub section: &'static str,
+    pub key: &'static str,
+    pub value: String,
+    pub service: i32,
+    pub edited_at: i64,
+    pub edited_by: String,
+    pub edited_from: String,
+}
+
+#[derive(Drop)]
+pub struct Revision {
+    pub id: i64,
+    pub previous_value: String,
+    pub new_value: String,
+    pub changed_at: i64,
+    pub changed_by: String,
+    pub changed_from: String,
+    pub change_kind: String,
+    pub source_revision: Option<i64>,
+}
+
+const LATEST_SOURCES: &str = r#"SELECT s3."Key", s3."ChangedFrom", s3.c
+FROM (
+    SELECT s."Key"
+    FROM "SettingsHistory" AS s
+    WHERE s."SettingsTable" = $1
+    GROUP BY s."Key"
+) AS s1
+LEFT JOIN (
+    SELECT s2."Key", s2."ChangedFrom", s2.c
+    FROM (
+        SELECT s0."Key", s0."ChangedFrom", 1 AS c, ROW_NUMBER() OVER(PARTITION BY s0."Key" ORDER BY s0."ChangedAt" DESC, s0."Id" DESC) AS row
+        FROM "SettingsHistory" AS s0
+        WHERE s0."SettingsTable" = $1
+    ) AS s2
+    WHERE s2.row <= 1
+) AS s3 ON s1."Key" = s3."Key""#;
+
+const REVISION_COLUMNS: &str = r#"SELECT s."Id", s."ChangeKind", s."ChangedAt", s."ChangedBy", s."ChangedFrom", s."Key", s."NewValue", s."PreviousValue", s."SettingsTable", s."SourceRevisionId"
+FROM "SettingsHistory" AS s"#;
+
+const ADD_REVISION: &str = r#"INSERT INTO "SettingsHistory" ("ChangeKind", "ChangedAt", "ChangedBy", "ChangedFrom", "Key", "NewValue", "PreviousValue", "SettingsTable", "SourceRevisionId")
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING "Id""#;
+
+const RESERVED_NAMES: &str = r#"SELECT r."Name"
+FROM "ReservedNames" AS r
+ORDER BY r."Name""#;
+
+const EMAIL_ROWS: &str = r#"SELECT n."Key", n."EditedAt", n."EditedBy", n."Value"
+FROM "NotificationSettings" AS n
+WHERE n."Key" LIKE 'Email:%'"#;
+
+const LEGACY_PROFILE: &str = r#"SELECT s."ProfileId", s."AccessKey", s."BucketName", s."CreatedAt", s."CreatedBy", s."CreatedFrom", s."EditedAt", s."EditedBy", s."EditedFrom", s."ForcePathStyle", s."IsActive", s."IsLegacy", s."IsR2", s."Region", s."Role", s."SecretKey", s."ServiceUrl", s."Version"
+FROM "StorageProfiles" AS s
+WHERE s."Role" = $1
+ORDER BY s."Version" DESC
+LIMIT 1"#;
+
+pub fn select_settings(scope: Scope) -> String {
+    let Scope { table, alias, .. } = scope;
+    format!(
+        "SELECT {alias}.\"Key\", {alias}.\"EditedAt\", {alias}.\"EditedBy\", {alias}.\"Value\"\nFROM \"{table}\" AS {alias}"
+    )
+}
+
+/// The rows of a table with the source of each one's last change.
+#[unconfined]
+fn read_scope(pg: &mut Connection, catalog: &Catalog, scope: Scope) -> Result<Vec<Item>, Failure> {
+    let rows = pg.query(&select_settings(scope), &[])?;
+    let sources = pg.query(LATEST_SOURCES, &[Parameter::Text(scope.table)])?;
+
+    let mut items = Vec::with_capacity(rows.len().saturating_add(16));
+    for row in 0..rows.len() {
+        let storage_key = rows.text(row, 0);
+        let entry = catalog.resolve_stored(scope.service, storage_key)?;
+        items.push(Item {
+            section: entry.section,
+            key: entry.key,
+            value: rows.string(row, 3),
+            service: scope.service,
+            edited_at: rows.long(row, 1),
+            edited_by: rows.string(row, 2),
+            edited_from: source_of(&sources, storage_key).to_string(),
+        });
+    }
+    Ok(items)
+}
+
+fn source_of<'a>(sources: &'a Rows, storage_key: &str) -> &'a str {
+    for row in 0..sources.len() {
+        if sources.text(row, 0) == storage_key {
+            return sources.text(row, 1);
+        }
+    }
+    ""
+}
+
+/// Adds an item in place of the one with the same key, if there is one.
+fn select(selected: &mut Vec<Item>, item: Item) {
+    for old in selected.iter_mut() {
+        if old.key == item.key && old.section == item.section {
+            *old = item;
+            return;
+        }
+    }
+    selected.push(item);
+}
+
+/// The settings that a service uses: the global ones, its own and those derived from other tables.
+#[unconfined]
+pub fn for_service(pg: &mut Connection, catalog: &Catalog, service: i32) -> Result<Vec<Item>, Failure> {
+    let (Some(global), Some(own)) = (catalog::scope_of(catalog::UNKNOWN), catalog::scope_of(service)) else {
+        return Err(Failure::Other(format!(
+            "Unknown service id. (Parameter 'serviceId')\nActual value was {service}."
+        )));
+    };
+    let mut selected = read_scope(pg, catalog, global)?;
+    if service != catalog::UNKNOWN {
+        for item in read_scope(pg, catalog, own)? {
+            select(&mut selected, item);
+        }
+    }
+
+    let names = pg.query(RESERVED_NAMES, &[])?;
+    let mut joined = String::new();
+    for row in 0..names.len() {
+        if row > 0 {
+            joined.push(',');
+        }
+        joined.push_str(names.text(row, 0));
+    }
+    selected.push(Item {
+        section: "ReservedNames",
+        key: "Usernames",
+        value: joined,
+        service: catalog::UNKNOWN,
+        edited_at: clock::now(),
+        edited_by: "system".to_string(),
+        edited_from: "projection".to_string(),
+    });
+
+    if service == catalog::FILES {
+        add_legacy_profile(pg, &mut selected, "user-avatars-old", "S3Buckets:user-avatars")?;
+        add_legacy_profile(pg, &mut selected, "cloud-files-old", "S3Buckets:cloud-files")?;
+    }
+
+    selected.sort_by(|left, right| left.section.cmp(right.section).then(left.key.cmp(right.key)));
+    Ok(selected)
+}
+
+#[unconfined]
+fn add_legacy_profile(
+    pg: &mut Connection,
+    selected: &mut Vec<Item>,
+    role: &str,
+    section: &'static str,
+) -> Result<(), Failure> {
+    let rows = pg.query(LEGACY_PROFILE, &[Parameter::Text(role)])?;
+    if rows.len() == 0 {
+        return Ok(());
+    }
+    let force_path_style = if rows.bool(0, 9) { "True" } else { "False" };
+    for (key, value) in [
+        ("ServiceUrl", rows.text(0, 16)),
+        ("AccessKey", rows.text(0, 1)),
+        ("SecretKey", rows.text(0, 15)),
+        ("BucketName", rows.text(0, 2)),
+        ("ForcePathStyle", force_path_style),
+        ("Region", rows.text(0, 13)),
+    ] {
+        selected.push(Item {
+            section,
+            key,
+            value: value.to_string(),
+            service: catalog::FILES,
+            edited_at: rows.long(0, 6),
+            edited_by: rows.string(0, 7),
+            edited_from: rows.string(0, 8),
+        });
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn all(pg: &mut Connection, catalog: &Catalog) -> Result<Vec<Item>, Failure> {
+    let mut items = Vec::new();
+    for scope in catalog::scopes() {
+        for item in read_scope(pg, catalog, scope)? {
+            items.push(item);
+        }
+    }
+    items.push(email_enabled(pg)?);
+    Ok(items)
+}
+
+/// The flag that tells every service whether letters can be sent. It is computed at each request.
+#[unconfined]
+pub fn email_enabled(pg: &mut Connection) -> Result<Item, Failure> {
+    let rows = pg.query(EMAIL_ROWS, &[])?;
+    let mut is_configured = true;
+    for key in ["Email:Host", "Email:Port", "Email:SenderEmail", "Email:SenderPassword"] {
+        let mut has_value = false;
+        for row in 0..rows.len() {
+            has_value = has_value || (rows.text(row, 0) == key && !text::is_blank(rows.text(row, 3)));
+        }
+        is_configured = is_configured && has_value;
+    }
+    Ok(Item {
+        section: "Features",
+        key: "EmailEnabled",
+        value: if is_configured { "true".to_string() } else { "false".to_string() },
+        service: catalog::UNKNOWN,
+        edited_at: clock::now(),
+        edited_by: "system".to_string(),
+        edited_from: "computed".to_string(),
+    })
+}
+
+fn check_editable(entry: &Entry, service: i32) -> Result<(), Failure> {
+    if !entry.is_environment_managed {
+        return Ok(());
+    }
+    Err(Failure::Invalid(format!(
+        "Setting [{}] {} is managed by the environment.",
+        catalog::service_name(service),
+        entry.storage_key,
+    )))
+}
+
+fn known_scope(service: i32) -> Result<Scope, Failure> {
+    match catalog::scope_of(service) {
+        Some(scope) => Ok(scope),
+        None => Err(Failure::Other(format!(
+            "Unknown settings scope. (Parameter 'serviceId')\nActual value was {service}."
+        ))),
+    }
+}
+
+/// A change of one setting, and what the history says of it.
+#[derive(Drop)]
+struct Change<'a> {
+    scope: Scope,
+    key: &'a str,
+    value: &'a str,
+    edited_by: &'a str,
+    edited_from: &'a str,
+    kind: &'a str,
+    source_revision: Option<i64>,
+    /// The error if the table has no such row.
+    missing: String,
+}
+
+#[unconfined]
+fn apply(pg: &mut Connection, change: Change<'_>) -> Result<(), Failure> {
+    let Scope { table, alias, .. } = change.scope;
+    pg.begin();
+    let sql = format!(
+        "SELECT {alias}.\"Key\", {alias}.\"EditedAt\", {alias}.\"EditedBy\", {alias}.\"Value\"\nFROM (\n    SELECT * FROM \"{table}\" WHERE \"Key\" = $1 FOR UPDATE\n) AS {alias}\nLIMIT 2"
+    );
+    let rows = pg.query(&sql, &[Parameter::Text(change.key)])?;
+    if rows.len() == 0 {
+        return Err(Failure::Invalid(change.missing.clone()));
+    }
+
+    let now = clock::now();
+    let actor = text::actor(change.edited_by);
+    let sql = format!("UPDATE \"{table}\" SET \"EditedAt\" = $1, \"EditedBy\" = $2, \"Value\" = $3\nWHERE \"Key\" = $4");
+    pg.push(
+        &sql,
+        &[Parameter::Time(now), Parameter::Text(&actor), Parameter::Text(change.value), Parameter::Text(change.key)],
+    );
+    pg.push(
+        ADD_REVISION,
+        &[
+            Parameter::Text(change.kind),
+            Parameter::Time(now),
+            Parameter::Text(&actor),
+            Parameter::Text(change.edited_from),
+            Parameter::Text(change.key),
+            Parameter::Text(change.value),
+            Parameter::Text(rows.text(0, 3)),
+            Parameter::Text(table),
+            Parameter::OptionalLong(change.source_revision),
+        ],
+    );
+    match pg.finish() {
+        Ok(_) => pg.commit(),
+        Err(failure) => Err(failure.while_saving()),
+    }
+}
+
+/// What a client asks to change.
+#[derive(Clone, Copy)]
+pub struct Update<'a> {
+    pub section: &'a str,
+    pub key: &'a str,
+    pub value: &'a str,
+    pub service: i32,
+    pub edited_by: &'a str,
+    pub edited_from: &'a str,
+}
+
+#[unconfined]
+pub fn update(pg: &mut Connection, catalog: &Catalog, metrics: &Metrics, update: Update<'_>) -> Result<(), Failure> {
+    let entry = catalog.resolve(update.service, update.section, update.key)?;
+    check_editable(&entry, update.service)?;
+    let value = catalog::normalize(&entry, update.value)?;
+    let scope = known_scope(update.service)?;
+    apply(
+        pg,
+        Change {
+            scope,
+            key: entry.storage_key,
+            value: &value,
+            edited_by: update.edited_by,
+            edited_from: update.edited_from,
+            kind: "Update",
+            source_revision: None,
+            missing: format!("Catalog row {}.{} is missing.", scope.table, entry.storage_key),
+        },
+    )?;
+    metrics.increment("configurations_db_writes");
+    Ok(())
+}
+
+#[unconfined]
+pub fn roll_back(
+    pg: &mut Connection,
+    catalog: &Catalog,
+    metrics: &Metrics,
+    id: i64,
+    edited_by: &str,
+    edited_from: &str,
+) -> Result<(), Failure> {
+    let sql = format!("{REVISION_COLUMNS}\nWHERE s.\"Id\" = $1\nLIMIT 2");
+    let source = pg.query(&sql, &[Parameter::Long(id)])?;
+    if source.len() == 0 {
+        return Err(Failure::Invalid(format!("Revision {id} was not found.")));
+    }
+    let key = source.text(0, 5);
+    let table = source.text(0, 8);
+    let Some(scope) = catalog::scope_named(table) else {
+        return Err(Failure::Invalid(format!("Revision {id} references unknown table {table}.")));
+    };
+    let entry = catalog.resolve_stored(scope.service, key)?;
+    check_editable(&entry, scope.service)?;
+    apply(
+        pg,
+        Change {
+            scope,
+            key,
+            value: source.text(0, 7),
+            edited_by,
+            edited_from,
+            kind: "Rollback",
+            source_revision: Some(id),
+            missing: format!("Settings row {}.{key} was not found.", scope.table),
+        },
+    )?;
+    metrics.increment("configurations_db_writes");
+    Ok(())
+}
+
+/// The last changes of a setting, newest first.
+#[unconfined]
+pub fn history(pg: &mut Connection, service: i32, entry: &Entry, count: i32) -> Result<Vec<Revision>, Failure> {
+    let scope = known_scope(service)?;
+    let sql = format!(
+        "{REVISION_COLUMNS}\nWHERE s.\"SettingsTable\" = $1 AND s.\"Key\" = $2\nORDER BY s.\"ChangedAt\" DESC, s.\"Id\" DESC\nLIMIT $3"
+    );
+    let count = Parameter::Int(count.clamp(1, 100));
+    let rows = pg.query(&sql, &[Parameter::Text(scope.table), Parameter::Text(entry.storage_key), count])?;
+    let mut revisions = Vec::with_capacity(rows.len());
+    for row in 0..rows.len() {
+        revisions.push(Revision {
+            id: rows.long(row, 0),
+            previous_value: rows.string(row, 7),
+            new_value: rows.string(row, 6),
+            changed_at: rows.long(row, 2),
+            changed_by: rows.string(row, 3),
+            changed_from: rows.string(row, 4),
+            change_kind: rows.string(row, 1),
+            source_revision: if rows.is_null(row, 9) { None } else { Some(rows.long(row, 9)) },
+        });
+    }
+    Ok(revisions)
+}
+
+#[unconfined]
+pub fn reserved_names(pg: &mut Connection, metrics: &Metrics) -> Result<Rows, Failure> {
+    let rows = pg.query(RESERVED_NAMES, &[])?;
+    metrics.set("reserved_names_count", i64::try_from(rows.len()).unwrap_or(0));
+    Ok(rows)
+}
+
+fn normalize_name(name: &str) -> Result<String, Failure> {
+    let name = text::to_lower(name.trim());
+    if name.is_empty() {
+        return Err(Failure::Other("Имя не может быть пустым (Parameter 'name')".to_string()));
+    }
+    Ok(name)
+}
+
+#[unconfined]
+fn is_reserved(pg: &mut Connection, name: &str) -> Result<bool, Failure> {
+    let sql = r#"SELECT EXISTS (
+    SELECT 1
+    FROM "ReservedNames" AS r
+    WHERE r."Name" = $1)"#;
+    Ok(pg.query(sql, &[Parameter::Text(name)])?.bool(0, 0))
+}
+
+#[unconfined]
+fn check_name_exists(pg: &mut Connection, name: &str) -> Result<(), Failure> {
+    let sql = r#"SELECT r."Name"
+FROM "ReservedNames" AS r
+WHERE r."Name" = $1
+LIMIT 2"#;
+    if pg.query(sql, &[Parameter::Text(name)])?.len() == 0 {
+        return Err(Failure::Invalid(format!("Имя '{name}' не найдено")));
+    }
+    Ok(())
+}
+
+const ADD_NAME: &str = r#"INSERT INTO "ReservedNames" ("Name")
+VALUES ($1)"#;
+
+const REMOVE_NAME: &str = r#"DELETE FROM "ReservedNames"
+WHERE "Name" = $1"#;
+
+/// Sends the queued changes, and then counts the names as the original does.
+#[unconfined]
+fn save_names(pg: &mut Connection, metrics: &Metrics) -> Result<(), Failure> {
+    if let Err(failure) = pg.finish() {
+        return Err(failure.while_saving());
+    }
+    let rows = pg.query("SELECT count(*)::int\nFROM \"ReservedNames\" AS r", &[])?;
+    metrics.set("reserved_names_count", i64::from(rows.int(0, 0)));
+    Ok(())
+}
+
+#[unconfined]
+pub fn add_name(pg: &mut Connection, metrics: &Metrics, name: &str) -> Result<(), Failure> {
+    let name = normalize_name(name)?;
+    if is_reserved(pg, &name)? {
+        return Err(Failure::Invalid(format!("Имя '{name}' уже зарезервировано")));
+    }
+    pg.push(ADD_NAME, &[Parameter::Text(&name)]);
+    save_names(pg, metrics)
+}
+
+#[unconfined]
+pub fn rename(pg: &mut Connection, metrics: &Metrics, old: &str, new: &str) -> Result<(), Failure> {
+    let old = normalize_name(old)?;
+    let new = normalize_name(new)?;
+    check_name_exists(pg, &old)?;
+    if old.as_str() != new.as_str() && is_reserved(pg, &new)? {
+        return Err(Failure::Invalid(format!("Имя '{new}' уже зарезервировано")));
+    }
+    pg.push(REMOVE_NAME, &[Parameter::Text(&old)]);
+    pg.push(ADD_NAME, &[Parameter::Text(&new)]);
+    save_names(pg, metrics)
+}
+
+#[unconfined]
+pub fn remove_name(pg: &mut Connection, metrics: &Metrics, name: &str) -> Result<(), Failure> {
+    let name = normalize_name(name)?;
+    check_name_exists(pg, &name)?;
+    pg.push(REMOVE_NAME, &[Parameter::Text(&name)]);
+    save_names(pg, metrics)
+}

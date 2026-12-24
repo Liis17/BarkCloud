@@ -15,6 +15,7 @@
 | Заметка | Назначение |
 |---------|------------|
 | [[Backend/Configuration]] | Настройки всех сервисов, зарезервированные юзернеймы |
+| [[Backend/ConfigurationRattle]] | Эксперимент: порт Configuration на языке Rattle |
 | [[Backend/Identity]] | Вход, токены, 2FA, сессии |
 | [[Backend/IdentityNotificationOutbox]] | Outbox писем Identity и воркер доставки |
 | [[Backend/SessionRevocation]] | Долговечный отзыв сессий и синхронизация реплик |
