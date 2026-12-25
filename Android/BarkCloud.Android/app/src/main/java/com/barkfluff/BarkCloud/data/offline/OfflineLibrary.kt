@@ -30,6 +30,12 @@ import java.util.UUID
 data class OfflineProgress(val done: Int, val total: Int)
 
 /**
+ * Какие работы нужны сохранённому: [manual] — незавершённый запрос пользователя, [background] — есть что
+ * докачать или давно не обновлялось, [refreshable] — есть что обновлять в фоне вообще.
+ */
+data class OfflineDueWork(val manual: Boolean, val background: Boolean, val refreshable: Boolean)
+
+/**
  * «Доступно офлайн»: что пользователь сохранил на устройстве и какие файлы для этого нужны.
  * Данные принадлежат паре «сервер + аккаунт»; пока [currentScope] её не знает, они закрыты.
  * Состав и файлы меняются только под [commitMutex]: сверка пары, запись и уборка лишних файлов неделимы.
@@ -175,6 +181,20 @@ class OfflineLibrary(
         }
     }
 
+    /** null — ничего не сохранено. Остановленное пользователем само работу не запускает. */
+    internal suspend fun dueWork(): OfflineDueWork? {
+        val roots = roots(currentScope() ?: return null).ifEmpty { return null }
+        val refreshable = roots.filter { it.state != OfflineRootState.STOPPED }
+        val now = nowMillis()
+        return OfflineDueWork(
+            manual = roots.any { it.manual },
+            background = refreshable.any {
+                it.state != OfflineRootState.READY || now - (it.syncedAtMillis ?: 0L) >= REFRESH_INTERVAL_MILLIS
+            },
+            refreshable = refreshable.isNotEmpty(),
+        )
+    }
+
     /** Убирает файлы, которые не нужны ни одному корню. */
     internal suspend fun collectGarbage() = commit { collectGarbageLocked() }
 
@@ -241,4 +261,8 @@ class OfflineLibrary(
     }
 
     private fun newId() = UUID.randomUUID().toString()
+
+    private companion object {
+        const val REFRESH_INTERVAL_MILLIS = 15L * 60 * 1000
+    }
 }

@@ -35,10 +35,17 @@ class OfflineSynchronizer(
      */
     suspend fun sync(manualOnly: Boolean, lastAttempt: Boolean, onDownload: suspend () -> Unit): Boolean {
         val scope = currentScope() ?: return false
-        val selected = library.roots(scope).filter { !manualOnly || it.manual }
-        var retry = !checkFiles(selected) && !lastAttempt
-        for (root in selected) {
-            if (syncRoot(scope, root.id, manualOnly, lastAttempt, onDownload)) retry = true
+        val handledRevisions = HashMap<String, String?>()
+        var retry = false
+        var queue = library.roots(scope).filter { !manualOnly || it.manual }
+        while (queue.isNotEmpty()) {
+            if (!checkFiles(queue) && !lastAttempt) retry = true
+            for (root in queue) {
+                if (syncRoot(scope, root.id, manualOnly, lastAttempt, onDownload)) retry = true
+                handledRevisions[root.id] = library.root(root.id)?.revision
+            }
+            // Запросы, пришедшие во время работы: иначе они ждали бы паузы её повтора.
+            queue = library.roots(scope).filter { it.manual && handledRevisions[it.id] != it.revision }
         }
         return retry
     }
@@ -54,6 +61,8 @@ class OfflineSynchronizer(
             try {
                 while (true) {
                     val root = library.root(rootId) ?: return false
+                    // Остановленное пользователем качается только по новому запросу.
+                    if (root.state == OfflineRootState.STOPPED) return false
                     if (root.scope != scope || currentScope() != scope || (manualOnly && !root.manual)) return false
                     when (runPass(root, lastAttempt, onDownload)) {
                         PassResult.DONE -> return false

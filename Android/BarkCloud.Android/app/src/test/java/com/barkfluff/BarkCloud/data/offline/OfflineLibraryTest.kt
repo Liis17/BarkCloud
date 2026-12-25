@@ -172,4 +172,26 @@ class OfflineLibraryTest {
         assertEquals(2, h.syncRequests)
         assertNull(h.root("album").syncedAtMillis)
     }
+
+    @Test
+    fun `opening the app continues the unfinished and refreshes the outdated, but not the stopped`() = runTest {
+        val h = harness()
+        suspend fun due() = h.library.dueWork()
+        assertNull("Ничего не сохранено", due())
+
+        h.library.saveFile(asset("a"))
+        assertEquals(OfflineDueWork(manual = true, background = true, refreshable = true), due())
+
+        h.library.interrupted(ACCOUNT_A, byUser = true)
+        assertEquals(OfflineDueWork(manual = false, background = false, refreshable = false), due())
+
+        h.library.refresh(listOf(h.root("a").id))
+        h.sync()
+        assertEquals(OfflineDueWork(manual = false, background = false, refreshable = true), due())
+        h.now += 15 * 60 * 1000L
+        assertEquals(OfflineDueWork(manual = false, background = true, refreshable = true), due())
+
+        h.scope = null
+        assertNull("Сессия закрыта", due())
+    }
 }

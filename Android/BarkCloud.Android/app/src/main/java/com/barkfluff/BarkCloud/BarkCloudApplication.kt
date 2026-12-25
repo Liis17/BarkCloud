@@ -61,7 +61,6 @@ import com.barkfluff.BarkCloud.data.offline.CloudOfflineRemote
 import com.barkfluff.BarkCloud.data.offline.OfflineDatabase
 import com.barkfluff.BarkCloud.data.offline.OfflineFileIndex
 import com.barkfluff.BarkCloud.data.offline.OfflineLibrary
-import com.barkfluff.BarkCloud.data.offline.OfflineRootState
 import com.barkfluff.BarkCloud.data.offline.OfflineSettings
 import com.barkfluff.BarkCloud.data.offline.OfflineSyncScheduler
 import com.barkfluff.BarkCloud.data.offline.OfflineSynchronizer
@@ -298,7 +297,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             if (event == Lifecycle.Event.ON_START) {
                 // Выход приложения на передний план сбрасывает лимит dataSync.
                 offlineSettings.foregroundLimitReached = false
-                appScope.launch { resumeOfflineSync() }
+                appScope.launch { OfflineSyncScheduler.resume(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary) }
             }
         })
         observeOfflineChanges()
@@ -393,7 +392,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                     offlineLibrary.scopeChanged()
                     if (scope == null) return@collectLatest
                     offlineLibrary.discardOtherScopes()
-                    resumeOfflineSync()
+                    OfflineSyncScheduler.resume(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary)
                 }
         }
         appScope.launch {
@@ -402,25 +401,9 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                 .collectLatest {
                     // Пачка загрузок или удалений даёт одно обновление.
                     delay(OFFLINE_CHANGES_DEBOUNCE_MILLIS)
-                    val scope = offlineScope() ?: return@collectLatest
-                    if (offlineLibrary.roots(scope).isNotEmpty()) {
-                        OfflineSyncScheduler.runBackground(this@BarkCloudApplication, offlineSettings.policy)
-                    }
+                    OfflineSyncScheduler.libraryChanged(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary)
                 }
         }
-    }
-
-    /** Продолжает незавершённое ручное скачивание и обновляет сохранённое, если оно давно не обновлялось. */
-    private suspend fun resumeOfflineSync() {
-        val roots = offlineLibrary.roots(offlineScope() ?: return)
-        if (roots.isEmpty()) return
-        OfflineSyncScheduler.apply(this, offlineSettings.policy, changed = false)
-        if (roots.any { it.manual }) OfflineSyncScheduler.runManual(this)
-        val now = System.currentTimeMillis()
-        val stale = roots.any {
-            it.state != OfflineRootState.READY || now - (it.syncedAtMillis ?: 0L) >= OFFLINE_REFRESH_INTERVAL_MILLIS
-        }
-        if (stale) OfflineSyncScheduler.runBackground(this, offlineSettings.policy)
     }
 
     private fun observeMediaStoreChanges() {
@@ -457,7 +440,6 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
 
     private companion object {
         const val OFFLINE_CHANGES_DEBOUNCE_MILLIS = 5_000L
-        const val OFFLINE_REFRESH_INTERVAL_MILLIS = 15L * 60 * 1000
         const val PREVIEW_CACHE_MAX_BYTES = 256L * 1024L * 1024L
     }
 }

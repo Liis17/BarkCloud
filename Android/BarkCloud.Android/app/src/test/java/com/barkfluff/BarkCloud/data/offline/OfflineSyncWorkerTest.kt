@@ -47,7 +47,7 @@ class OfflineSyncWorkerTest {
         every { OfflineSyncNotification.create(any(), any()) } returns mockk(relaxed = true)
         every { OfflineSyncNotification.isShown(any()) } returns true
         every { WorkManager.getInstance(any()) } returns workManager
-        every { UniqueWorkEnqueuer.enqueue(any(), any(), any()) } just runs
+        every { UniqueWorkEnqueuer.enqueue(any(), any(), any(), any()) } just runs
         every { settings.foregroundLimitReached } returns false
         // Android 12+: служба не запускается из фона.
         every { updater.setForegroundAsync(any(), any(), any()) } throws IllegalStateException("not allowed")
@@ -146,7 +146,7 @@ class OfflineSyncWorkerTest {
     fun `network policy limits only background work`() {
         val context = mockk<Context>(relaxed = true)
         val requests = mutableListOf<OneTimeWorkRequest>()
-        every { UniqueWorkEnqueuer.enqueue(any(), any(), capture(requests)) } just runs
+        every { UniqueWorkEnqueuer.enqueue(any(), any(), capture(requests), any()) } just runs
         val periodic = slot<PeriodicWorkRequest>()
         every { workManager.enqueueUniquePeriodicWork(any(), any(), capture(periodic)) } returns mockk()
 

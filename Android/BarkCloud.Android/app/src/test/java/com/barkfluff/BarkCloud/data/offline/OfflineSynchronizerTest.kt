@@ -342,6 +342,41 @@ class OfflineSynchronizerTest {
     }
 
     @Test
+    fun `background does not download what the user stopped until it is requested again`() = runTest {
+        val h = harness()
+        h.remote.albums["album"] = listOf(listOf("a"))
+        h.library.saveAlbum("album", "album")
+        h.library.saveFile(asset("b"))
+        h.library.interrupted(ACCOUNT_A, byUser = true)
+
+        assertFalse(h.sync())
+
+        assertTrue(h.loader.loaded.isEmpty())
+        assertEquals(setOf(OfflineRootState.STOPPED), h.roots().map { it.state }.toSet())
+
+        h.library.refresh(h.roots().map { it.id })
+        h.sync()
+        assertEquals(setOf("a", "b"), h.savedFileIds())
+    }
+
+    @Test
+    fun `request made during a work is served by the same work`() = runTest {
+        val h = harness()
+        h.library.saveFile(asset("a"))
+        h.loader.before = {
+            if (it.key.fileId == "a") {
+                h.library.saveFile(asset("b"))
+                throw IOException("обрыв")
+            }
+        }
+
+        assertTrue(h.sync(manualOnly = true))
+
+        assertEquals("Новый запрос не ждёт паузы повтора", setOf("b"), h.savedFileIds())
+        assertEquals("Неудача не повторяется в той же работе", OfflineRootState.INCOMPLETE, h.root("a").state)
+    }
+
+    @Test
     fun `failed file is retried until the last attempt`() = runTest {
         val h = harness()
         h.remote.albums["album"] = listOf(listOf("bad", "good"))

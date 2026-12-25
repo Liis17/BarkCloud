@@ -23,10 +23,24 @@ object OfflineSyncScheduler {
     private const val ONCE_NAME = "barkcloud_offline_once"
     private const val PERIODIC_NAME = "barkcloud_offline_periodic"
 
+    /** При открытии приложения и после входа: продолжает незавершённое и обновляет устаревшее. */
+    suspend fun resume(context: Context, policy: AutoUploadNetworkPolicy, library: OfflineLibrary) {
+        val due = library.dueWork() ?: return
+        apply(context, policy, changed = false)
+        if (due.manual) runManual(context)
+        if (due.background) runBackground(context, policy)
+    }
+
+    /** После изменений облачной библиотеки. */
+    suspend fun libraryChanged(context: Context, policy: AutoUploadNetworkPolicy, library: OfflineLibrary) {
+        if (library.dueWork()?.refreshable == true) runBackground(context, policy)
+    }
+
     fun runManual(context: Context) = UniqueWorkEnqueuer.enqueue(
         WorkManager.getInstance(context),
         MANUAL_NAME,
         request(manual = true, NetworkType.CONNECTED),
+        replaceWaiting = true,
     )
 
     fun runBackground(context: Context, policy: AutoUploadNetworkPolicy) {
