@@ -99,8 +99,12 @@ class CloudListingCache internal constructor(
     private suspend fun finish(id: Long, outcome: ListingChangeOutcome) =
         withContext(NonCancellable) { locked { journal.finish(id, outcome) } }
 
-    private suspend fun <T> locked(block: () -> T): T = cacheLock.withLock {
-        withContext(Dispatchers.IO) {
+    /**
+     * Блокировка берётся и освобождается на IO: иначе её освобождение ждало бы поток вызывающего, а он
+     * может стоять в runBlocking с [clear] при выходе.
+     */
+    private suspend fun <T> locked(block: () -> T): T = withContext(Dispatchers.IO) {
+        cacheLock.withLock {
             if (!journalLoaded) {
                 if (!journal.load()) clearDisk()
                 journalLoaded = true
