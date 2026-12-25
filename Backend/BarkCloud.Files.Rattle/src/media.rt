@@ -403,6 +403,13 @@ fn look_at_sound(app: &App, path: &str) -> Result<Look, Failure> {
     Ok(look)
 }
 
+#[unconfined]
+pub fn dimensions(app: &App, path: &str) -> Result<(i32, i32), Failure> {
+    let info = probe(app, path)?;
+    let Some(stream) = &info.video else { return failure::other("Missing video stream") };
+    Ok((stream.get("width").int().unwrap_or(0), stream.get("height").int().unwrap_or(0)))
+}
+
 /// Backfill metadata without generating cover images or video frames.
 #[unconfined]
 pub fn inspect(app: &App, path: &str, mime: &str, interest: Interest) -> Result<Option<Metadata>, Failure> {

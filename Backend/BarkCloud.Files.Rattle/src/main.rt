@@ -62,6 +62,7 @@ mod tools;
 mod tree;
 mod unzip;
 mod uploads;
+mod variants;
 mod uri;
 mod web;
 mod workers;
@@ -204,6 +205,7 @@ fn run() -> Result<(), String> {
     web::listen(listen(&web_port)?, &app);
     workers::start(&app);
     backfill::start(&app);
+    variants::start(&app)?;
     bus::start(&app);
     service::start_workers(&app);
     log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));

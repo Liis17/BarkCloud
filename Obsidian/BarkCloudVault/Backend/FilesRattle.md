@@ -6,4 +6,6 @@ Parent: [[Index]] · See also: [[Backend/Files]] · [[Backend/VideoVariants]]
 
 `src/pipeline.rt` обрабатывает загруженные оригиналы. Кодеки JPEG и PNG реализованы на Rattle. Для внешних программ ffprobe, ffmpeg и rsvg-convert нужен запущенный в том же окружении `tools.sh`. Обмен идёт через именованные каналы в `/tmp/barkcloud-tools`. `src/backfill.rt` обрабатывает старые файлы без превью, JPEG-варианта, метаданных, признака HDR или цветов.
 
-`build.sh` использует готовый компилятор с флагом `--unproved`. `tests/parity.py` сравнивает ответы и состояние тестовых баз .NET и Rattle. Набор `media` запускается отдельно и требует ffmpeg. Чтение готовых AV1-вариантов и фоновое создание — разные операции. В Rattle нет аналога `VideoVariantWorker`.
+`src/variants.rt` при включённом `VideoVariants:Enabled` получает аренду в PostgreSQL, вызывает `cloud-transcoder` через HTTP и сохраняет AV1-варианты. Поколение аренды проверяется перед записью. Незавершённая загрузка остаётся в `VideoTranscodeStates` до сверки регистрации блоба и очистки в S3. Нужны общий каталог с транскодером и `TRANSCODER_TOKEN`.
+
+`build.sh` использует готовый компилятор с флагом `--unproved`. `tests/parity.py` сравнивает ответы и состояние тестовых баз .NET и Rattle. Набор `media` запускается отдельно и требует ffmpeg.
