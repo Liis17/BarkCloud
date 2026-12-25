@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.data.offline
 import com.barkfluff.BarkCloud.data.cache.CacheScope
 import com.barkfluff.BarkCloud.data.cache.FileCacheKey
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectoryPage
+import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -183,14 +184,14 @@ class OfflineSynchronizer(
 
     private suspend fun traverseAlbum(root: OfflineRoot): List<OfflineFile> {
         val files = LinkedHashMap<String, OfflineFile>()
-        val cursors = HashSet<Pair<Long?, String>>()
-        var cursorAddedAt: Long? = null
+        val cursors = HashSet<Pair<Timestamp?, String>>()
+        var cursorAddedAt: Timestamp? = null
         var cursorFileId = ""
         do {
             if (!cursors.add(cursorAddedAt to cursorFileId)) throw IOException("Сервер повторил курсор альбома")
             val page = remote.albumPage(root.targetId, cursorAddedAt, cursorFileId)
             page.items.forEach { files[it.id] = OfflineFile.from(root.id, it) }
-            cursorAddedAt = page.nextCursorAddedAtMillis
+            cursorAddedAt = page.nextCursorAddedAt
             cursorFileId = page.nextCursorFileId
         } while (page.hasMore)
         return files.values.toList()
@@ -271,14 +272,14 @@ class OfflineSynchronizer(
     /** Когда файлы попали в корзину; она отсортирована от новых к старым, старее [sinceMillis] не читается. */
     private suspend fun trashSince(sinceMillis: Long): Map<String, Long> {
         val deletedAt = HashMap<String, Long>()
-        val cursors = HashSet<Pair<Long?, String>>()
-        var cursorDeletedAt: Long? = null
+        val cursors = HashSet<Pair<Timestamp?, String>>()
+        var cursorDeletedAt: Timestamp? = null
         var cursorEntryId = ""
         do {
             if (!cursors.add(cursorDeletedAt to cursorEntryId)) throw IOException("Сервер повторил курсор корзины")
             val page = remote.trashPage(cursorDeletedAt, cursorEntryId)
             page.items.forEach { deletedAt.merge(it.fileId, it.deletedAtMillis, ::maxOf) }
-            cursorDeletedAt = page.nextCursorDeletedAtMillis
+            cursorDeletedAt = page.nextCursorDeletedAt
             cursorEntryId = page.nextCursorEntryId
         } while (page.hasMore && (page.items.lastOrNull()?.deletedAtMillis ?: Long.MAX_VALUE) > sinceMillis)
         return deletedAt

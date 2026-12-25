@@ -43,6 +43,7 @@ import barkcloud.files.FilesApiOuterClass.RenameFileEntryRequest
 import barkcloud.files.FilesApiOuterClass.RestoreFromTrashRequest
 import com.google.protobuf.Empty
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import com.google.protobuf.Timestamp
 import com.barkfluff.BarkCloud.net.FileTransferService
 
 /**
@@ -291,18 +292,18 @@ class CloudRepository(
 
     suspend fun listTrash(
         limit: Int = 50,
-        cursorDeletedAtMillis: Long? = null,
+        cursorDeletedAt: Timestamp? = null,
         cursorEntryId: String = "",
     ): TrashPage {
         val req = ListTrashRequest.newBuilder().setLimit(limit).setCursorEntryId(cursorEntryId)
-        if (cursorDeletedAtMillis != null) req.setCursorDeletedAt(cursorDeletedAtMillis.toTimestamp())
+        if (cursorDeletedAt != null) req.setCursorDeletedAt(cursorDeletedAt)
         val request = req.build()
         val (resp, savedAtMillis) = listings.readPage(ListingGroup.TRASH, null, request, ListTrashResponse::parseFrom) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listTrash(request)
         }
         return TrashPage(
             items = resp.itemsList.map { TrashItem.from(it) },
-            nextCursorDeletedAtMillis = if (resp.hasNextCursorDeletedAt()) resp.nextCursorDeletedAt.toEpochMillis() else null,
+            nextCursorDeletedAt = if (resp.hasNextCursorDeletedAt()) resp.nextCursorDeletedAt else null,
             nextCursorEntryId = resp.nextCursorEntryId,
             savedAtMillis = savedAtMillis,
         )

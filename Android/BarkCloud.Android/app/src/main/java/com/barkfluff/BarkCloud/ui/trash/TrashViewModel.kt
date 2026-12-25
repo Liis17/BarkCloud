@@ -15,6 +15,7 @@ import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +49,7 @@ class TrashViewModel(
     private val _state = MutableStateFlow(TrashUiState())
     val state: StateFlow<TrashUiState> = _state.asStateFlow()
 
-    private var cursorDeletedAt: Long? = null
+    private var cursorDeletedAt: Timestamp? = null
     private var cursorEntryId: String = ""
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -91,7 +92,7 @@ class TrashViewModel(
             try {
                 val page = cloudRepository.listTrash(limit = 50)
                 if (generation != requestGeneration) return@launch
-                cursorDeletedAt = page.nextCursorDeletedAtMillis
+                cursorDeletedAt = page.nextCursorDeletedAt
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
                     if (generation != requestGeneration) it else it.copy(
@@ -144,11 +145,11 @@ class TrashViewModel(
             try {
                 val page = cloudRepository.listTrash(
                     limit = 50,
-                    cursorDeletedAtMillis = requestedCursorDeletedAt,
+                    cursorDeletedAt = requestedCursorDeletedAt,
                     cursorEntryId = requestedCursorEntryId,
                 )
                 if (generation != requestGeneration) return@launch
-                cursorDeletedAt = page.nextCursorDeletedAtMillis
+                cursorDeletedAt = page.nextCursorDeletedAt
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
                     if (generation != requestGeneration) return@update it

@@ -12,6 +12,7 @@ import com.barkfluff.BarkCloud.grpc.GrpcManager
 import com.barkfluff.BarkCloud.grpc.errorCode
 import com.barkfluff.BarkCloud.grpc.grpcFailureOrNull
 import com.barkfluff.BarkCloud.net.FileTransferService
+import com.google.protobuf.Timestamp
 import io.grpc.Status
 
 /** Сервер подтвердил, что папки или альбома больше нет. */
@@ -23,9 +24,9 @@ interface OfflineRemote {
     suspend fun directoryPage(directoryId: String, cursorName: String?, cursorEntryId: String): CloudDirectoryPage
 
     /** @throws OfflineSourceMissingException если альбома больше нет */
-    suspend fun albumPage(albumId: String, cursorAddedAtMillis: Long?, cursorFileId: String): AlbumItemsPage
+    suspend fun albumPage(albumId: String, cursorAddedAt: Timestamp?, cursorFileId: String): AlbumItemsPage
 
-    suspend fun trashPage(cursorDeletedAtMillis: Long?, cursorEntryId: String): TrashPage
+    suspend fun trashPage(cursorDeletedAt: Timestamp?, cursorEntryId: String): TrashPage
 
     /** false — сервер прямо ответил, что файла нет или доступа к нему нет. Любая другая ошибка пробрасывается. */
     suspend fun isFileAvailable(fileId: String): Boolean
@@ -42,13 +43,13 @@ class CloudOfflineRemote(private val grpc: GrpcManager, transfer: FileTransferSe
     override suspend fun directoryPage(directoryId: String, cursorName: String?, cursorEntryId: String) =
         orMissing(DIRECTORY_NOT_FOUND) { cloud.listDirectoryPage(directoryId, PAGE_SIZE, cursorName, cursorEntryId) }
 
-    override suspend fun albumPage(albumId: String, cursorAddedAtMillis: Long?, cursorFileId: String) =
+    override suspend fun albumPage(albumId: String, cursorAddedAt: Timestamp?, cursorFileId: String) =
         orMissing(ALBUM_NOT_FOUND) {
-            albums.listItems(albumId, limit = PAGE_SIZE, cursorAddedAtMillis = cursorAddedAtMillis, cursorFileId = cursorFileId)
+            albums.listItems(albumId, limit = PAGE_SIZE, cursorAddedAt = cursorAddedAt, cursorFileId = cursorFileId)
         }
 
-    override suspend fun trashPage(cursorDeletedAtMillis: Long?, cursorEntryId: String) =
-        cloud.listTrash(PAGE_SIZE, cursorDeletedAtMillis, cursorEntryId)
+    override suspend fun trashPage(cursorDeletedAt: Timestamp?, cursorEntryId: String) =
+        cloud.listTrash(PAGE_SIZE, cursorDeletedAt, cursorEntryId)
 
     override suspend fun isFileAvailable(fileId: String): Boolean = try {
         cloud.fileMetadata(fileId)

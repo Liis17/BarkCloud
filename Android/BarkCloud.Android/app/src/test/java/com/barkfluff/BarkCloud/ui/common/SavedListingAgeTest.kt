@@ -13,6 +13,7 @@ import com.barkfluff.BarkCloud.data.cloud.DynamicFoldersPage
 import com.barkfluff.BarkCloud.data.cloud.FavoritesPage
 import com.barkfluff.BarkCloud.data.cloud.MediaPage
 import com.barkfluff.BarkCloud.data.cloud.TrashPage
+import com.barkfluff.BarkCloud.data.cloud.toTimestamp
 import com.barkfluff.BarkCloud.files.ui.FilesRootViewModel
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
 import com.barkfluff.BarkCloud.ui.albums.AlbumDetailViewModel
@@ -69,7 +70,7 @@ class SavedListingAgeTest {
     }
 
     @Test fun album() = runTest {
-        coEvery { albums.listItems(any(), any(), any(), any(), any()) }.answersPages { AlbumItemsPage(emptyList(), 1, "next", it) }
+        coEvery { albums.listItems(any(), any(), any(), any(), any()) }.answersPages { AlbumItemsPage(emptyList(), 1L.toTimestamp(), "next", it) }
         val vm = AlbumDetailViewModel(app, albums, cloud)
         checkAge(vm::reload, vm::loadMore) { vm.state.value.savedAtMillis }
     }
@@ -81,7 +82,7 @@ class SavedListingAgeTest {
     }
 
     @Test fun trash() = runTest {
-        coEvery { cloud.listTrash(any(), any(), any()) }.answersPages { TrashPage(emptyList(), 1, "next", it) }
+        coEvery { cloud.listTrash(any(), any(), any()) }.answersPages { TrashPage(emptyList(), 1L.toTimestamp(), "next", it) }
         val vm = TrashViewModel(app, cloud)
         checkAge(vm::reload, vm::loadMore) { vm.state.value.savedAtMillis }
     }

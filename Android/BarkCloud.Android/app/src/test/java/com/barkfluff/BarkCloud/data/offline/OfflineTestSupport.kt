@@ -18,6 +18,7 @@ import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.cloud.MediaPreview
 import com.barkfluff.BarkCloud.data.cloud.TrashItem
 import com.barkfluff.BarkCloud.data.cloud.TrashPage
+import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -140,23 +141,23 @@ internal class FakeRemote : OfflineRemote {
         )
     }
 
-    override suspend fun albumPage(albumId: String, cursorAddedAtMillis: Long?, cursorFileId: String): AlbumItemsPage {
-        val index = cursorAddedAtMillis?.toInt() ?: 0
+    override suspend fun albumPage(albumId: String, cursorAddedAt: Timestamp?, cursorFileId: String): AlbumItemsPage {
+        val index = cursorAddedAt?.seconds?.toInt() ?: 0
         called("album:$albumId:$index")
         val pages = albums[albumId] ?: throw OfflineSourceMissingException(Exception(albumId))
         return AlbumItemsPage(
             items = pages[index].map { asset(it) },
-            nextCursorAddedAtMillis = (index + 1L).takeIf { it < pages.size },
+            nextCursorAddedAt = timestamp(index + 1L).takeIf { index + 1 < pages.size },
             nextCursorFileId = "",
         )
     }
 
-    override suspend fun trashPage(cursorDeletedAtMillis: Long?, cursorEntryId: String): TrashPage {
+    override suspend fun trashPage(cursorDeletedAt: Timestamp?, cursorEntryId: String): TrashPage {
         val index = cursorEntryId.ifEmpty { "0" }.toInt()
         called("trash:$index")
         val items = trash.getOrElse(index) { emptyList() }
         val hasMore = index + 1 < trash.size
-        return TrashPage(items, if (hasMore) index + 1L else null, if (hasMore) "${index + 1}" else "")
+        return TrashPage(items, if (hasMore) timestamp(index + 1L) else null, if (hasMore) "${index + 1}" else "")
     }
 
     override suspend fun isFileAvailable(fileId: String): Boolean {
@@ -169,6 +170,8 @@ internal class FakeRemote : OfflineRemote {
         return fileId in live
     }
 }
+
+private fun timestamp(seconds: Long): Timestamp = Timestamp.newBuilder().setSeconds(seconds).build()
 
 internal fun trashed(fileId: String, deletedAtMillis: Long) =
     TrashItem("trash-$fileId", fileId, fileId, asset(fileId), deletedAtMillis, 0)

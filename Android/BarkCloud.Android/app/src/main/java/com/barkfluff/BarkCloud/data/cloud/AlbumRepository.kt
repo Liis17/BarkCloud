@@ -18,16 +18,18 @@ import barkcloud.files.FilesApiOuterClass.MediaKind
 import barkcloud.files.FilesApiOuterClass.RemoveItemsFromAlbumRequest
 import barkcloud.files.FilesApiOuterClass.UpdateAlbumRequest
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import com.google.protobuf.Timestamp
 
 /** Страница содержимого альбома с курсором пагинации. */
 data class AlbumItemsPage(
     val items: List<MediaAsset>,
-    val nextCursorAddedAtMillis: Long?,
+    /** Точное значение сервера: у файлов, добавленных пачкой, время одно, и после округления остаток пачки терялся бы. */
+    val nextCursorAddedAt: Timestamp?,
     val nextCursorFileId: String,
     /** Время сохранения, если страница показана из кеша. */
     val savedAtMillis: Long? = null,
 ) {
-    val hasMore: Boolean get() = nextCursorAddedAtMillis != null
+    val hasMore: Boolean get() = nextCursorAddedAt != null
 }
 
 /** Доступ к сервису альбомов (`AlbumApi`). */
@@ -103,14 +105,14 @@ class AlbumRepository(
         albumId: String,
         kindFilter: CloudMediaKind? = null,
         limit: Int = 50,
-        cursorAddedAtMillis: Long? = null,
+        cursorAddedAt: Timestamp? = null,
         cursorFileId: String = "",
     ): AlbumItemsPage {
         val req = ListAlbumItemsRequest.newBuilder()
             .setAlbumId(albumId)
             .setLimit(limit)
             .setCursorFileId(cursorFileId)
-        if (cursorAddedAtMillis != null) req.setCursorAddedAt(cursorAddedAtMillis.toTimestamp())
+        if (cursorAddedAt != null) req.setCursorAddedAt(cursorAddedAt)
         when (kindFilter) {
             CloudMediaKind.VIDEO -> req.setKindFilter(MediaKind.MEDIA_KIND_VIDEO)
             CloudMediaKind.PHOTO -> req.setKindFilter(MediaKind.MEDIA_KIND_PHOTO)
@@ -122,7 +124,7 @@ class AlbumRepository(
         }
         return AlbumItemsPage(
             items = resp.itemsList.map { MediaAsset.from(it.file) },
-            nextCursorAddedAtMillis = if (resp.hasNextCursorAddedAt()) resp.nextCursorAddedAt.toEpochMillis() else null,
+            nextCursorAddedAt = if (resp.hasNextCursorAddedAt()) resp.nextCursorAddedAt else null,
             nextCursorFileId = resp.nextCursorFileId,
             savedAtMillis = savedAtMillis,
         )

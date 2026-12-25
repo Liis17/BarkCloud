@@ -4,7 +4,10 @@ import android.content.Context
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.TrashItem
 import com.barkfluff.BarkCloud.data.cloud.TrashPage
+import com.barkfluff.BarkCloud.data.cloud.toEpochMillis
+import com.barkfluff.BarkCloud.data.cloud.toTimestamp
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
+import com.google.protobuf.Timestamp
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -36,7 +39,7 @@ class TrashViewModelTest {
         val oldAppend = CompletableDeferred<TrashPage>()
         var rootRequests = 0
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
-            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() }
+            if (arg<Timestamp?>(1) != null) withContext(NonCancellable) { oldAppend.await() }
             else if (rootRequests++ == 0) initial else refreshed
         }
 
@@ -112,9 +115,9 @@ class TrashViewModelTest {
         val requestedEntryIds = mutableListOf<String>()
         var rootRequests = 0
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
-            requestedCursors += arg<Long?>(1)
+            requestedCursors += arg<Timestamp?>(1)?.toEpochMillis()
             requestedEntryIds += arg<String>(2)
-            if (arg<Long?>(1) == null) {
+            if (arg<Timestamp?>(1) == null) {
                 if (rootRequests++ == 0) page(item("old"), nextDeletedAt = 10, nextEntryId = "old-cursor")
                 else refreshing.await()
             } else page(item("new-page"))
@@ -148,7 +151,7 @@ class TrashViewModelTest {
         val initial = page(item("initial"), nextDeletedAt = 1, nextEntryId = "cursor")
         val oldAppend = CompletableDeferred<TrashPage>()
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
-            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
+            if (arg<Timestamp?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
         }
         coEvery { repository.emptyTrash() } returns Unit
 
@@ -174,7 +177,7 @@ class TrashViewModelTest {
         val initial = page(restored, kept, nextDeletedAt = 1, nextEntryId = "cursor")
         val oldAppend = CompletableDeferred<TrashPage>()
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
-            if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
+            if (arg<Timestamp?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
         }
         coEvery { repository.restoreFromTrash("restored", "file-restored") } returns Unit
 
@@ -199,7 +202,7 @@ class TrashViewModelTest {
         val retryPage = page(item("first"), item("second"))
         val requestedCursors = mutableListOf<String?>()
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
-            val cursor = arg<Long?>(1)
+            val cursor = arg<Timestamp?>(1)?.toEpochMillis()
             if (cursor == null) initial else {
                 requestedCursors += arg<String>(2)
                 if (requestedCursors.size == 1) throw IllegalStateException("temporary") else retryPage
@@ -235,7 +238,7 @@ class TrashViewModelTest {
     }
 
     private fun page(vararg items: TrashItem, nextDeletedAt: Long? = null, nextEntryId: String = "") =
-        TrashPage(items.toList(), nextDeletedAt, nextEntryId)
+        TrashPage(items.toList(), nextDeletedAt?.toTimestamp(), nextEntryId)
 
     private fun item(id: String): TrashItem = mockk {
         every { this@mockk.id } returns id

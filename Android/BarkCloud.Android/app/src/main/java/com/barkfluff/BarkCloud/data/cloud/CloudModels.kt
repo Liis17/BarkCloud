@@ -196,12 +196,13 @@ data class TrashItem(
 /** Страница корзины с курсором пагинации. */
 data class TrashPage(
     val items: List<TrashItem>,
-    val nextCursorDeletedAtMillis: Long?,
+    /** Точное значение сервера: у файлов, удалённых пачкой, время одно. */
+    val nextCursorDeletedAt: Timestamp?,
     val nextCursorEntryId: String,
     /** Время сохранения, если страница показана из кеша. */
     val savedAtMillis: Long? = null,
 ) {
-    val hasMore: Boolean get() = nextCursorDeletedAtMillis != null
+    val hasMore: Boolean get() = nextCursorDeletedAt != null
 }
 
 /** Сводка корзины (зеркалит `GetTrashSummaryResponse`); `oldestPurgeAtMillis` = null, если корзина пуста. */

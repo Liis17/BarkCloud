@@ -20,6 +20,7 @@ import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import com.barkfluff.BarkCloud.net.queryFileName
+import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -64,7 +65,7 @@ class AlbumDetailViewModel(
     val deleted = _deleted.receiveAsFlow()
 
     private var albumId: String = ""
-    private var cursorAddedAt: Long? = null
+    private var cursorAddedAt: Timestamp? = null
     private var cursorFileId: String = ""
     private var started = false
     private var reloadJob: Job? = null
@@ -82,7 +83,7 @@ class AlbumDetailViewModel(
             _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty(), listErrorRes = null, appendFailed = false) }
             try {
                 val page = albumRepository.listItems(albumId, limit = 60)
-                cursorAddedAt = page.nextCursorAddedAtMillis
+                cursorAddedAt = page.nextCursorAddedAt
                 cursorFileId = page.nextCursorFileId
                 _state.update {
                     it.copy(isLoading = false, isRefreshing = false, items = page.items, canLoadMore = page.hasMore, savedAtMillis = page.savedAtMillis, pagesCompleted = it.pagesCompleted + 1, listErrorRes = null)
@@ -114,9 +115,9 @@ class AlbumDetailViewModel(
             try {
                 val page = albumRepository.listItems(
                     albumId, limit = 60,
-                    cursorAddedAtMillis = cursorAddedAt, cursorFileId = cursorFileId,
+                    cursorAddedAt = cursorAddedAt, cursorFileId = cursorFileId,
                 )
-                cursorAddedAt = page.nextCursorAddedAtMillis
+                cursorAddedAt = page.nextCursorAddedAt
                 cursorFileId = page.nextCursorFileId
                 _state.update {
                     it.copy(isLoadingMore = false, items = it.items + page.items, canLoadMore = page.hasMore, savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis), pagesCompleted = it.pagesCompleted + 1, appendFailed = false, listErrorRes = null)
