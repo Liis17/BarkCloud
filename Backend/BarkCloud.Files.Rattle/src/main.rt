@@ -8,6 +8,7 @@ mod albums;
 mod amqp;
 mod api;
 mod app;
+mod blobs;
 mod bus;
 mod bytes;
 mod clock;
@@ -43,6 +44,7 @@ mod s3;
 mod search;
 mod service;
 mod shares;
+mod stats;
 mod temporary;
 mod text;
 mod tree;
@@ -60,6 +62,7 @@ use jwt::Verifier;
 use metrics::Metrics;
 use s3::Storage;
 use service::Queue;
+use stats::Stats;
 use std::net::TcpListener;
 use std::sync::Arc;
 
@@ -168,6 +171,7 @@ fn run() -> Result<(), String> {
         access,
         queue: Queue::new(),
         bus: Bus::new(&config),
+        stats: Stats::new(),
         config,
     });
 

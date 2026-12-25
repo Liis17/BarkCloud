@@ -9,6 +9,7 @@ use crate::pg::Parameter;
 use crate::proto::{Arguments, Message};
 use crate::purge;
 use crate::s3::Profile;
+use crate::stats;
 use crate::uploads;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,6 +52,7 @@ pub fn once(app: &Arc<App>, run: fn(&Arc<App>)) {
 #[unconfined]
 pub fn start(app: &Arc<App>) {
     once(app, make_buckets);
+    once(app, stats::warm_up);
     every(app, 900, "UploadSessionCleanupService", "Ошибка обслуживания upload-сессий", uploads::maintain);
     every(app, HOUR, "TempFileCleanupService", "Ошибка при очистке просроченных TempFile", clean_links);
     every(app, 6 * HOUR, "TrashCleanupService", "Ошибка при зачистке просроченных записей корзины", empty_trash);

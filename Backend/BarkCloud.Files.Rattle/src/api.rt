@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, cloud, dynamic, gallery, gate, music, search, shares, uploads};
+use crate::{albums, blobs, cloud, dynamic, gallery, gate, music, search, shares, stats, uploads};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -51,6 +51,12 @@ fn find_files(name: &str) -> Option<Handler> {
         "ResumeUploadSession" => uploads::resume,
         "CompleteUploadSession" => uploads::complete,
         "CancelUploadSession" => uploads::cancel,
+        "GetUploadUrl" => blobs::get_upload_url,
+        "GetTempDownloadUrl" => blobs::get_temp_download_url,
+        "CheckFileHash" => blobs::check_file_hash,
+        "CheckFileHashes" => blobs::check_file_hashes,
+        "GetFileMetadata" => blobs::get_file_metadata,
+        "GetUserStorageInfo" => stats::get_user_storage_info,
         _ => return None,
     })
 }
@@ -182,6 +188,7 @@ fn find_server(name: &str) -> Option<Method> {
         "MarkStorageCutoverApplying" => (STORAGE_ADMIN, gate::mark_applying),
         "CancelStorageCutover" => (STORAGE_ADMIN, gate::cancel),
         "GetStorageCutovers" => (STORAGE_ADMIN, gate::list),
+        "GetFileData" => (READ, blobs::get_file_data),
         "ResolveShare" => (READ, shares::resolve_share),
         "ResolveFolderShare" => (READ, shares::resolve_folder_share),
         "ResolveAlbumShare" => (READ, shares::resolve_album_share),

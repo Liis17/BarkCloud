@@ -17,10 +17,10 @@ const DEFAULTS: [(&str, &str); 3] = [
     ("ConfigurationServiceAddr", "http://localhost:7003"),
 ];
 
-/// Names compare without their case, so they are kept in lowercase.
+/// Names compare without their case, so they are found by their lowercase, but are kept as they were written.
 #[derive(Drop)]
 pub struct Config {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, (String, String)>,
 }
 
 #[unconfined]
@@ -42,12 +42,12 @@ impl Config {
     }
 
     fn set(&mut self, name: &str, value: &str) {
-        self.values.insert(text::to_lower(name), value.to_string());
+        self.values.insert(text::to_lower(name), (name.to_string(), value.to_string()));
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
         match self.values.get(text::to_lower(name).as_str()) {
-            Some(value) => Some(value.clone()),
+            Some((_, value)) => Some(value.clone()),
             None => None,
         }
     }
@@ -68,10 +68,12 @@ impl Config {
     pub fn children(&self, section: &str) -> Vec<String> {
         let prefix = format!("{}:", text::to_lower(section));
         let mut found: Vec<String> = Vec::new();
-        for name in self.values.keys() {
-            let Some(rest) = name.strip_prefix(prefix.as_str()) else { continue };
-            let child = rest.split(':').next().unwrap_or("");
-            if !found.iter().any(|other| other.as_str() == child) {
+        for (lowercase, (name, _)) in &self.values {
+            if !lowercase.starts_with(prefix.as_str()) {
+                continue;
+            }
+            let child = name.split(':').nth(section.split(':').count()).unwrap_or("");
+            if !found.iter().any(|other| text::equals_ignoring_case(other, child)) {
                 found.push(child.to_string());
             }
         }

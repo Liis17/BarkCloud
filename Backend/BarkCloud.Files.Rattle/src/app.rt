@@ -10,6 +10,7 @@ use crate::jwt::Verifier;
 use crate::metrics::Metrics;
 use crate::s3::Storage;
 use crate::service::Queue;
+use crate::stats::Stats;
 use crate::text;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ pub struct App {
     pub access: Access,
     pub queue: Queue,
     pub bus: Bus,
+    pub stats: Stats,
     /// Where clients find our HTTP endpoints.
     pub base_url: String,
 }
