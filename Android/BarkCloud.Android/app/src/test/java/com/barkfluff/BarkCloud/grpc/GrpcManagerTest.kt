@@ -2,6 +2,7 @@ package com.barkfluff.BarkCloud.grpc
 
 import barkcloud.files.CloudApiGrpcKt
 import barkcloud.files.FilesApiGrpcKt
+import barkcloud.files.FilesApiOuterClass.AddFavoriteRequest
 import barkcloud.files.FilesApiOuterClass.CloudEmpty
 import barkcloud.files.FilesApiOuterClass.EmptyTrashRequest
 import barkcloud.files.FilesApiOuterClass.GetTrashSummaryRequest
@@ -37,6 +38,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -53,6 +55,7 @@ import java.util.concurrent.TimeUnit
 class GrpcManagerTest {
     private val deadlines = ConcurrentHashMap<String, Long>()
     private val refreshGate = CompletableDeferred<Unit>()
+    private val hungCall = CompletableDeferred<Unit>()
     private var accessTokenExpiresAt = Long.MAX_VALUE
     private lateinit var server: Server
     private lateinit var identityServer: Server
@@ -75,6 +78,10 @@ class GrpcManagerTest {
             .addService(object : CloudApiGrpcKt.CloudApiCoroutineImplBase() {
                 override suspend fun getTrashSummary(request: GetTrashSummaryRequest) = GetTrashSummaryResponse.getDefaultInstance()
                 override suspend fun emptyTrash(request: EmptyTrashRequest) = CloudEmpty.getDefaultInstance()
+                override suspend fun addFavorite(request: AddFavoriteRequest): CloudEmpty {
+                    hungCall.complete(Unit)
+                    awaitCancellation()
+                }
             })
             .addService(object : FilesApiGrpcKt.FilesApiCoroutineImplBase() {
                 override suspend fun getUploadSession(request: UploadSessionIdRequest) = UploadSessionResponse.getDefaultInstance()
@@ -111,7 +118,9 @@ class GrpcManagerTest {
         every { metadata.interceptCall<Any, Any>(any(), any(), any()) } answers {
             thirdArg<Channel>().newCall(firstArg(), secondArg())
         }
-        grpc = GrpcManager(session, metadata, filesInterceptor = FilesConnectionInterceptor(connection))
+        grpc = GrpcManager(
+            session, metadata, filesInterceptor = FilesConnectionInterceptor(connection), onShutdown = connection::channelsClosing,
+        )
     }
 
     @After
@@ -185,6 +194,18 @@ class GrpcManagerTest {
         assertNull(connection.state.value)
         runCatching { grpc.filesStub("fixed").getUploadSession(UploadSessionIdRequest.getDefaultInstance()) }
         assertEquals(ServerConnectionState.SERVER_UNAVAILABLE, connection.state.value)
+    }
+
+    @Test
+    fun `shutdown does not report its own closed calls as an unavailable server`() = runBlocking {
+        val call = async(Dispatchers.IO) {
+            runCatching { grpc.cloudStub().addFavorite(AddFavoriteRequest.getDefaultInstance()) }.exceptionOrNull()
+        }
+        hungCall.await()
+        grpc.shutdown()
+
+        assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(call.await()).code)
+        assertNull(connection.state.value)
     }
 
     private fun assertDefault(method: String) =

@@ -180,6 +180,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             ClientMetadataInterceptor.create(this),
             hasNetwork = { networkStatus.hasNetwork },
             filesInterceptor = FilesConnectionInterceptor(serverConnection),
+            onShutdown = serverConnection::channelsClosing,
         )
         networkStatus.observeChanges(serverConnection::networkChanged)
         authRepository = AuthRepository(grpcManager, globalParam)

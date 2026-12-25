@@ -34,6 +34,8 @@ class GrpcManager(
     private val hasNetwork: () -> Boolean = { true },
     /** Внутренний interceptor каналов Files, см. [FilesConnectionInterceptor]. */
     private val filesInterceptor: ClientInterceptor? = null,
+    /** Вызывается до закрытия каналов: их вызовы завершатся с UNAVAILABLE, хотя сервер доступен. */
+    private val onShutdown: () -> Unit = {},
 ) {
 
     private val interceptedChannels = ConcurrentHashMap<String, Channel>()
@@ -122,6 +124,7 @@ class GrpcManager(
     fun resetConnectBackoff() = managedChannels.values.forEach { it.resetConnectBackoff() }
 
     fun shutdown() {
+        onShutdown()
         managedChannels.values.forEach { it.shutdownNow() }
         managedChannels.clear()
         interceptedChannels.clear()

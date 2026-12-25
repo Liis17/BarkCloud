@@ -48,6 +48,9 @@ internal class ServerConnection(
 
     fun serverChanged() = synchronized(lock) { startNewConnection() }
 
+    /** Приложение само закрывает каналы: ошибки их вызовов ничего не говорят о сервере. */
+    fun channelsClosing() = synchronized(lock) { startNewConnection() }
+
     /** Проверки идут только при открытом приложении. */
     fun setForeground(value: Boolean) = synchronized(lock) {
         foreground = value
