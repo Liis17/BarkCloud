@@ -113,7 +113,8 @@ interface FileCacheIndex {
 
 class CacheInvalidatedException(message: String) : IOException(message)
 
-class FileCachePin internal constructor(internal val token: Long)
+/** Пин помнит своё хранилище [owner]: файл мог быть взят из офлайн-хранилища, а не из кеша. */
+class FileCachePin internal constructor(internal val token: Long, internal val owner: FileCacheService)
 
 class PinnedFile internal constructor(val file: java.io.File, internal val pin: FileCachePin)
 
