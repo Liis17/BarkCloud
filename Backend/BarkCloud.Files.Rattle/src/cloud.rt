@@ -391,7 +391,7 @@ fn list(call: &mut Call<'_>, request: &Arguments<'_>, is_detailed: bool) -> Repl
         let app = if is_compact { None } else { Some(&**call.app) };
         for entry in &page {
             if let Some(file) = ready.get(&entry.file) {
-                response.message(2, &detailed(entry, files::show_with(app, file, &looks)));
+                response.message(2, &detailed(entry, files::show_with(app, file, &looks, None)));
             }
         }
     } else {

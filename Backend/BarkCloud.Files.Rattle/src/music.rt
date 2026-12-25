@@ -1,0 +1,668 @@
+//! `MusicApi`: the tracks of a user, and playlists.
+
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{cut, empty, one_more};
+use crate::failure::{self, Failure};
+use crate::files::{self, File, Looks};
+use crate::gallery;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::metadata;
+use crate::pg::{Connection, Parameter, Row, Rows};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::shares::{self, GRANTS_OF_PLAYLISTS, PLAYLISTS};
+use crate::text;
+use crate::tree::ROOT;
+use std::collections::HashMap;
+
+/// The address of the preview whose width is the nearest to `target`.
+fn picture(call: &Call<'_>, looks: &Looks, file: Id, target: i32) -> String {
+    let mut nearest: Option<(i32, i32, Id)> = None;
+    for preview in looks.previews(file) {
+        let width = preview.target_width;
+        if width > 0 {
+            let distance = width.saturating_sub(target).saturating_abs();
+            if nearest.is_none_or(|(least, widest, _)| distance < least || (distance == least && width > widest)) {
+                nearest = Some((distance, width, preview.file));
+            }
+        }
+    }
+    match nearest {
+        Some((_, _, preview)) => call.app.download_url(preview),
+        None => String::new(),
+    }
+}
+
+// Tracks
+
+/// `MusicTrackInfo` of those of the files that are tracks and that their owner didn't put into the trash.
+#[unconfined]
+fn show_tracks(
+    call: &mut Call<'_>,
+    all: &[File],
+    owner: i64,
+    not_after: Option<i64>,
+) -> Result<Vec<(Id, Message)>, Failure> {
+    let mut tracks = Vec::new();
+    if all.is_empty() {
+        return Ok(tracks);
+    }
+    let ids: Vec<Id> = all.iter().map(|file| file.id).collect();
+    let rows = call.pg.query(
+        r#"SELECT "FileId", "Id", "Name", "IsDeleted" FROM "CloudFileEntries"
+        WHERE "OwnerId" = $1 AND "FileId" = ANY ($2) ORDER BY "CreatedAt""#,
+        &[Parameter::Long(owner), Parameter::Ids(&ids)],
+    )?;
+    let mut live: HashMap<Id, Vec<(Id, String)>> = HashMap::new();
+    let mut deleted = HashMap::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let (file, entry, name) = (row.id(), row.id(), row.text());
+        if row.bool() {
+            deleted.insert(file, ());
+        } else {
+            live.entry(file).or_insert(Vec::new()).push((entry, name));
+        }
+    }
+    let metadata = metadata::load(call.pg, &ids)?;
+    let looks = files::load_previews(call.pg, &ids)?;
+    let linked: Vec<&File> = all.iter().collect();
+    let links = files::make_links(call.app, call.pg, &linked, not_after)?;
+    for file in all {
+        let entries: &[(Id, String)] = match live.get(&file.id) {
+            Some(entries) => entries.as_slice(),
+            None => &[],
+        };
+        if file.media != kinds::AUDIO || (entries.is_empty() && deleted.contains_key(&file.id)) {
+            continue;
+        }
+        let meta = metadata.get(&file.id);
+        let link = links.get(&file.id).map(|links| links.original.as_str());
+        let mut track = Message::new();
+        track.message(1, &files::show_with(Some(&**call.app), file, &looks, link));
+        if let Some(meta) = meta {
+            track.message(2, &meta.show());
+        }
+        let title = meta.and_then(|meta| meta.audio_title.as_deref()).unwrap_or("");
+        if text::is_blank(title) {
+            let name = entries.first().map(|entry| entry.1.as_str()).unwrap_or(file.name());
+            track.text(3, kinds::stem(name));
+        } else {
+            track.text(3, title);
+        }
+        if let Some(meta) = meta {
+            track.text(4, meta.audio_artist.as_deref().unwrap_or(""));
+            track.text(5, meta.audio_album.as_deref().unwrap_or(""));
+            track.double(6, meta.duration.unwrap_or(0.0));
+        }
+        track.text(7, &picture(call, &looks, file.id, 128));
+        track.text(8, &picture(call, &looks, file.id, 512));
+        for entry in entries {
+            track.id(9, entry.0);
+        }
+        for entry in entries {
+            track.element(10, &entry.1);
+        }
+        tracks.push((file.id, track));
+    }
+    Ok(tracks)
+}
+
+#[unconfined]
+pub fn list_tracks(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let limit = request.limit(2, 50, 200);
+    let query = text::to_lower(request.text(1).trim());
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let sql = format!(
+        r#"SELECT {} FROM "UploadedFiles" f WHERE {} AND {} AND f."MediaKind" = 4
+            AND ($2 = '' OR strpos(lower(f."Filename"), $2) > 0 OR EXISTS (SELECT 1 FROM "FileMetadata" m
+                WHERE m."FileId" = f."Id" AND (strpos(lower(m."AudioTitle"), $2) > 0
+                    OR strpos(lower(m."AudioArtist"), $2) > 0 OR strpos(lower(m."AudioAlbum"), $2) > 0)))
+            AND (NOT $3 OR f."CreatedAt" < $4 OR (f."CreatedAt" = $4 AND f."Id" < $5))
+        ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT $6"#,
+        files::COLUMNS,
+        files::IS_LISTED,
+        files::IS_IN_GALLERY,
+    );
+    let mut page = files::read_all(&call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Text(&query),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Id(id),
+            one_more(limit),
+        ],
+    )?);
+    let has_more = cut(&mut page, limit);
+    let mut response = Message::new();
+    let owner = call.user;
+    for (_, track) in &show_tracks(call, &page, owner, None)? {
+        response.message(1, track);
+    }
+    gallery::put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+/// A file of the user of this kind, which was received whole.
+#[unconfined]
+fn own_file(call: &mut Call<'_>, id: Id, media: i32) -> Result<File, Failure> {
+    match files::get(call.pg, id)? {
+        Some(file) if file.kind == kinds::CLOUD_FILE && file.media == media && file.is_of(call.user) => {
+            if file.is_ready() { Ok(file) } else { failure::refuse(failure::FILE_NOT_READY) }
+        }
+        _ => failure::refuse(failure::CLOUD_ACCESS_DENIED),
+    }
+}
+
+#[unconfined]
+pub fn get_track_download_url(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let file = own_file(call, request.id(1)?, kinds::AUDIO)?;
+    let links = files::make_links(call.app, call.pg, &[&file], None)?;
+    let mut response = Message::new();
+    if let Some(links) = links.get(&file.id) {
+        response.text(1, &links.original);
+    }
+    Ok(response)
+}
+
+// Playlists
+
+#[derive(Drop)]
+struct Playlist {
+    id: Id,
+    owner: i64,
+    name: String,
+    description: String,
+    cover: Option<Id>,
+    created_at: i64,
+    updated_at: i64,
+    /// How many tracks aren't in the trash.
+    count: i32,
+    /// The first track, whose cover the playlist has unless it has its own.
+    first: Option<Id>,
+}
+
+const SELECT: &str = r#"SELECT p."Id", p."OwnerId", p."Name", coalesce(p."Description", ''), p."CoverFileId",
+        p."CreatedAt", p."UpdatedAt",
+        (SELECT count(*)::int FROM "MusicPlaylistItems" i WHERE i."PlaylistId" = p."Id"
+            AND (NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
+                    WHERE e."OwnerId" = p."OwnerId" AND e."FileId" = i."FileId" AND e."IsDeleted")
+                OR EXISTS (SELECT 1 FROM "CloudFileEntries" e
+                    WHERE e."OwnerId" = p."OwnerId" AND e."FileId" = i."FileId" AND NOT e."IsDeleted"))),
+        (SELECT i."FileId" FROM "MusicPlaylistItems" i WHERE i."PlaylistId" = p."Id"
+            ORDER BY i."Position", i."AddedAt", i."Id" LIMIT 1)
+    FROM "MusicPlaylists" p"#;
+
+impl Playlist {
+    fn read(row: &mut Row<'_>) -> Playlist {
+        Playlist {
+            id: row.id(),
+            owner: row.long(),
+            name: row.text(),
+            description: row.text(),
+            cover: row.optional_id(),
+            created_at: row.long(),
+            updated_at: row.long(),
+            count: row.int(),
+            first: row.optional_id(),
+        }
+    }
+
+    fn read_all(rows: &Rows) -> Vec<Playlist> {
+        let mut playlists = Vec::new();
+        for index in 0..rows.len() {
+            playlists.push(Playlist::read(&mut rows.row(index)));
+        }
+        playlists
+    }
+
+    /// `MusicPlaylistInfo`.
+    fn show(&self, user: i64, cover: &str) -> Message {
+        let mut message = Message::new();
+        message.id(1, self.id);
+        message.text(2, &self.name);
+        message.text(3, &self.description);
+        message.optional_id(4, self.cover);
+        message.text(5, cover);
+        message.int(6, self.count);
+        message.long(7, self.owner);
+        message.bool(8, self.owner == user);
+        message.time(9, self.created_at);
+        message.time(10, self.updated_at);
+        message
+    }
+}
+
+#[unconfined]
+fn load_playlists(pg: &mut Connection, ids: &[Id]) -> Result<Vec<Playlist>, Failure> {
+    let rows = pg.query(&format!(r#"{SELECT} WHERE p."Id" = ANY ($1)"#), &[Parameter::Ids(ids)])?;
+    Ok(Playlist::read_all(&rows))
+}
+
+/// The addresses of the covers of playlists, in their order.
+#[unconfined]
+fn covers(call: &mut Call<'_>, playlists: &[Playlist]) -> Result<Vec<String>, Failure> {
+    let mut files = Vec::new();
+    for playlist in playlists {
+        files.extend(playlist.cover);
+        files.extend(playlist.first);
+    }
+    let looks = files::load_previews(call.pg, &files)?;
+    let mut urls = Vec::new();
+    for playlist in playlists {
+        let mut url = String::new();
+        for file in [playlist.cover, playlist.first] {
+            if url.is_empty() && let Some(file) = file {
+                url = picture(call, &looks, file, 512);
+            }
+        }
+        urls.push(url);
+    }
+    Ok(urls)
+}
+
+/// A playlist that has to exist, or `None`. It is the user's own unless `may_be_shared`.
+#[unconfined]
+fn open_playlist(call: &mut Call<'_>, id: Id, may_be_shared: bool) -> Result<Playlist, Failure> {
+    let playlist = load_playlists(call.pg, &[id])?.pop();
+    if let Some(playlist) = playlist {
+        if playlist.owner == call.user {
+            return Ok(playlist);
+        }
+        if may_be_shared {
+            let is_granted = call
+                .pg
+                .query(
+                    r#"SELECT EXISTS (SELECT 1 FROM "MusicPlaylistGrants" WHERE "PlaylistId" = $1 AND "RecipientId" = $2)"#,
+                    &[Parameter::Id(id), Parameter::Long(call.user)],
+                )?
+                .scalar_bool();
+            if is_granted {
+                return Ok(playlist);
+            }
+        }
+    }
+    failure::refuse(failure::CLOUD_ACCESS_DENIED)
+}
+
+#[unconfined]
+fn show(call: &mut Call<'_>, playlist: Playlist) -> Reply {
+    let playlists = [playlist];
+    let covers = covers(call, &playlists)?;
+    let [playlist] = &playlists;
+    Ok(playlist.show(call.user, covers.first().map(|url| url.as_str()).unwrap_or("")))
+}
+
+fn required_name<'a>(name: &'a str) -> Result<&'a str, Failure> {
+    let name = name.trim();
+    if name.is_empty() { failure::other("Playlist name is empty (Parameter 'name')") } else { Ok(name) }
+}
+
+#[unconfined]
+pub fn create_playlist(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let name = required_name(request.text(1))?;
+    let id = id::new();
+    call.pg
+        .execute(
+            r#"INSERT INTO "MusicPlaylists" ("Id", "OwnerId", "Name", "Description", "CreatedAt", "UpdatedAt")
+            VALUES ($1, $2, $3, $4, $5, $5)"#,
+            &[
+                Parameter::Id(id),
+                Parameter::Long(call.user),
+                Parameter::Text(name),
+                Parameter::Text(request.text(2).trim()),
+                Parameter::Time(clock::now()),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    let playlist = open_playlist(call, id, false)?;
+    show(call, playlist)
+}
+
+#[unconfined]
+pub fn update_playlist(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let cover = request.optional_id(4)?;
+    let mut playlist = open_playlist(call, id, false)?;
+    if let Some(name) = request.optional_text(2) {
+        playlist.name = required_name(name)?.to_string();
+    }
+    let description = request.optional_text(3).map(|description| description.trim());
+    if request.optional_text(4).is_some() {
+        if let Some(cover) = cover {
+            own_file(call, cover, kinds::PHOTO)?;
+        }
+        playlist.cover = cover;
+    }
+    playlist.updated_at = clock::now();
+    call.pg
+        .execute(
+            r#"UPDATE "MusicPlaylists" SET "Name" = $2, "Description" = coalesce($3, "Description"), "CoverFileId" = $4,
+                "UpdatedAt" = $5 WHERE "Id" = $1"#,
+            &[
+                Parameter::Id(id),
+                Parameter::Text(&playlist.name),
+                Parameter::OptionalText(description),
+                Parameter::OptionalId(playlist.cover),
+                Parameter::Time(playlist.updated_at),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    if let Some(description) = description {
+        playlist.description = description.to_string();
+    }
+    show(call, playlist)
+}
+
+#[unconfined]
+pub fn delete_playlist(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let playlist = open_playlist(call, request.id(1)?, false)?;
+    let id = [Parameter::Id(playlist.id)];
+    call.pg.begin();
+    for table in ["MusicPlaylistItems", "MusicPlaylistShareLinks", "MusicPlaylistGrants"] {
+        call.pg.push(&format!(r#"DELETE FROM "{table}" WHERE "PlaylistId" = $1"#), &id);
+    }
+    call.pg.push(r#"DELETE FROM "MusicPlaylists" WHERE "Id" = $1"#, &id);
+    call.pg.commit()?;
+    empty()
+}
+
+#[unconfined]
+pub fn list_playlists(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let rows = call.pg.query(
+        &format!(
+            r#"{SELECT} WHERE p."OwnerId" = $1
+                AND (NOT $2 OR p."UpdatedAt" < $3 OR (p."UpdatedAt" = $3 AND p."Id" < $4))
+            ORDER BY p."UpdatedAt" DESC, p."Id" DESC LIMIT $5"#
+        ),
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Id(id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Playlist::read_all(&rows);
+    let has_more = cut(&mut page, limit);
+    let covers = covers(call, &page)?;
+    let mut response = Message::new();
+    for (playlist, cover) in page.iter().zip(covers) {
+        response.message(1, &playlist.show(call.user, &cover));
+    }
+    if has_more && let Some(last) = page.last() {
+        response.time(2, last.updated_at);
+        response.id(3, last.id);
+    }
+    Ok(response)
+}
+
+/// The files of a playlist with their places in it and the times at which they were added.
+#[unconfined]
+fn items(pg: &mut Connection, playlist: Id) -> Result<Vec<(Id, i32, i64)>, Failure> {
+    let rows = pg.query(
+        r#"SELECT "FileId", "Position", "AddedAt" FROM "MusicPlaylistItems" WHERE "PlaylistId" = $1
+        ORDER BY "Position", "AddedAt", "Id""#,
+        &[Parameter::Id(playlist)],
+    )?;
+    let mut items = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        items.push((row.id(), row.int(), row.long()));
+    }
+    Ok(items)
+}
+
+#[unconfined]
+pub fn list_playlist_tracks(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let playlist = open_playlist(call, request.id(1)?, true)?;
+    let items = items(call.pg, playlist.id)?;
+    let ids: Vec<Id> = items.iter().map(|item| item.0).collect();
+    let files = files::list_ready(call.pg, &ids)?;
+    let mut tracks = HashMap::new();
+    for (file, track) in show_tracks(call, &files, playlist.owner, None)? {
+        tracks.insert(file, track);
+    }
+    let mut response = Message::new();
+    response.message(1, &show(call, playlist)?);
+    for (file, position, added_at) in &items {
+        if let Some(track) = tracks.get(file) {
+            let mut item = Message::new();
+            item.message(1, track);
+            item.int(2, *position);
+            item.time(3, *added_at);
+            response.message(2, &item);
+        }
+    }
+    Ok(response)
+}
+
+/// Queues a new time of the last change.
+fn push_changed(pg: &mut Connection, playlist: Id) {
+    pg.push(
+        r#"UPDATE "MusicPlaylists" SET "UpdatedAt" = $2 WHERE "Id" = $1"#,
+        &[Parameter::Id(playlist), Parameter::Time(clock::now())],
+    );
+}
+
+#[unconfined]
+pub fn add_playlist_tracks(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let ids = files::distinct(&request.ids(2)?);
+    open_playlist(call, id, false)?;
+    let files = files::list_ready(call.pg, &ids)?;
+    if files.len() != ids.len() || files.iter().any(|file| file.kind != kinds::CLOUD_FILE || !file.is_of(call.user)) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    let present: Vec<Id> = items(call.pg, id)?.iter().map(|item| item.0).collect();
+    let mut added = Vec::new();
+    for file in &files {
+        if file.media == kinds::AUDIO && !present.contains(&file.id) {
+            added.push(file.id);
+        }
+    }
+    if added.is_empty() {
+        return empty();
+    }
+    let keys: Vec<Id> = added.iter().map(|_| id::new()).collect();
+    call.pg.begin();
+    call.pg.push(
+        r#"INSERT INTO "MusicPlaylistItems" ("Id", "PlaylistId", "FileId", "OwnerId", "Position", "AddedAt")
+        SELECT t.id, $1, t.file, $2,
+            coalesce((SELECT max("Position") FROM "MusicPlaylistItems" WHERE "PlaylistId" = $1), 0) + t.place, $3
+        FROM unnest($4, $5) WITH ORDINALITY AS t (id, file, place)"#,
+        &[
+            Parameter::Id(id),
+            Parameter::Long(call.user),
+            Parameter::Time(clock::now()),
+            Parameter::Ids(&keys),
+            Parameter::Ids(&added),
+        ],
+    );
+    push_changed(call.pg, id);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    call.pg.commit()?;
+    empty()
+}
+
+#[unconfined]
+pub fn remove_playlist_tracks(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let ids = request.ids(2)?;
+    open_playlist(call, id, false)?;
+    if ids.is_empty() {
+        return empty();
+    }
+    call.pg.begin();
+    call.pg.push(
+        r#"DELETE FROM "MusicPlaylistItems" WHERE "PlaylistId" = $1 AND "FileId" = ANY ($2)"#,
+        &[Parameter::Id(id), Parameter::Ids(&ids)],
+    );
+    push_changed(call.pg, id);
+    call.pg.push(
+        r#"UPDATE "MusicPlaylistItems" i SET "Position" = t.place
+        FROM (SELECT "Id", row_number() OVER (ORDER BY "Position") AS place
+            FROM "MusicPlaylistItems" WHERE "PlaylistId" = $1) t
+        WHERE i."Id" = t."Id" AND i."Position" <> t.place"#,
+        &[Parameter::Id(id)],
+    );
+    call.pg.commit()?;
+    empty()
+}
+
+#[unconfined]
+pub fn reorder_playlist_tracks(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let ids = files::distinct(&request.ids(2)?);
+    open_playlist(call, id, false)?;
+    let mut present = HashMap::new();
+    for (file, _, _) in items(call.pg, id)? {
+        present.insert(file, ());
+    }
+    if ids.len() != present.len() || !ids.iter().all(|file| present.contains_key(file)) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    call.pg.begin();
+    call.pg.push(
+        r#"UPDATE "MusicPlaylistItems" i SET "Position" = t.place
+        FROM unnest($2) WITH ORDINALITY AS t (file, place) WHERE i."PlaylistId" = $1 AND i."FileId" = t.file"#,
+        &[Parameter::Id(id), Parameter::Ids(&ids)],
+    );
+    push_changed(call.pg, id);
+    call.pg.commit()?;
+    empty()
+}
+
+// Sharing
+
+#[unconfined]
+pub fn create_playlist_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let expires_at = shares::new_expiry(request, 3)?;
+    let playlist = open_playlist(call, id, false)?;
+    let name = request.text(2).trim();
+    let share = PLAYLISTS.publish(call.pg, call.user, id, name, &playlist.name, expires_at, request.bool(4))?;
+    let covers = covers(call, &[playlist])?;
+    Ok(share.show_with_cover(covers.first().map(|url| url.as_str()).unwrap_or("")))
+}
+
+#[unconfined]
+pub fn list_my_playlist_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (page, has_more) = PLAYLISTS.page(call, request)?;
+    let ids: Vec<Id> = page.iter().map(|share| share.target).collect();
+    let playlists = load_playlists(call.pg, &ids)?;
+    let mut urls = HashMap::new();
+    for (playlist, url) in playlists.iter().zip(covers(call, &playlists)?) {
+        urls.insert(playlist.id, url);
+    }
+    let mut response = Message::new();
+    for share in &page {
+        let cover = urls.get(&share.target).map(|url| url.as_str()).unwrap_or("");
+        response.message(1, &share.show_with_cover(cover));
+    }
+    shares::put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn revoke_playlist_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    PLAYLISTS.remove(call.pg, call.user, request.id(1)?)?;
+    empty()
+}
+
+#[unconfined]
+pub fn share_playlist_with_user(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let playlist = open_playlist(call, request.id(1)?, false)?;
+    shares::grant(call.pg, GRANTS_OF_PLAYLISTS, call.user, playlist.id, request.long(2))?;
+    empty()
+}
+
+#[unconfined]
+pub fn revoke_playlist_user_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    GRANTS_OF_PLAYLISTS.remove(call.pg, call.user, request.id(1)?)?;
+    empty()
+}
+
+#[unconfined]
+pub fn list_my_outgoing_playlist_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let playlist = open_playlist(call, request.id(1)?, false)?;
+    let rows = call.pg.query(
+        r#"SELECT "Id", "RecipientId", "CreatedAt" FROM "MusicPlaylistGrants"
+        WHERE "OwnerId" = $1 AND "PlaylistId" = $2 ORDER BY "CreatedAt" DESC"#,
+        &[Parameter::Long(call.user), Parameter::Id(playlist.id)],
+    )?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut item = Message::new();
+        item.id(1, row.id());
+        item.id(2, playlist.id);
+        item.text(3, &playlist.name);
+        item.long(4, row.long());
+        item.time(5, row.long());
+        response.message(1, &item);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_shared_playlists_with_me(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    let rows = call.pg.query(
+        r#"SELECT "Id", "PlaylistId", "OwnerId", "CreatedAt" FROM "MusicPlaylistGrants"
+        WHERE "RecipientId" = $1 ORDER BY "CreatedAt" DESC"#,
+        &[Parameter::Long(call.user)],
+    )?;
+    let mut ids = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        row.skip(1);
+        ids.push(row.id());
+    }
+    let playlists = load_playlists(call.pg, &ids)?;
+    let mut shown = HashMap::new();
+    for (playlist, cover) in playlists.iter().zip(covers(call, &playlists)?) {
+        shown.insert(playlist.id, playlist.show(call.user, &cover));
+    }
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let grant = row.id();
+        if let Some(playlist) = shown.get(&row.id()) {
+            let mut item = Message::new();
+            item.id(1, grant);
+            item.message(2, playlist);
+            item.long(3, row.long());
+            item.time(4, row.long());
+            response.message(1, &item);
+        }
+    }
+    Ok(response)
+}
+
+/// `FilesServerApi.ResolveMusicPlaylistShare`.
+#[unconfined]
+pub fn resolve_playlist_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut response = Message::new();
+    let Some(share) = PLAYLISTS.find(call.pg, request.text(1))? else { return Ok(response) };
+    let Some(playlist) = load_playlists(call.pg, &[share.target])?.pop() else { return Ok(response) };
+    PLAYLISTS.click(call.pg, share.id)?;
+    let ids: Vec<Id> = items(call.pg, playlist.id)?.iter().map(|item| item.0).collect();
+    let files = files::list_ready(call.pg, &ids)?;
+    response.bool(1, true);
+    response.text(2, &playlist.name);
+    response.text(3, &playlist.description);
+    let tracks = show_tracks(call, &files, playlist.owner, share.expires_at)?;
+    response.text(4, covers(call, &[playlist])?.first().map(|url| url.as_str()).unwrap_or(""));
+    for (_, track) in &tracks {
+        response.message(5, track);
+    }
+    Ok(response)
+}

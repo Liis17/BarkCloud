@@ -1,0 +1,175 @@
+//! What was read out of files: `FileMetadata`.
+
+use crate::failure::Failure;
+use crate::id::Id;
+use crate::pg::{Connection, Parameter, Row};
+use crate::proto::Message;
+use std::collections::HashMap;
+
+#[derive(Drop, Clone)]
+pub struct Metadata {
+    pub taken_at: Option<i64>,
+    pub creator_tool: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub altitude: Option<f64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub focal_length: Option<f64>,
+    pub f_number: Option<f64>,
+    pub exposure_time: Option<f64>,
+    pub iso: Option<i32>,
+    pub orientation: Option<i32>,
+    pub flash: Option<bool>,
+    pub duration: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub frame_rate: Option<f64>,
+    pub author: Option<String>,
+    pub title: Option<String>,
+    pub subject: Option<String>,
+    pub page_count: Option<i32>,
+    pub is_hdr: Option<bool>,
+    pub audio_album: Option<String>,
+    pub audio_artist: Option<String>,
+    pub audio_title: Option<String>,
+    pub audio_track: Option<i32>,
+}
+
+const COLUMNS: &str = r#""TakenAt", "CreatorTool", "Latitude", "Longitude", "Altitude", "CameraMake", "CameraModel", "LensModel", "FocalLengthMm", "FNumber", "ExposureTimeSeconds", "Iso", "Orientation", "Flash", "DurationSeconds", "VideoCodec", "AudioCodec", "Bitrate", "FrameRate", "DocumentAuthor", "DocumentTitle", "DocumentSubject", "DocumentPageCount", "IsHdr", "AudioAlbum", "AudioArtist", "AudioTitle", "AudioTrackNumber""#;
+
+impl Metadata {
+    pub fn new() -> Metadata {
+        Metadata {
+            taken_at: None,
+            creator_tool: None,
+            latitude: None,
+            longitude: None,
+            altitude: None,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            focal_length: None,
+            f_number: None,
+            exposure_time: None,
+            iso: None,
+            orientation: None,
+            flash: None,
+            duration: None,
+            video_codec: None,
+            audio_codec: None,
+            bitrate: None,
+            frame_rate: None,
+            author: None,
+            title: None,
+            subject: None,
+            page_count: None,
+            is_hdr: None,
+            audio_album: None,
+            audio_artist: None,
+            audio_title: None,
+            audio_track: None,
+        }
+    }
+
+    fn read(row: &mut Row<'_>) -> Metadata {
+        Metadata {
+            taken_at: row.optional_long(),
+            creator_tool: row.optional_text(),
+            latitude: row.optional_double(),
+            longitude: row.optional_double(),
+            altitude: row.optional_double(),
+            camera_make: row.optional_text(),
+            camera_model: row.optional_text(),
+            lens_model: row.optional_text(),
+            focal_length: row.optional_double(),
+            f_number: row.optional_double(),
+            exposure_time: row.optional_double(),
+            iso: row.optional_int(),
+            orientation: row.optional_int(),
+            flash: row.optional_bool(),
+            duration: row.optional_double(),
+            video_codec: row.optional_text(),
+            audio_codec: row.optional_text(),
+            bitrate: row.optional_long(),
+            frame_rate: row.optional_double(),
+            author: row.optional_text(),
+            title: row.optional_text(),
+            subject: row.optional_text(),
+            page_count: row.optional_int(),
+            is_hdr: row.optional_bool(),
+            audio_album: row.optional_text(),
+            audio_artist: row.optional_text(),
+            audio_title: row.optional_text(),
+            audio_track: row.optional_int(),
+        }
+    }
+
+    /// `FileMetadataInfo`.
+    pub fn show(&self) -> Message {
+        let mut message = Message::new();
+        message.optional_time(1, self.taken_at);
+        for (field, value) in [
+            (2, &self.creator_tool),
+            (6, &self.camera_make),
+            (7, &self.camera_model),
+            (8, &self.lens_model),
+            (16, &self.video_codec),
+            (17, &self.audio_codec),
+            (20, &self.author),
+            (21, &self.title),
+            (22, &self.subject),
+            (25, &self.audio_title),
+            (26, &self.audio_artist),
+            (27, &self.audio_album),
+        ] {
+            if let Some(value) = value {
+                message.present_text(field, value);
+            }
+        }
+        for (field, value) in [
+            (3, self.latitude),
+            (4, self.longitude),
+            (5, self.altitude),
+            (9, self.focal_length),
+            (10, self.f_number),
+            (11, self.exposure_time),
+            (15, self.duration),
+            (19, self.frame_rate),
+        ] {
+            if let Some(value) = value {
+                message.present_double(field, value);
+            }
+        }
+        for (field, value) in [(12, self.iso), (13, self.orientation), (23, self.page_count), (28, self.audio_track)] {
+            if let Some(value) = value {
+                message.present_int(field, value);
+            }
+        }
+        for (field, value) in [(14, self.flash), (24, self.is_hdr)] {
+            if let Some(value) = value {
+                message.present_bool(field, value);
+            }
+        }
+        if let Some(bitrate) = self.bitrate {
+            message.present_long(18, bitrate);
+        }
+        message
+    }
+}
+
+/// The metadata of those of the files that have any.
+#[unconfined]
+pub fn load(pg: &mut Connection, ids: &[Id]) -> Result<HashMap<Id, Metadata>, Failure> {
+    let sql = format!(r#"SELECT "FileId", {COLUMNS} FROM "FileMetadata" WHERE "FileId" = ANY ($1)"#);
+    let rows = pg.query(&sql, &[Parameter::Ids(ids)])?;
+    let mut all = HashMap::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let file = row.id();
+        all.insert(file, Metadata::read(&mut row));
+    }
+    Ok(all)
+}

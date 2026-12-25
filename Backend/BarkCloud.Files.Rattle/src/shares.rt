@@ -616,7 +616,7 @@ const NOT_TRASHED: &str = r#"(EXISTS (SELECT 1 FROM "CloudFileEntries" e
 
 /// Gives a user access to a file or to a folder. `None` if it was given before.
 #[unconfined]
-fn grant(pg: &mut Connection, table: Table, owner: i64, target: Id, recipient: i64) -> Result<Option<Id>, Failure> {
+pub fn grant(pg: &mut Connection, table: Table, owner: i64, target: Id, recipient: i64) -> Result<Option<Id>, Failure> {
     let id = id::new();
     let Table { name, target: column } = table;
     let added = pg
@@ -638,6 +638,7 @@ fn grant(pg: &mut Connection, table: Table, owner: i64, target: Id, recipient: i
 }
 
 const FILE_GRANTS: Table = Table { name: "FileGrants", target: "FileId" };
+pub const GRANTS_OF_PLAYLISTS: Table = Table { name: "MusicPlaylistGrants", target: "PlaylistId" };
 const FOLDER_GRANTS: Table = Table { name: "DirectoryGrants", target: "DirectoryId" };
 
 #[unconfined]

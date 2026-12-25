@@ -304,11 +304,11 @@ fn load(pg: &mut Connection, ids: &[Id], files: &[&File], detail: Detail) -> Res
 
 /// `UploadFileMapping.ToGrpc`.
 pub fn show(app: &App, file: &File, looks: &Looks) -> Message {
-    show_with(Some(app), file, looks)
+    show_with(Some(app), file, looks, None)
 }
 
-/// The same without addresses, if there is no `app`.
-pub fn show_with(app: Option<&App>, file: &File, looks: &Looks) -> Message {
+/// The same without addresses, if there is no `app`, or with a `link` in place of the file's own address.
+pub fn show_with(app: Option<&App>, file: &File, looks: &Looks, link: Option<&str>) -> Message {
     let address = |id: Id| match app {
         Some(app) => app.download_url(id),
         None => String::new(),
@@ -321,7 +321,10 @@ pub fn show_with(app: Option<&App>, file: &File, looks: &Looks) -> Message {
     message.text(5, file.etag());
     message.int(6, file.kind);
     message.text(7, file.name());
-    message.text(8, &address(file.id));
+    match link {
+        Some(link) => message.text(8, link),
+        None => message.text(8, &address(file.id)),
+    }
     if let Some(preview) = looks.smallest(file.id) {
         message.text(9, &address(preview.file));
     }

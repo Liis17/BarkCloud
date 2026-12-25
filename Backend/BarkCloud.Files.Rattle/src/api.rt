@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, cloud, dynamic, gallery, gate, shares};
+use crate::{albums, cloud, dynamic, gallery, gate, music, shares};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -127,6 +127,29 @@ fn find_dynamic(name: &str) -> Option<Handler> {
     })
 }
 
+fn find_music(name: &str) -> Option<Handler> {
+    Some(match name {
+        "ListTracks" => music::list_tracks,
+        "GetTrackDownloadUrl" => music::get_track_download_url,
+        "CreatePlaylist" => music::create_playlist,
+        "UpdatePlaylist" => music::update_playlist,
+        "DeletePlaylist" => music::delete_playlist,
+        "ListPlaylists" => music::list_playlists,
+        "ListPlaylistTracks" => music::list_playlist_tracks,
+        "AddPlaylistTracks" => music::add_playlist_tracks,
+        "RemovePlaylistTracks" => music::remove_playlist_tracks,
+        "ReorderPlaylistTracks" => music::reorder_playlist_tracks,
+        "CreatePlaylistShare" => music::create_playlist_share,
+        "ListMyPlaylistShares" => music::list_my_playlist_shares,
+        "RevokePlaylistShare" => music::revoke_playlist_share,
+        "SharePlaylistWithUser" => music::share_playlist_with_user,
+        "RevokePlaylistUserShare" => music::revoke_playlist_user_share,
+        "ListMyOutgoingPlaylistShares" => music::list_my_outgoing_playlist_shares,
+        "ListSharedPlaylistsWithMe" => music::list_shared_playlists_with_me,
+        _ => return None,
+    })
+}
+
 fn find_server(name: &str) -> Option<Method> {
     let (permission, run): (&'static str, Handler) = match name {
         "BeginStorageCutover" => (STORAGE_ADMIN, gate::begin),
@@ -137,6 +160,7 @@ fn find_server(name: &str) -> Option<Method> {
         "ResolveShare" => (READ, shares::resolve_share),
         "ResolveFolderShare" => (READ, shares::resolve_folder_share),
         "ResolveAlbumShare" => (READ, shares::resolve_album_share),
+        "ResolveMusicPlaylistShare" => (READ, music::resolve_playlist_share),
         _ => return None,
     };
     Some(Method { policy: Policy::Service(permission), run })
@@ -148,6 +172,7 @@ pub fn find(path: &str) -> Option<Method> {
         ("CloudApi", _) => find_cloud(name)?,
         ("FilesServerApi", _) => return find_server(name),
         ("AlbumApi", _) => find_album(name)?,
+        ("MusicApi", _) => find_music(name)?,
         ("DynamicFolderApi", _) => find_dynamic(name)?,
         ("DirectorySizeApi", "GetSubdirectorySizes") => cloud::get_subdirectory_sizes,
         _ => return None,
