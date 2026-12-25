@@ -2,6 +2,7 @@ package com.barkfluff.BarkCloud.data.offline
 
 import com.barkfluff.BarkCloud.data.cache.CacheScope
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
+import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChange
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -165,6 +166,18 @@ class OfflineLibrary(
         remove(roots(scope).filter { it.kind == kind && it.targetId in ids }.map { it.id })
     }
 
+    /** Сервер подтвердил удаление в этом приложении: удалённое исчезает с устройства сразу, без обращений к сети. */
+    internal suspend fun cloudDeleted(change: CloudLibraryChange) = commit {
+        when (change) {
+            CloudLibraryChange.Changed -> return@commit
+            is CloudLibraryChange.FileDeleted -> dao.removeDeletedFiles(listOf(change.fileId), newId())
+            is CloudLibraryChange.EntryDeleted ->
+                dao.removeDeletedFiles(change.fileId?.let(::listOf) ?: dao.fileIdsOfEntry(change.entryId), newId())
+            is CloudLibraryChange.DirectoryDeleted -> dao.removeDeletedDirectory(change.directoryId, newId())
+        }
+        collectGarbageLocked()
+    }
+
     /** Выход из аккаунта: удаляет всё. Начатая работа не найдёт свой корень и ничего не запишет. */
     suspend fun clear() = commit {
         dao.deleteAllRoots()
@@ -198,9 +211,6 @@ class OfflineLibrary(
     /** Убирает файлы, которые не нужны ни одному корню. */
     internal suspend fun collectGarbage() = commit { collectGarbageLocked() }
 
-    /** Файл удалён из облака этим приложением: сверить его при ближайшем обновлении, не дожидаясь суток. */
-    internal suspend fun requireFileCheck(fileId: String) = commit { dao.requireFileCheck(fileId) }
-
     internal suspend fun roots(scope: CacheScope): List<OfflineRoot> = dao.roots(scope.serverKey, scope.accountId)
 
     internal suspend fun root(rootId: String): OfflineRoot? = dao.root(rootId)
@@ -227,7 +237,7 @@ class OfflineLibrary(
     }
 
     internal suspend fun markChecked(root: OfflineRoot) = commit {
-        if (currentScope() == root.scope) dao.setChecked(root.id, nowMillis())
+        if (currentScope() == root.scope) dao.setChecked(root.id, root.revision, nowMillis())
     }
 
     /** Источник удалён из облака. */

@@ -252,13 +252,29 @@ internal class FakeOfflineDao(val files: MemoryFileIndex = MemoryFileIndex()) : 
             it.copy(state = state, manual = manual, syncedAtMillis = syncedAtMillis ?: it.syncedAtMillis)
         }
 
-    override suspend fun setChecked(rootId: String, checkedAtMillis: Long) {
-        change({ it.id == rootId }) { it.copy(checkedAtMillis = checkedAtMillis) }
+    override suspend fun setChecked(rootId: String, revision: String, checkedAtMillis: Long) {
+        change({ it.id == rootId && it.revision == revision }) { it.copy(checkedAtMillis = checkedAtMillis) }
     }
 
-    override suspend fun requireFileCheck(fileId: String) {
-        change({ it.kind == OfflineRootKind.FILE && it.targetId == fileId }) { it.copy(checkedAtMillis = 0) }
+    override suspend fun requireFileChecks() {
+        change({ it.kind == OfflineRootKind.FILE }) { it.copy(checkedAtMillis = 0) }
     }
+
+    override suspend fun changeRevisions(revision: String) {
+        change({ true }) { it.copy(revision = revision) }
+    }
+
+    override suspend fun allDirectories() = state.value.directories
+    override suspend fun fileIdsOfEntry(entryId: String) =
+        state.value.files.filter { it.entryId == entryId }.map { it.fileId }.distinct()
+    override suspend fun fileIdsInDirectory(directoryId: String) =
+        state.value.files.filter { it.directoryId == directoryId }.map { it.fileId }.distinct()
+    override suspend fun deleteTarget(kind: OfflineRootKind, targetId: String) =
+        deleteRoots { it.kind == kind && it.targetId == targetId }
+    override suspend fun deleteFileEverywhere(fileId: String) =
+        state.update { s -> s.copy(files = s.files.filterNot { it.fileId == fileId }) }
+    override suspend fun deleteDirectoryEverywhere(directoryId: String) =
+        state.update { s -> s.copy(directories = s.directories.filterNot { it.directoryId == directoryId }) }
 
     override suspend fun pausePending(serverKey: String, accountId: String) {
         change({ it.of(serverKey, accountId) && it.state == OfflineRootState.PENDING }) { it.copy(state = OfflineRootState.PAUSED) }

@@ -235,6 +235,7 @@ class CloudRepository(
                 DeleteDirectoryRequest.newBuilder().setDirectoryId(directoryId).build()
             )
         }
+        CloudLibraryChanges.publish(CloudLibraryChange.DirectoryDeleted(directoryId))
     }
 
     // MARK: Записи о файлах
@@ -286,6 +287,7 @@ class CloudRepository(
                 DeleteFileEntryRequest.newBuilder().setEntryId(entryId).build()
             )
         }
+        CloudLibraryChanges.publish(CloudLibraryChange.EntryDeleted(entryId, fileId))
     }
 
     // MARK: Корзина

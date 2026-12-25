@@ -68,7 +68,7 @@ class OfflineSynchronizer(
                         PassResult.DONE -> return false
                         PassResult.RETRY -> return true
                         // Корень запросили заново, удалили или сменился аккаунт: решает перечитанная запись.
-                        PassResult.STALE -> Unit
+                        PassResult.STALE -> library.collectGarbage()
                     }
                 }
             } finally {

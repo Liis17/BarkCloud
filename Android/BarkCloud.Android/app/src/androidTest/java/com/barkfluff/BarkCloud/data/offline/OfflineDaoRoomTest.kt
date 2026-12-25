@@ -117,7 +117,35 @@ class OfflineDaoRoomTest {
         assertEquals(0, dao.finishRoot("one", "revision-one", OfflineRootState.READY, false, null))
         assertEquals(5L, dao.root("one")?.syncedAtMillis)
 
-        dao.requireFileCheck("target-file")
+        dao.setChecked("file", "stale", 7)
+        assertEquals(1L, dao.root("file")?.checkedAtMillis)
+        dao.requireFileChecks()
         assertEquals(0L, dao.root("file")?.checkedAtMillis)
+    }
+
+    @Test
+    fun deletedFolderTakesItsSubtreeAndFilesEverywhere() = runBlocking {
+        fun directory(id: String, parentId: String) = OfflineDirectory("tree", id, parentId, id, "", "")
+        dao.insert(
+            root("tree", kind = OfflineRootKind.DIRECTORY),
+            OfflineContent(
+                listOf(directory("sub", "target-tree"), directory("deep", "sub")),
+                listOf(
+                    file("tree", "top").copy(directoryId = "target-tree"),
+                    file("tree", "nested").copy(entryId = "entry", directoryId = "deep"),
+                ),
+            ),
+        )
+        dao.insert(root("album"), content("album", "nested", "other"))
+        dao.insert(root("nested", kind = OfflineRootKind.FILE).copy(targetId = "nested"), content("nested", "nested"))
+        assertEquals(listOf("nested"), dao.fileIdsOfEntry("entry"))
+
+        dao.removeDeletedDirectory("sub", "next")
+
+        assertEquals(setOf("tree", "album"), dao.roots("server", "a").map { it.id }.toSet())
+        assertEquals(setOf("next"), dao.roots("server", "a").map { it.revision }.toSet())
+        assertTrue(dao.allDirectories().isEmpty())
+        assertEquals(listOf("top"), dao.files("tree").map { it.fileId })
+        assertEquals(listOf("other"), dao.files("album").map { it.fileId })
     }
 }

@@ -397,7 +397,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         }
         appScope.launch {
             CloudLibraryChanges.events
-                .onEach { if (it is CloudLibraryChange.FileDeleted) offlineLibrary.requireFileCheck(it.fileId) }
+                .onEach(offlineLibrary::cloudDeleted)
                 .collectLatest {
                     // Пачка загрузок или удалений даёт одно обновление.
                     delay(OFFLINE_CHANGES_DEBOUNCE_MILLIS)

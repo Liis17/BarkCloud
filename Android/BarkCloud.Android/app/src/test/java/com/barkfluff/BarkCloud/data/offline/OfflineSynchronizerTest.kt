@@ -472,7 +472,7 @@ class OfflineSynchronizerTest {
         h.sync()
         assertEquals(2, h.remote.calls.size)
 
-        h.library.requireFileCheck("a")
+        h.now += 24 * 60 * 60 * 1000L
         h.sync()
         assertEquals(4, h.remote.calls.size)
     }

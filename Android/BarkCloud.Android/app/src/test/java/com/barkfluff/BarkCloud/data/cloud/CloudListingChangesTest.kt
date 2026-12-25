@@ -20,8 +20,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import okio.Path.Companion.toOkioPath
 import org.junit.After
@@ -38,6 +41,7 @@ import java.io.File
  * Таблица сбросов: какие сохранённые страницы остаются без сети после каждой операции в облаке.
  * В каждом списке файлов лежат f1 (запись e1) и f2 (запись e2).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class CloudListingChangesTest {
     @get:Rule val temp = TemporaryFolder()
 
@@ -403,5 +407,32 @@ class CloudListingChangesTest {
         online = false
         assertEquals(1_000_000L, cloud.listTrash().savedAtMillis)
         assertNotNull(cloud.listTrash().items.single())
+    }
+
+    @Test fun `every confirmed deletion is announced and a failed one is not`() = runTest {
+        restart()
+        val events = mutableListOf<CloudLibraryChange>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { CloudLibraryChanges.events.toList(events) }
+
+        cloud.deleteUserMedia("f1")
+        cloud.deleteFileEntry("e1", "f1")
+        cloud.deleteDirectory("a")
+        val confirmed = listOf(
+            CloudLibraryChange.FileDeleted("f1"),
+            CloudLibraryChange.EntryDeleted("e1", "f1"),
+            CloudLibraryChange.DirectoryDeleted("a"),
+        )
+        assertEquals(confirmed, events)
+
+        val error = Status.UNAVAILABLE.asException()
+        coEvery { cloudStub.deleteUserMedia(any(), any()) } throws error
+        coEvery { cloudStub.deleteFileEntry(any(), any()) } throws error
+        coEvery { cloudStub.deleteDirectory(any(), any()) } throws error
+        listOf<suspend () -> Unit>(
+            { cloud.deleteUserMedia("f2") },
+            { cloud.deleteFileEntry("e2", "f2") },
+            { cloud.deleteDirectory("b") },
+        ).forEach { delete -> assertTrue(runCatching { delete() }.isFailure) }
+        assertEquals(confirmed, events)
     }
 }
