@@ -554,7 +554,13 @@ pub fn release_derived(pg: &mut Connection, originals: &[Id], owner: i64) -> Res
             &[Parameter::Ids(originals)],
         )?
         .all_ids();
-    let live = lock_live(pg, &derived)?;
+    release(pg, &derived, originals, owner)
+}
+
+/// Takes files that were made of `originals` from the owner, unless one of their other files needs them.
+#[unconfined]
+pub fn release(pg: &mut Connection, derived: &[Id], originals: &[Id], owner: i64) -> Result<(), Failure> {
+    let live = lock_live(pg, derived)?;
     if live.is_empty() {
         return Ok(());
     }

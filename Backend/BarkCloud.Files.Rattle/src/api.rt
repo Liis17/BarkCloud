@@ -3,10 +3,11 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, archive, blobs, cloud, dynamic, gallery, gate, music, search, shares, stats, uploads};
+use crate::{albums, archive, blobs, cloud, covers, dynamic, gallery, gate, music, search, shares, stats, uploads};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
+const WRITE: &str = "files-server.write";
 const STORAGE_ADMIN: &str = "files-server.storage-admin";
 
 #[derive(Clone, Copy)]
@@ -111,6 +112,7 @@ fn find_cloud(name: &str) -> Option<Handler> {
         "ListMyOutgoingSharesAll" => shares::list_my_outgoing_shares_all,
         "ListSharedWithMe" => shares::list_shared_with_me,
         "GetSharedFileDownloadUrl" => shares::get_shared_file_download_url,
+        "SetVideoThumbnail" => covers::set_video_thumbnail,
         "ShareFolderWithUser" => shares::share_folder_with_user,
         "RevokeFolderUserShare" => shares::revoke_folder_user_share,
         "ListMyOutgoingFolderShares" => shares::list_my_outgoing_folder_shares,
@@ -189,6 +191,7 @@ fn find_server(name: &str) -> Option<Method> {
         "MarkStorageCutoverApplying" => (STORAGE_ADMIN, gate::mark_applying),
         "CancelStorageCutover" => (STORAGE_ADMIN, gate::cancel),
         "GetStorageCutovers" => (STORAGE_ADMIN, gate::list),
+        "UploadAvatarServer" => (WRITE, covers::upload_avatar),
         "GetFileData" => (READ, blobs::get_file_data),
         "ResolveShare" => (READ, shares::resolve_share),
         "ResolveFolderShare" => (READ, shares::resolve_folder_share),

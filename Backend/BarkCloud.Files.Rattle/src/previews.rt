@@ -3,14 +3,16 @@
 use crate::app::App;
 use crate::clock;
 use crate::crypto;
-use crate::failure::Failure;
+use crate::exif;
+use crate::failure::{self, Failure};
 use crate::files::{self, File};
 use crate::gate;
 use crate::id::{self, Id};
+use crate::jpeg;
 use crate::kinds;
 use crate::log;
 use crate::pg::{Connection, Parameter};
-use crate::picture;
+use crate::picture::{self, Colors};
 
 const SOURCE: &str = "PreviewPersistenceService";
 const JPEG: &str = "image/jpeg";
@@ -161,6 +163,13 @@ pub fn refresh_colors(app: &App, original: &File, made: Option<&[Made<'_>]>) {
     }
 }
 
+fn sample_colors(jpeg: &[u8], is_square: bool) -> Result<Colors, Failure> {
+    match jpeg::read(jpeg) {
+        Some(picture) => Ok(picture::sample_colors(&picture, exif::orientation(&picture.extras.exif), is_square)),
+        None => failure::other("Превью не удалось декодировать."),
+    }
+}
+
 /// `FilePlaceholderService`: takes the colors of a file from its smallest preview, which is among those `made`
 /// or else in S3. Gives whether they were stored.
 #[unconfined]
@@ -196,12 +205,12 @@ pub fn keep_colors(
     };
     let colors = match made {
         Some(made) => match made.iter().find(|(file, _)| *file == preview) {
-            Some((_, jpeg)) => picture::sample_colors(app, jpeg, is_photo)?,
+            Some((_, jpeg)) => sample_colors(jpeg, is_photo)?,
             None => return Ok(false),
         },
         None => {
             let profile = app.storage.read_profile(Some(&profile), kinds::CLOUD_FILE, kinds::PHOTO)?;
-            picture::sample_colors(app, &app.storage.get_all(&profile, &id::show(preview))?, is_photo)?
+            sample_colors(&app.storage.get_all(&profile, &id::show(preview))?, is_photo)?
         }
     };
     let names: Vec<&str> = colors.names.iter().map(|name| name.as_str()).collect();

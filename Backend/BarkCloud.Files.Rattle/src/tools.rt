@@ -1,0 +1,85 @@
+//! Programs that we need: ffmpeg, ffprobe and rsvg-convert.
+//!
+//! We can't start them, so `tools.sh` does it for us. We tell it what to run through a named pipe, and it tells us
+//! how it went through another one.
+
+use crate::app::App;
+use crate::failure::{self, Failure};
+use crate::id;
+use crate::text;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::linux;
+
+const FIFO: u32 = 0o010_600;
+const WRITE_WITHOUT_WAITING: u32 = 1 | 0o4000;
+
+#[derive(Clone, Copy)]
+pub enum Tool<'a> {
+    /// Describes a video or a sound in JSON.
+    Probe,
+    /// Turns a picture into a PNG.
+    Picture,
+    /// Turns a HEIC picture into a JPEG.
+    Heic,
+    /// Takes a picture out of a video, at this second.
+    Frame(&'a str),
+    /// Takes the cover out of a sound.
+    Cover,
+    Svg,
+}
+
+#[derive(Drop)]
+struct Pipe {
+    path: String,
+}
+
+struct Reply {
+    pipe: Pipe,
+}
+
+impl Drop for Reply {
+    #[unconfined]
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.pipe.path.as_str());
+    }
+}
+
+/// Runs a program, and gives whether it went well.
+#[unconfined]
+pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<bool, Failure> {
+    let configured = app.config.text("Tools:Folder");
+    let folder = if text::is_blank(&configured) { "/tmp/barkcloud-tools" } else { configured.as_str() };
+    let requests = format!("{folder}/requests");
+    // Without a reader, this fails at once.
+    let probe = linux::open(format!("{requests}\0").as_bytes(), WRITE_WITHOUT_WAITING, 0);
+    let Ok(probe) = u32::try_from(probe) else {
+        return failure::other(&format!("The tools don't listen to {requests}. Is tools.sh running?"));
+    };
+    // SAFETY: Nothing else uses this file.
+    unsafe { linux::close(probe) };
+
+    let path = format!("{folder}/{}", id::show_plain(id::new()));
+    if linux::mknod(format!("{path}\0").as_bytes(), FIFO, 0) < 0 {
+        return failure::other(&format!("Could not make a pipe in {folder}"));
+    }
+    let reply = Reply { pipe: Pipe { path } };
+    let (name, position) = match tool {
+        Tool::Probe => ("probe", ""),
+        Tool::Picture => ("picture", ""),
+        Tool::Heic => ("heic", ""),
+        Tool::Frame(position) => ("frame", position),
+        Tool::Cover => ("cover", ""),
+        Tool::Svg => ("svg", ""),
+    };
+    let line = format!("{}\t{name}\t{input}\t{output}\t{position}\n", reply.pipe.path);
+    let mut answer = String::new();
+    let mut exchange = || {
+        File::options().write(true).open(requests.as_str())?.write_all(line.as_bytes())?;
+        File::open(reply.pipe.path.as_str())?.read_to_string(&mut answer)
+    };
+    if let Err(error) = exchange() {
+        return failure::other(&format!("Could not run {name}: {error}"));
+    }
+    Ok(answer.trim() == "0")
+}

@@ -75,6 +75,10 @@ impl Metadata {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.show().as_bytes().is_empty()
+    }
+
     fn read(row: &mut Row<'_>) -> Metadata {
         Metadata {
             taken_at: row.optional_long(),

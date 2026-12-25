@@ -1,11 +1,36 @@
 //! Looks into pictures, videos, sounds and documents.
 
 use crate::app::App;
-use crate::failure::Failure;
+use crate::documents::{self, filled};
+use crate::dynamic;
+use crate::exif;
+use crate::failure::{self, Failure};
+use crate::jpeg;
+use crate::jpeg_writer;
+use crate::json::Json;
 use crate::kinds;
+use crate::log;
 use crate::metadata::Metadata;
+use crate::pdf;
+use crate::picture::{self, Picture};
+use crate::png;
 use crate::previews::Shot;
+use crate::temporary::Temporary;
 use crate::text;
+use crate::tools::{self, Tool};
+use crate::xml::{self, Event};
+use std::fs;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const WIDTHS: [usize; 3] = [1024, 512, 128];
+const COVER_WIDTHS: [usize; 2] = [512, 128];
+const PREVIEW_QUALITY: i32 = 75;
+const VIEW_QUALITY: i32 = 90;
+/// `SvgRasterizer.MaximumInputBytes`.
+const MAX_SVG: usize = 2 * 1024 * 1024;
 
 /// What a file turned out to be.
 #[derive(Drop)]
@@ -67,6 +92,362 @@ pub fn interest_of(content_type: &str, is_svg: bool, is_cloud: bool) -> Option<I
     }
 }
 
+/// Reads a picture of any format that ImageSharp knows. Those that are rare are first turned into a PNG by ffmpeg.
+#[unconfined]
+pub fn read_picture(app: &App, file: &[u8]) -> Option<Picture> {
+    if file.starts_with(&[0xff, 0xd8]) {
+        return jpeg::read(file);
+    }
+    if file.starts_with(b"\x89PNG") {
+        return png::read(file);
+    }
+    let is_known = match file.get(..4)? {
+        b"GIF8" | [b'B', b'M', ..] | [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | b"qoif" => true,
+        [b'P', b'1'..=b'6', byte, _] => byte.is_ascii_whitespace(),
+        b"RIFF" => file.get(8..12)? == b"WEBP",
+        _ => false,
+    };
+    if !is_known {
+        return None;
+    }
+    let input = Temporary::new(app, "picture", "tmp").ok()?;
+    input.create().ok()?.write_all(file).ok()?;
+    png::read(&convert(app, Tool::Picture, input.path(), "png").ok()?)
+}
+
+/// Runs a tool on a file, and gives what it has written.
+#[unconfined]
+fn convert(app: &App, tool: Tool<'_>, path: &str, extension: &str) -> Result<Vec<u8>, Failure> {
+    let output = Temporary::new(app, "tool", extension)?;
+    if !tools::run(app, tool, path, output.path())? {
+        return failure::other("The tool failed.");
+    }
+    read_file(output.path())
+}
+
+#[unconfined]
+fn read_file(path: &str) -> Result<Vec<u8>, Failure> {
+    match fs::read(path) {
+        Ok(content) => Ok(content),
+        Err(error) => failure::other(&format!("Could not read {path}: {error}")),
+    }
+}
+
+fn side(size: usize) -> i32 {
+    i32::try_from(size).unwrap_or(0)
+}
+
+fn shoot(picture: &Picture, target_width: i32, quality: i32) -> Shot {
+    Shot {
+        target_width,
+        width: side(picture.width),
+        height: side(picture.height),
+        jpeg: jpeg_writer::write(picture, quality),
+    }
+}
+
+/// Smaller pictures of a picture, unless it is that small itself.
+fn shrink(picture: &Picture) -> Vec<Shot> {
+    let mut shots = Vec::new();
+    for width in WIDTHS {
+        if picture.width > width {
+            let (new_width, new_height) = picture::size_within(picture.width, picture.height, width, 0);
+            shots.push(shoot(&picture.resize(new_width, new_height), side(width), PREVIEW_QUALITY));
+        }
+    }
+    shots
+}
+
+/// Pictures in 16:9 of a frame, whose edges are filled with a blurred one.
+pub fn frame(picture: Picture) -> Vec<Shot> {
+    let picture = picture.halve_colors();
+    let mut shots = Vec::new();
+    for width in WIDTHS {
+        let height = width * 9 / 16;
+        let mut canvas = picture.crop(width, height).blur((width as f64 / 64.0).max(3.0));
+        canvas.darken();
+        let (new_width, new_height) = picture::size_within(picture.width, picture.height, width, height);
+        canvas.put_in_middle(&picture.resize(new_width, new_height));
+        shots.push(shoot(&canvas, side(width), PREVIEW_QUALITY));
+    }
+    shots
+}
+
+/// Takes only one drawing at a time. If `may_wait` isn't set, it soon gives up.
+#[unconfined]
+fn read_svg(app: &App, path: &str, name: &str, may_wait: bool) -> Result<Option<Picture>, Failure> {
+    static IS_BUSY: AtomicBool = AtomicBool::new(false);
+    let input = read_file(path)?;
+    let is_plain = !text::equals_ignoring_case(kinds::extension(name), ".svgz") && !input.starts_with(&[0x1f, 0x8b]);
+    if input.len() > MAX_SVG || !is_plain || !is_safe_svg(&input) {
+        return Ok(None);
+    }
+    let mut waited = 0u32;
+    while IS_BUSY.swap(true, Ordering::AcqRel) {
+        if waited >= 25 && !may_wait {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited = waited.saturating_add(1);
+    }
+    let drawn = convert(app, Tool::Svg, path, "png");
+    IS_BUSY.store(false, Ordering::Release);
+    match drawn {
+        Ok(drawn) => Ok(png::read(&drawn).filter(|picture| picture.width <= 2500 && picture.height <= 2500)),
+        Err(failure) => {
+            let why = failure.message();
+            log::warning("SvgRasterizer", &format!("Не удалось растрировать SVG {name}; файл сохранится без превью. {why}"));
+            Ok(None)
+        }
+    }
+}
+
+/// Whether nothing in a drawing refers to other files in a way that its reader would follow.
+fn is_safe_svg(input: &[u8]) -> bool {
+    let check = || {
+        let text = xml::decode(input)?;
+        let mut reader = xml::Reader::new(&text);
+        let mut has_root = false;
+        loop {
+            match reader.next()? {
+                Event::Start { namespace, name, attributes } => {
+                    if namespace.starts_with("http://www.w3.org/") && namespace.ends_with("/XInclude") {
+                        return None;
+                    }
+                    let is_svg = text::equals_ignoring_case(&name, "svg")
+                        && matches!(namespace.as_str(), "" | "http://www.w3.org/2000/svg");
+                    if !has_root && !is_svg {
+                        return None;
+                    }
+                    has_root = true;
+                    if attributes.iter().any(|given| given.name.as_str() == "base" && given.namespace.as_str() == xml::XML) {
+                        return None;
+                    }
+                }
+                Event::Done => return Some(()),
+                _ => {}
+            }
+        }
+    };
+    check().is_some()
+}
+
+/// What ffprobe tells about a file.
+#[derive(Drop)]
+struct Probe {
+    video: Option<Json>,
+    audio: Option<Json>,
+    duration: f64,
+    bitrate: Option<i64>,
+    tags: Vec<(String, String)>,
+}
+
+impl Probe {
+    fn tag(&self, name: &str) -> Option<String> {
+        let (_, value) = self.tags.iter().find(|(known, _)| text::equals_ignoring_case(known, name))?;
+        if text::is_blank(value) { None } else { Some(value.clone()) }
+    }
+
+    fn codec(stream: &Option<Json>) -> Option<String> {
+        stream.as_ref().and_then(|stream| filled(stream.get("codec_name").text()))
+    }
+
+    fn metadata(&self) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.duration = Some(self.duration).filter(|duration| *duration > 0.0);
+        metadata.audio_codec = Probe::codec(&self.audio);
+        metadata.bitrate = self.bitrate;
+        metadata
+    }
+}
+
+#[unconfined]
+fn probe(app: &App, path: &str) -> Result<Probe, Failure> {
+    let output = convert(app, Tool::Probe, path, "json")?;
+    let Some(answer) = std::str::from_utf8(&output).ok().and_then(|text| Json::parse(text)) else {
+        return failure::other("ffprobe gave no JSON.");
+    };
+    let seconds = |of: Option<&Json>| {
+        let seconds = of.and_then(|of| of.get("duration").text().parse::<f64>().ok()).unwrap_or(0.0);
+        // Match the whole milliseconds reported by FFMpegCore.
+        (seconds * 1000.0).floor() / 1000.0
+    };
+    let find = |kind: &str| {
+        let mut streams = answer.get("streams").items().iter();
+        streams.find(|stream| stream.get("codec_type").text() == kind).cloned()
+    };
+    let (video, audio) = (find("video"), find("audio"));
+    let format = answer.get("format");
+    let mut tags = Vec::new();
+    for (name, value) in format.get("tags").fields() {
+        if let Json::Text(value) = value {
+            tags.push((name.clone(), value.clone()));
+        }
+    }
+    let duration = seconds(Some(format)).max(seconds(video.as_ref())).max(seconds(audio.as_ref()));
+    let bitrate = text::parse_long(format.get("bit_rate").text()).filter(|rate| *rate > 0);
+    Ok(Probe { video, audio, duration, bitrate, tags })
+}
+
+/// `+59.9311+030.3609+010.000/`: the latitude, the longitude and maybe the altitude.
+fn read_place(value: &str) -> Option<(f64, f64, Option<f64>)> {
+    let mut rest = value.strip_suffix('/').unwrap_or(value);
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let unsigned = rest.strip_prefix(|c: char| c == '+' || c == '-')?;
+        let end = rest.len() - unsigned.len() + unsigned.find(|c: char| c == '+' || c == '-').unwrap_or(unsigned.len());
+        let (number, later) = rest.split_at_checked(end)?;
+        let digits = number.trim_start_matches('+').trim_start_matches('-');
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+        text::parse_digits(whole)?;
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(number.trim_start_matches('+').parse::<f64>().ok()?);
+        rest = later;
+    }
+    match parts.as_slice() {
+        [latitude, longitude] => Some((*latitude, *longitude, None)),
+        [latitude, longitude, altitude] => Some((*latitude, *longitude, Some(*altitude))),
+        _ => None,
+    }
+}
+
+/// `FileMetadataExtractor.ExtractFromVideo`.
+fn describe_video(probe: &Probe, video: &Json) -> Metadata {
+    let mut metadata = probe.metadata();
+    metadata.video_codec = filled(video.get("codec_name").text());
+    let rate = video.get("r_frame_rate").text();
+    if let Some((above, below)) = rate.split_once('/')
+        && let (Some(above), Some(below)) = (text::parse_long(above), text::parse_long(below))
+        && above > 0 && below > 0
+    {
+        metadata.frame_rate = Some(above as f64 / below as f64);
+    }
+    metadata.is_hdr = Some(matches!(video.get("color_transfer").text(), "smpte2084" | "arib-std-b67"));
+    let date = probe.tag("com.apple.quicktime.creationdate").or(probe.tag("creation_time"));
+    metadata.taken_at = date.and_then(|date| dynamic::parse_date(&date));
+    let place = probe.tag("com.apple.quicktime.location.ISO6709").or(probe.tag("location")).or(probe.tag("location-eng"));
+    if let Some((latitude, longitude, altitude)) = place.and_then(|place| read_place(&place)) {
+        metadata.latitude = Some(latitude);
+        metadata.longitude = Some(longitude);
+        metadata.altitude = altitude;
+    }
+    metadata.camera_make = probe.tag("com.apple.quicktime.make");
+    metadata.camera_model = probe.tag("com.apple.quicktime.model");
+    metadata.creator_tool = probe.tag("com.apple.quicktime.software").or(probe.tag("encoder"));
+    metadata
+}
+
+/// `AudioMetadataExtractor.ExtractMetadata`.
+fn describe_sound(probe: &Probe) -> Metadata {
+    let mut metadata = probe.metadata();
+    let tag = |names: &[&str]| {
+        for name in names {
+            for (known, value) in &probe.tags {
+                if text::to_lower(known).as_str() == *name && let Some(value) = filled(value) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    };
+    metadata.audio_title = tag(&["title"]);
+    metadata.audio_artist = tag(&["artist", "album_artist", "albumartist"]);
+    metadata.audio_album = tag(&["album"]);
+    let track = tag(&["track", "tracknumber"]);
+    metadata.audio_track = track.and_then(|track| text::parse_int(track.split('/').next().unwrap_or("").trim()));
+    metadata
+}
+
+#[unconfined]
+fn look_at_video(app: &App, path: &str) -> Result<Look, Failure> {
+    let broken = || Err(Failure::Damaged("Заявленный видеоформат не удалось разобрать.".to_string()));
+    let Ok(probe) = probe(app, path) else { return broken() };
+    let Some(video) = &probe.video else { return broken() };
+    let size = |name: &str| video.get(name).int().filter(|size| *size > 0);
+    let (Some(width), Some(height)) = (size("width"), size("height")) else { return broken() };
+    if Probe::codec(&probe.video).is_none() {
+        return broken();
+    }
+    let mut look = Look::none();
+    look.width = Some(width);
+    look.height = Some(height);
+    look.metadata = Some(describe_video(&probe, video));
+    let position = if probe.duration > 0.0 && probe.duration <= 5.0 { probe.duration / 2.0 } else { 5.0 };
+    let picture = convert(app, Tool::Frame(&format!("{position:.3}")), path, "jpg");
+    match picture.map(|picture| jpeg::read(&picture)) {
+        Ok(Some(picture)) => look.shots = frame(picture),
+        _ => log::warning("UploadFile", &format!("Не удалось сгенерировать превью видео {path}")),
+    }
+    Ok(look)
+}
+
+#[unconfined]
+fn look_at_sound(app: &App, path: &str) -> Result<Look, Failure> {
+    let probe = match probe(app, path) {
+        Ok(probe) if Probe::codec(&probe.audio).is_some() => probe,
+        _ => return Err(Failure::Damaged("Заявленный аудиоформат не удалось разобрать.".to_string())),
+    };
+    let mut look = Look::none();
+    look.metadata = Some(describe_sound(&probe));
+    // Without a cover, there is nothing to take.
+    if probe.video.is_some()
+        && let Ok(cover) = convert(app, Tool::Cover, path, "jpg")
+        && let Some(cover) = jpeg::read(&cover)
+    {
+        for width in COVER_WIDTHS {
+            look.shots.push(shoot(&cover.crop(width, width), side(width), PREVIEW_QUALITY));
+        }
+    }
+    Ok(look)
+}
+
+/// `UploadFileCommandHandler`'s part for pictures.
+#[unconfined]
+fn look_at_picture(app: &App, path: &str, name: &str, interest: Interest, is_cloud: bool) -> Result<Look, Failure> {
+    let mut look = Look::none();
+    let mut converted = None;
+    let picture = match interest {
+        Interest::Svg => {
+            let Some(picture) = read_svg(app, path, name, false)? else { return Ok(look) };
+            picture
+        }
+        Interest::Heic => {
+            look.metadata = exif::find_in(&read_file(path)?).and_then(|exif| exif::read(exif));
+            let jpeg = convert(app, Tool::Heic, path, "jpg").ok();
+            let Some((jpeg, picture)) = jpeg.and_then(|jpeg| jpeg::read(&jpeg).map(|picture| (jpeg, picture))) else {
+                return Err(Failure::Damaged("Заявленный HEIC/HEIF-файл не удалось декодировать.".to_string()));
+            };
+            converted = Some(jpeg);
+            picture
+        }
+        _ => {
+            let file = read_file(path)?;
+            let Some(mut picture) = read_picture(app, &file) else {
+                return Err(Failure::Damaged("Заявленный формат изображения не удалось декодировать.".to_string()));
+            };
+            look.metadata = if picture.extras.exif.is_empty() {
+                exif::find_in(&file).and_then(|exif| exif::read(exif))
+            } else {
+                exif::read(&picture.extras.exif)
+            };
+            picture.extras.exif = exif::without_thumbnail(std::mem::take(&mut picture.extras.exif));
+            picture
+        }
+    };
+    look.width = Some(side(picture.width));
+    look.height = Some(side(picture.height));
+    if is_cloud {
+        look.shots = shrink(&picture);
+        look.view = Some(match converted {
+            Some(jpeg) => Shot { target_width: 0, width: side(picture.width), height: side(picture.height), jpeg },
+            None => shoot(&picture, 0, VIEW_QUALITY),
+        });
+    }
+    Ok(look)
+}
+
 #[unconfined]
 pub fn look(
     app: &App,
@@ -76,6 +457,19 @@ pub fn look(
     interest: Interest,
     is_cloud: bool,
 ) -> Result<Look, Failure> {
-    let _ = (app, path, name, content_type, interest, is_cloud);
-    Ok(Look::none())
+    match interest {
+        Interest::Video => look_at_video(app, path),
+        Interest::Sound => look_at_sound(app, path),
+        Interest::Pdf | Interest::Office => {
+            let file = read_file(path)?;
+            let is_pdf = interest == Interest::Pdf;
+            match if is_pdf { pdf::read(&file) } else { documents::read_office(&file, content_type) } {
+                Ok(metadata) => Ok(Look { metadata, ..Look::none() }),
+                Err(()) => {
+                    Err(Failure::Damaged("Заявленный формат документа не удалось разобрать.".to_string()))
+                }
+            }
+        }
+        _ => look_at_picture(app, path, name, interest, is_cloud),
+    }
 }

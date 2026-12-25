@@ -1,0 +1,362 @@
+//! Writing JPEG pictures.
+
+use crate::jpeg::{ZIGZAG, turn};
+use crate::picture::{Picture, Plane};
+use std::simd::prelude::*;
+
+/// The tables that the standard suggests for quality 50, row by row.
+const LIGHT: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87,
+    80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92,
+    95, 98, 112, 100, 103, 99,
+];
+const COLOR: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99,
+];
+
+/// The codes that the standard suggests: how many have each length, and their symbols.
+const LIGHT_COUNTS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const COLOR_COUNTS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+const STEPS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const LIGHT_DETAIL_COUNTS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d];
+const LIGHT_DETAILS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32,
+    0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
+    0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94,
+    0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8,
+    0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+];
+const COLOR_DETAIL_COUNTS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
+const COLOR_DETAILS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81,
+    0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44,
+    0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92,
+    0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6,
+    0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+];
+
+/// The most that a segment has room for.
+const SEGMENT: usize = 65533;
+
+/// Every symbol's code and above it its length.
+type Words = [u32; 256];
+
+fn words_of(counts: &[u8; 16], symbols: &[u8]) -> Words {
+    let mut words = [0u32; 256];
+    let mut code = 0u32;
+    let mut symbols = symbols.iter();
+    for (length, count) in (1u32..).zip(counts.iter()) {
+        for _ in 0..*count {
+            if let Some(symbol) = symbols.next() && let Some(word) = words.get_mut(usize::from(*symbol)) {
+                *word = length << 16 | code;
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+    words
+}
+
+#[derive(Drop)]
+struct Bits {
+    output: Vec<u8>,
+    pending: u64,
+    count: u32,
+}
+
+impl Bits {
+    /// Up to 32 bits.
+    #[inline]
+    fn put(&mut self, value: u32, count: u32) {
+        self.pending = self.pending << count | u64::from(value);
+        self.count += count;
+        if self.count >= 32 {
+            self.count -= 32;
+            let word = (self.pending >> self.count) as u32;
+            if (!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
+                self.output.extend_from_slice(&word.to_be_bytes());
+            } else {
+                for byte in word.to_be_bytes() {
+                    self.put_byte(byte);
+                }
+            }
+        }
+    }
+
+    fn put_byte(&mut self, byte: u8) {
+        self.output.push(byte);
+        if byte == 255 {
+            self.output.push(0);
+        }
+    }
+
+    fn finish(&mut self) {
+        // The last byte is filled up with ones.
+        let filling = self.count.wrapping_neg() & 7;
+        self.pending = self.pending << filling | ((1u64 << filling) - 1);
+        self.count += filling;
+        while self.count > 0 {
+            self.count -= 8;
+            let byte = (self.pending >> self.count) as u8;
+            self.put_byte(byte);
+        }
+    }
+}
+
+/// One pass of the transform over eight columns at once. The first pass keeps two bits more, which the second drops.
+#[inline]
+fn transform(rows: [i32x8; 8], is_first: bool) -> [i32x8; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let by = |vector: i32x8, factor: i32| vector * i32x8::splat(factor);
+    let (a0, a1, a2, a3) = (r0 + r7, r1 + r6, r2 + r5, r3 + r4);
+    let (b0, b1, b2, b3) = (r0 - r7, r1 - r6, r2 - r5, r3 - r4);
+    let (sum, high) = (a0 + a3, a0 - a3);
+    let (other, low) = (a1 + a2, a1 - a2);
+    let (c0, c4) = if is_first {
+        ((sum + other) << 2, (sum - other) << 2)
+    } else {
+        ((sum + other + i32x8::splat(2)) >> 2, (sum - other + i32x8::splat(2)) >> 2)
+    };
+    let shift = if is_first { 11i32 } else { 15 };
+    let round = i32x8::splat(1 << (shift - 1));
+    let z1 = by(high + low, 4433) + round;
+    let (c2, c6) = ((z1 + by(high, 6270)) >> shift, (z1 - by(low, 15137)) >> shift);
+
+    let (z1, z2, z3, z4) = (b3 + b0, b2 + b1, b3 + b1, b2 + b0);
+    let z5 = by(z3 + z4, 9633) + round;
+    let (z1, z2) = (by(z1, 7373), by(z2, 20995));
+    let (z3, z4) = (z5 - by(z3, 16069), z5 - by(z4, 3196));
+    [
+        c0,
+        (by(b0, 12299) - z1 + z4) >> shift,
+        c2,
+        (by(b1, 25172) - z2 + z3) >> shift,
+        c4,
+        (by(b2, 16819) - z2 + z4) >> shift,
+        c6,
+        (by(b3, 2446) - z1 + z3) >> shift,
+    ]
+}
+
+/// What each kind of plane is written with.
+#[derive(Drop)]
+struct Tables {
+    /// The divisors, column by column.
+    divisors: [u8; 64],
+    halves: [i32x8; 8],
+    factors: [i32x8; 8],
+    light: Words,
+    detail: Words,
+}
+
+impl Tables {
+    fn new(base: &[u8; 64], quality: i32, light: Words, detail: Words) -> Tables {
+        let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 };
+        let divisors = base.map(|value: u8| ((i32::from(value) * scale + 50) / 100).clamp(1, 255) as u8);
+        let (mut halves, mut factors) = ([i32x8::splat(0); 8], [i32x8::splat(0); 8]);
+        let rows = divisors.as_chunks::<8>().0;
+        for ((halves, factors), row) in halves.iter_mut().zip(factors.iter_mut()).zip(rows.iter()) {
+            // The coefficients are eight times too large.
+            *halves = i32x8::from_array(row.map(|divisor: u8| i32::from(divisor) * 4));
+            *factors = i32x8::from_array(row.map(|divisor: u8| {
+                let divisor = i32::from(divisor) * 8;
+                ((1i32 << 18) + divisor - 1) / divisor
+            }));
+        }
+        Tables { divisors, halves, factors, light, detail }
+    }
+}
+
+/// The eight rows of bytes of a block. Past the edges, the last bytes repeat.
+#[inline]
+fn load(plane: &Plane, x: usize, y: usize) -> [i16x8; 8] {
+    let mut rows = [i16x8::splat(0); 8];
+    for (index, row) in rows.iter_mut().enumerate() {
+        let bytes = plane.row((y + index).min(plane.height - 1));
+        let bytes = match bytes.get(x..x + 8).and_then(|bytes| bytes.first_chunk::<8>()) {
+            Some(bytes) => *bytes,
+            None => {
+                let last = bytes.last().copied().unwrap_or(0);
+                let mut filled = [last; 8];
+                for (place, byte) in filled.iter_mut().zip(bytes.get(x..).unwrap_or(&[]).iter()) {
+                    *place = *byte;
+                }
+                filled
+            }
+        };
+        *row = u8x8::from_array(bytes).cast::<i16>() - i16x8::splat(128);
+    }
+    rows
+}
+
+#[inline]
+fn put_number(bits: &mut Bits, words: &Words, zeros: u32, value: i32) {
+    let count = 32 - value.unsigned_abs().leading_zeros();
+    let word = words.get((zeros << 4 | count) as usize).copied().unwrap_or(0);
+    let low = (if value < 0 { value - 1 } else { value }) as u32 & ((1u32 << count) - 1);
+    bits.put((word & 0xffff) << count | low, (word >> 16) + count);
+}
+
+#[inline]
+fn put_block(bits: &mut Bits, tables: &Tables, rows: [i16x8; 8], last: &mut i32) {
+    let widen = |row: i16x8| row.cast::<i32>();
+    let rows = turn(transform(rows.map(widen), true).map(|row: i32x8| row.cast::<i16>()));
+    let mut rows = transform(rows.map(widen), false);
+    // It is turned on its side now, and so are the tables.
+    for (row, (half, factor)) in rows.iter_mut().zip(tables.halves.iter().zip(tables.factors.iter())) {
+        let sign = *row >> 31;
+        let size = (((*row ^ sign) - sign + *half) * *factor) >> 18;
+        *row = (size ^ sign) - sign;
+    }
+    let mut block = [0i16; 64];
+    for (places, row) in block.as_chunks_mut::<8>().0.iter_mut().zip(rows.iter()) {
+        *places = row.cast::<i16>().to_array();
+    }
+    let [corner, ..] = block;
+    put_number(bits, &tables.light, 0, i32::from(corner) - *last);
+    *last = i32::from(corner);
+
+    let mut present = i16x64::from_array(block).simd_ne(i16x64::splat(0)).to_bitmask() & !1;
+    let mut zeros = 0u32;
+    if present != 0 {
+        for index in ZIGZAG.iter().skip(1) {
+            let mask = 1u64 << *index;
+            if present & mask == 0 {
+                zeros += 1;
+                continue;
+            }
+            while zeros > 15 {
+                let word = tables.detail.get(0xf0).copied().unwrap_or(0);
+                bits.put(word & 0xffff, word >> 16);
+                zeros -= 16;
+            }
+            put_number(bits, &tables.detail, zeros, i32::from(block.get(usize::from(*index)).copied().unwrap_or(0)));
+            zeros = 0;
+            present &= !mask;
+            if present == 0 {
+                if *index == 63 {
+                    return;
+                }
+                break;
+            }
+        }
+    }
+    let word = tables.detail.first().copied().unwrap_or(0);
+    bits.put(word & 0xffff, word >> 16);
+}
+
+/// Swaps rows and columns of a table.
+fn turned(table: &[u8; 64]) -> [u8; 64] {
+    let mut turned = [0u8; 64];
+    for (index, place) in turned.iter_mut().enumerate() {
+        *place = table.get(index / 8 + index % 8 * 8).copied().unwrap_or(1);
+    }
+    turned
+}
+
+fn put_segment(output: &mut Vec<u8>, mark: u8, parts: &[&[u8]]) {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    output.push(255);
+    output.push(mark);
+    output.extend_from_slice(&((length + 2) as u16).to_be_bytes());
+    for part in parts {
+        output.extend_from_slice(part);
+    }
+}
+
+/// Writes a picture. Its planes stay as fine as they are.
+pub fn write(picture: &Picture, quality: i32) -> Vec<u8> {
+    // The blocks are turned on their side, so that is how the tables have to be.
+    let light = Tables::new(
+        &turned(&LIGHT),
+        quality,
+        words_of(&LIGHT_COUNTS, &STEPS),
+        words_of(&LIGHT_DETAIL_COUNTS, &LIGHT_DETAILS),
+    );
+    let color = Tables::new(
+        &turned(&COLOR),
+        quality,
+        words_of(&COLOR_COUNTS, &STEPS),
+        words_of(&COLOR_DETAIL_COUNTS, &COLOR_DETAILS),
+    );
+
+    let mut output = Vec::with_capacity(picture.width * picture.height / 8 + 1024);
+    output.extend_from_slice(&[255, 0xd8]);
+    put_segment(&mut output, 0xe0, &[b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"]);
+    let extras = &picture.extras;
+    if !extras.exif.is_empty() && extras.exif.len() + 6 <= SEGMENT {
+        put_segment(&mut output, 0xe1, &[b"Exif\0\0", &extras.exif]);
+    }
+    if !extras.xmp.is_empty() && extras.xmp.len() + 29 <= SEGMENT {
+        put_segment(&mut output, 0xe1, &[b"http://ns.adobe.com/xap/1.0/\0", &extras.xmp]);
+    }
+    let parts = extras.profile.len().div_ceil(SEGMENT - 14);
+    for (index, part) in extras.profile.chunks(SEGMENT - 14).enumerate() {
+        put_segment(&mut output, 0xe2, &[b"ICC_PROFILE\0", &[index as u8 + 1, parts as u8], part]);
+    }
+
+    let is_colorful = picture.planes.len() > 1;
+    let kinds: &[&Tables] = if is_colorful { &[&light, &color] } else { &[&light] };
+    for (index, tables) in kinds.iter().enumerate() {
+        let mut table = vec![index as u8];
+        for place in ZIGZAG {
+            table.push(tables.divisors.get(usize::from(place)).copied().unwrap_or(1));
+        }
+        put_segment(&mut output, 0xdb, &[&table]);
+    }
+    let mut frame = vec![8u8];
+    frame.extend_from_slice(&(picture.height as u16).to_be_bytes());
+    frame.extend_from_slice(&(picture.width as u16).to_be_bytes());
+    frame.push(picture.planes.len() as u8);
+    let mut scan = vec![picture.planes.len() as u8];
+    let mut finest = (1usize, 1usize);
+    for (index, plane) in picture.planes.iter().enumerate() {
+        let kind = u8::from(index > 0);
+        frame.extend_from_slice(&[index as u8 + 1, (plane.across << 4 | plane.down) as u8, kind]);
+        scan.extend_from_slice(&[index as u8 + 1, kind << 4 | kind]);
+        finest = (finest.0.max(plane.across), finest.1.max(plane.down));
+    }
+    put_segment(&mut output, 0xc0, &[&frame]);
+    put_segment(&mut output, 0xc4, &[&[0], &LIGHT_COUNTS, &STEPS]);
+    put_segment(&mut output, 0xc4, &[&[0x10], &LIGHT_DETAIL_COUNTS, &LIGHT_DETAILS]);
+    if is_colorful {
+        put_segment(&mut output, 0xc4, &[&[1], &COLOR_COUNTS, &STEPS]);
+        put_segment(&mut output, 0xc4, &[&[0x11], &COLOR_DETAIL_COUNTS, &COLOR_DETAILS]);
+    }
+    scan.extend_from_slice(&[0, 63, 0]);
+    put_segment(&mut output, 0xda, &[&scan]);
+
+    let mut bits = Bits { output, pending: 0, count: 0 };
+    let mut lasts = [0i32; 4];
+    // One plane alone always has units of one block.
+    let is_single = picture.planes.len() == 1;
+    let (units_across, units_down) = (picture.width.div_ceil(8 * finest.0), picture.height.div_ceil(8 * finest.1));
+    for unit_y in 0..units_down {
+        for unit_x in 0..units_across {
+            for (index, (plane, last)) in picture.planes.iter().zip(lasts.iter_mut()).enumerate() {
+                let tables = if index == 0 { &light } else { &color };
+                let (across, down) = if is_single { (1, 1) } else { (plane.across, plane.down) };
+                for y in 0..down {
+                    for x in 0..across {
+                        let rows = load(plane, (unit_x * across + x) * 8, (unit_y * down + y) * 8);
+                        put_block(&mut bits, tables, rows, last);
+                    }
+                }
+            }
+        }
+    }
+    bits.finish();
+    let mut output = bits.output;
+    output.extend_from_slice(&[255, 0xd9]);
+    output
+}

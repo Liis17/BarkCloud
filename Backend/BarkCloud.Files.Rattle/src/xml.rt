@@ -1,0 +1,245 @@
+//! Reading XML, strictly enough to tell what isn't well-formed. It knows no DTDs, and refuses those that have one.
+
+pub const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const MAX_DEPTH: usize = 256;
+
+#[derive(Drop)]
+pub struct Attribute {
+    pub namespace: String,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Drop)]
+pub enum Event {
+    Start { namespace: String, name: String, attributes: Vec<Attribute> },
+    End,
+    Text(String),
+    /// The document has ended.
+    Done,
+}
+
+#[derive(Drop)]
+struct Open<'a> {
+    name: &'a str,
+    /// The prefixes that it has introduced, with their namespaces.
+    prefixes: Vec<(String, String)>,
+}
+
+#[derive(Drop)]
+pub struct Reader<'a> {
+    rest: &'a str,
+    open: Vec<Open<'a>>,
+    /// The last element is empty, so that its end comes next.
+    is_ending: bool,
+    has_root: bool,
+}
+
+fn is_name(name: &str) -> bool {
+    let is_start = |c: char| c.is_alphabetic() || c == '_' || c == ':';
+    name.chars().next().is_some_and(is_start)
+        && name.chars().all(|c: char| is_start(c) || c.is_numeric() || matches!(c, '-' | '.' | '\u{b7}'))
+}
+
+fn is_allowed(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+}
+
+fn is_blank(text: &str) -> bool {
+    text.chars().all(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+/// Replaces the references to characters.
+fn read_text(text: &str) -> Option<String> {
+    if !text.chars().all(is_allowed) {
+        return None;
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        result.push_str(before);
+        let (name, later) = after.split_once(';')?;
+        let c = match name {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let number = name.strip_prefix("#")?;
+                let code = match number.strip_prefix("x") {
+                    Some(digits) => u32::from_str_radix(digits, 16).ok()?,
+                    None => number.parse::<u32>().ok()?,
+                };
+                char::from_u32(code).filter(|c| is_allowed(*c))?
+            }
+        };
+        result.push(c);
+        rest = later;
+    }
+    result.push_str(rest);
+    Some(result)
+}
+
+/// Text from bytes, in the encoding that they start with.
+pub fn decode(bytes: &[u8]) -> Option<String> {
+    let is_little = match bytes {
+        [0xff, 0xfe, ..] => true,
+        [0xfe, 0xff, ..] => false,
+        [0xef, 0xbb, 0xbf, rest @ ..] => return Some(std::str::from_utf8(rest).ok()?.to_string()),
+        _ => return Some(std::str::from_utf8(bytes).ok()?.to_string()),
+    };
+    let mut units = Vec::new();
+    for pair in bytes.get(2..)?.as_chunks::<2>().0 {
+        units.push(if is_little { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) });
+    }
+    String::from_utf16(&units).ok()
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(text: &'a str) -> Reader<'a> {
+        Reader { rest: text, open: Vec::new(), is_ending: false, has_root: false }
+    }
+
+    fn namespace_of(&self, prefix: &str) -> Option<String> {
+        if prefix == "xml" {
+            return Some(XML.to_string());
+        }
+        for open in self.open.iter().rev() {
+            for (known, namespace) in &open.prefixes {
+                if known.as_str() == prefix {
+                    return Some(namespace.clone());
+                }
+            }
+        }
+        if prefix.is_empty() { Some(String::new()) } else { None }
+    }
+
+    /// Passes over something that starts with `start` and ends with `end`, and gives what is in between.
+    fn within(&mut self, start: &str, end: &str) -> Option<&'a str> {
+        let (inside, later) = self.rest.strip_prefix(start)?.split_once(end)?;
+        self.rest = later;
+        Some(inside)
+    }
+
+    /// The next part, or `None` once something is wrong.
+    pub fn next(&mut self) -> Option<Event> {
+        if self.is_ending {
+            self.is_ending = false;
+            self.open.pop();
+            return Some(Event::End);
+        }
+        loop {
+            if self.rest.starts_with("<!--") {
+                self.within("<!--", "-->")?;
+            } else if self.rest.starts_with("<?") {
+                self.within("<?", "?>")?;
+            } else if self.rest.starts_with("<![CDATA[") && !self.open.is_empty() {
+                let text = self.within("<![CDATA[", "]]>")?;
+                return if text.chars().all(is_allowed) { Some(Event::Text(text.to_string())) } else { None };
+            } else if self.rest.starts_with("</") {
+                let name = self.within("</", ">")?.trim_end();
+                return if self.open.pop()?.name == name { Some(Event::End) } else { None };
+            } else if self.rest.starts_with("<") {
+                return self.read_element();
+            } else if self.rest.is_empty() {
+                return if self.open.is_empty() && self.has_root { Some(Event::Done) } else { None };
+            } else {
+                let end = self.rest.find('<').unwrap_or(self.rest.len());
+                let (text, later) = self.rest.split_at_checked(end)?;
+                self.rest = later;
+                if !self.open.is_empty() {
+                    return Some(Event::Text(read_text(text)?));
+                }
+                if !is_blank(text) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn read_element(&mut self) -> Option<Event> {
+        if self.open.is_empty() && self.has_root || self.open.len() >= MAX_DEPTH {
+            return None;
+        }
+        self.has_root = true;
+        let rest = self.rest.strip_prefix("<")?;
+        let end = rest.find(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>'))?;
+        let (name, mut rest) = rest.split_at_checked(end)?;
+        if !is_name(name) {
+            return None;
+        }
+        let mut given: Vec<(&'a str, String)> = Vec::new();
+        let mut prefixes = Vec::new();
+        loop {
+            let trimmed = rest.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+            if let Some(later) = trimmed.strip_prefix("/>") {
+                self.rest = later;
+                self.is_ending = true;
+                break;
+            }
+            if let Some(later) = trimmed.strip_prefix(">") {
+                self.rest = later;
+                break;
+            }
+            // Something has to be between two attributes.
+            if trimmed.len() == rest.len() {
+                return None;
+            }
+            let (key, after) = trimmed.split_once('=')?;
+            let key = key.trim_end();
+            let after = after.trim_start();
+            let quote = if after.starts_with("\"") { '"' } else { '\'' };
+            let (value, later) = after.strip_prefix(quote)?.split_once(quote)?;
+            if !is_name(key) || value.contains('<') || given.iter().any(|(known, _)| *known == key) {
+                return None;
+            }
+            rest = later;
+            let value = read_text(value)?;
+            if key == "xmlns" {
+                prefixes.push((String::new(), value));
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                prefixes.push((prefix.to_string(), value));
+            } else {
+                given.push((key, value));
+            }
+        }
+        self.open.push(Open { name, prefixes });
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        let namespace = self.namespace_of(prefix)?;
+        let mut attributes = Vec::new();
+        for (key, value) in given {
+            let (namespace, name) = match key.split_once(':') {
+                Some((prefix, name)) => (self.namespace_of(prefix)?, name),
+                None => (String::new(), key),
+            };
+            attributes.push(Attribute { namespace, name: name.to_string(), value });
+        }
+        Some(Event::Start { namespace, name: local.to_string(), attributes })
+    }
+}
+
+/// The texts of the elements right below the root, by their names without a prefix.
+pub fn read_values(bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    let text = decode(bytes)?;
+    let mut reader = Reader::new(&text);
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut depth = 0usize;
+    loop {
+        match reader.next()? {
+            Event::Start { name, .. } => {
+                depth += 1;
+                if depth == 2 {
+                    values.push((name.clone(), String::new()));
+                }
+            }
+            Event::End => depth -= 1,
+            Event::Text(text) => {
+                if depth == 2 && let Some((_, value)) = values.last_mut() {
+                    value.push_str(&text);
+                }
+            }
+            Event::Done => return Some(values),
+        }
+    }
+}

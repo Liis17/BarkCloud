@@ -1,0 +1,427 @@
+//! What a PDF says about itself.
+//!
+//! All objects are found by looking through the whole file, so that it doesn't matter whether its tables are right.
+//! What is encrypted stays unread.
+
+use crate::clock;
+use crate::documents::filled;
+use crate::inflate;
+use crate::metadata::Metadata;
+use crate::text;
+use std::collections::HashMap;
+
+const MAX_DEPTH: usize = 32;
+const MAX_STREAM: usize = 64 * 1024 * 1024;
+
+#[derive(Drop, Clone)]
+enum Value {
+    Number(i64),
+    Name(Vec<u8>),
+    Text(Vec<u8>),
+    Reference(i64),
+    List(Vec<Value>),
+    Dictionary(Vec<(Vec<u8>, Value)>),
+    /// Anything else.
+    Other,
+}
+
+#[derive(Drop)]
+struct Parser<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+fn is_space(byte: u8) -> bool {
+    matches!(byte, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_regular(byte: u8) -> bool {
+    !is_space(byte) && !matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.position).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.position += 1;
+        Some(byte)
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(byte) = self.peek() {
+            if byte == b'%' {
+                while !matches!(self.peek(), None | Some(b'\r') | Some(b'\n')) {
+                    self.position += 1;
+                }
+            } else if is_space(byte) {
+                self.position += 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn has(&mut self, word: &[u8]) -> bool {
+        let is_there = self.bytes.get(self.position..).unwrap_or(&[]).starts_with(word);
+        if is_there {
+            self.position += word.len();
+        }
+        is_there
+    }
+
+    fn word(&mut self) -> &'a [u8] {
+        let start = self.position;
+        while self.peek().is_some_and(is_regular) {
+            self.position += 1;
+        }
+        self.bytes.get(start..self.position).unwrap_or(&[])
+    }
+
+    fn number(&mut self) -> Option<i64> {
+        self.skip_space();
+        text::parse_digits(std::str::from_utf8(self.word()).ok()?)
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        self.skip_space();
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match self.peek()? {
+            b'/' => {
+                self.position += 1;
+                Some(Value::Name(self.word().to_vec()))
+            }
+            b'(' => Some(Value::Text(self.literal()?)),
+            b'<' if self.has(b"<<") => {
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_space();
+                    if self.has(b">>") {
+                        return Some(Value::Dictionary(entries));
+                    }
+                    let Value::Name(name) = self.value(depth + 1)? else { return None };
+                    entries.push((name, self.value(depth + 1)?));
+                }
+            }
+            b'<' => {
+                self.position += 1;
+                let mut digits = Vec::new();
+                loop {
+                    let byte = self.next_byte()?;
+                    if byte == b'>' {
+                        break;
+                    }
+                    digits.extend(hex(byte));
+                }
+                let pairs = digits.chunks(2);
+                Some(Value::Text(
+                    pairs
+                        .map(|pair| {
+                            let part = |index: usize| pair.get(index).copied().unwrap_or(0);
+                            part(0) << 4 | part(1)
+                        })
+                        .collect::<Vec<u8>>(),
+                ))
+            }
+            b'[' => {
+                self.position += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_space();
+                    if self.has(b"]") {
+                        return Some(Value::List(items));
+                    }
+                    items.push(self.value(depth + 1)?);
+                }
+            }
+            byte if is_regular(byte) => {
+                let word = std::str::from_utf8(self.word()).unwrap_or("");
+                let Some(number) = text::parse_long(word) else { return Some(Value::Other) };
+                // `12 0 R` is a reference.
+                let after = self.position;
+                if self.number().is_some() {
+                    self.skip_space();
+                    if self.word() == b"R" {
+                        return Some(Value::Reference(number));
+                    }
+                }
+                self.position = after;
+                Some(Value::Number(number))
+            }
+            _ => None,
+        }
+    }
+
+    fn literal(&mut self) -> Option<Vec<u8>> {
+        self.position += 1;
+        let mut result = Vec::new();
+        let mut depth = 1usize;
+        loop {
+            let byte = self.next_byte()?;
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(result);
+                    }
+                }
+                b'\\' => {
+                    let escaped = self.next_byte()?;
+                    match escaped {
+                        b'n' => result.push(b'\n'),
+                        b'r' => result.push(b'\r'),
+                        b't' => result.push(b'\t'),
+                        b'b' => result.push(8),
+                        b'f' => result.push(12),
+                        b'\r' => {
+                            self.has(b"\n");
+                        }
+                        b'\n' => {}
+                        b'0'..=b'7' => {
+                            let mut code = u32::from(escaped - b'0');
+                            for _ in 0..2usize {
+                                match self.peek() {
+                                    Some(digit @ b'0'..=b'7') => {
+                                        code = code * 8 + u32::from(digit - b'0');
+                                        self.position += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            result.push(code as u8);
+                        }
+                        _ => result.push(escaped),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            result.push(byte);
+        }
+    }
+}
+
+fn entry<'a>(dictionary: &'a Value, name: &[u8]) -> Option<&'a Value> {
+    let Value::Dictionary(entries) = dictionary else { return None };
+    entries.iter().find(|(known, _)| known.as_slice() == name).map(|(_, value)| value)
+}
+
+/// The number of an object whose `obj` is at `end`, and where it begins.
+fn number_before(bytes: &[u8], end: usize) -> Option<i64> {
+    let mut position = end;
+    let mut parts = [0i64; 2];
+    for part in parts.iter_mut() {
+        let after_space = position;
+        while position > 0 && is_space(bytes.get(position - 1).copied()?) {
+            position -= 1;
+        }
+        let after = position;
+        while position > 0 && bytes.get(position - 1)?.is_ascii_digit() {
+            position -= 1;
+        }
+        if after == after_space || position == after {
+            return None;
+        }
+        *part = text::parse_digits(std::str::from_utf8(bytes.get(position..after)?).ok()?)?;
+    }
+    let [_, number] = parts;
+    Some(number)
+}
+
+/// The start of the data of a stream, whose dictionary has just been read.
+fn stream_after(parser: &mut Parser<'_>) -> Option<usize> {
+    parser.skip_space();
+    if !parser.has(b"stream") {
+        return None;
+    }
+    parser.has(b"\r");
+    parser.has(b"\n");
+    Some(parser.position)
+}
+
+#[derive(Drop)]
+struct Document<'a> {
+    file: &'a [u8],
+    /// The unpacked streams of objects.
+    streams: Vec<Vec<u8>>,
+    /// Where the objects are: in the file, or in the stream before this number.
+    objects: HashMap<i64, (usize, usize)>,
+    root: Option<Value>,
+    info: Option<Value>,
+}
+
+impl<'a> Document<'a> {
+    fn note_trailer(&mut self, trailer: &Value) {
+        if let Some(root) = entry(trailer, b"Root") {
+            self.root = Some(root.clone());
+        }
+        if let Some(info) = entry(trailer, b"Info") {
+            self.info = Some(info.clone());
+        }
+    }
+
+    fn open(file: &'a [u8]) -> Document<'a> {
+        let mut document =
+            Document { file, streams: Vec::new(), objects: HashMap::new(), root: None, info: None };
+        let mut position = 0usize;
+        while let Some(rest) = file.get(position..) {
+            // Both words start with a letter that is rare in packed data.
+            let Some(found) = rest.iter().position(|byte| matches!(*byte, b'o' | b't')) else { break };
+            position += found;
+            let rest = file.get(position..).unwrap_or(&[]);
+            if rest.starts_with(b"trailer") {
+                let mut parser = Parser { bytes: file, position: position + 7 };
+                if let Some(trailer) = parser.value(0) {
+                    document.note_trailer(&trailer);
+                }
+                position += 7;
+            } else if rest.starts_with(b"obj") && let Some(number) = number_before(file, position) {
+                position += 3;
+                document.objects.insert(number, (0, position));
+                position = document.look_into(position);
+            } else {
+                position += 1;
+            }
+        }
+        document
+    }
+
+    /// Unpacks an object if it is a stream of objects, and gives where to go on.
+    fn look_into(&mut self, start: usize) -> usize {
+        let mut parser = Parser { bytes: self.file, position: start };
+        let Some(value) = parser.value(0) else { return start };
+        if !matches!(value, Value::Dictionary(_)) {
+            return parser.position;
+        }
+        let kind = match entry(&value, b"Type") {
+            Some(Value::Name(kind)) => kind.as_slice(),
+            _ => b"",
+        };
+        if kind == b"XRef" {
+            self.note_trailer(&value);
+        }
+        let Some(data) = stream_after(&mut parser) else { return parser.position };
+        let next = match entry(&value, b"Length") {
+            Some(Value::Number(length)) => data.saturating_add(usize::try_from(*length).unwrap_or(0)),
+            _ => data,
+        };
+        if kind != b"ObjStm" {
+            return if next < self.file.len() { next } else { data };
+        }
+        let number = |name: &[u8]| match entry(&value, name) {
+            Some(Value::Number(number)) => usize::try_from(*number).ok(),
+            _ => None,
+        };
+        if let (Some(count), Some(first)) = (number(b"N"), number(b"First"))
+            && let Some(packed) = self.file.get(data + 2..)
+        {
+            let is_packed = entry(&value, b"Filter").is_some();
+            let content = if is_packed {
+                inflate::inflate_some(packed, MAX_STREAM).0
+            } else {
+                self.file.get(data..next).unwrap_or(&[]).to_vec()
+            };
+            let mut parser = Parser { bytes: &content, position: 0 };
+            let mut places = Vec::new();
+            for _ in 0..count.min(content.len()) {
+                let (Some(number), Some(offset)) = (parser.number(), parser.number()) else { break };
+                places.push((number, first + usize::try_from(offset).unwrap_or(0)));
+            }
+            self.streams.push(content);
+            for (number, offset) in places {
+                self.objects.insert(number, (self.streams.len(), offset));
+            }
+        }
+        data
+    }
+
+    fn resolve(&self, value: &Value) -> Option<Value> {
+        let mut value = value.clone();
+        for _ in 0..8usize {
+            let Value::Reference(number) = &value else { return Some(value) };
+            let (stream, offset) = self.objects.get(number).copied()?;
+            let bytes = match stream.checked_sub(1) {
+                Some(index) => self.streams.get(index)?.as_slice(),
+                None => self.file,
+            };
+            value = Parser { bytes, position: offset }.value(0)?;
+        }
+        None
+    }
+
+    fn text(&self, dictionary: &Value, name: &[u8]) -> Option<String> {
+        match self.resolve(entry(dictionary, name)?)? {
+            Value::Text(bytes) => filled(&read_text(&bytes)),
+            _ => None,
+        }
+    }
+}
+
+/// `PDFDocEncoding`, or UTF-16 or UTF-8 if the text starts with a mark of it.
+fn read_text(bytes: &[u8]) -> String {
+    if matches!(bytes, [0xfe, 0xff, ..] | [0xff, 0xfe, ..] | [0xef, 0xbb, 0xbf, ..]) {
+        let text = crate::xml::decode(bytes).unwrap_or(String::new());
+        return text.replace('\0', "");
+    }
+    const LOW: &str = "˘ˇˆ˙˝˛˚˜";
+    const HIGH: &str = "•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž";
+    let mut text = String::new();
+    for byte in bytes {
+        let c = match *byte {
+            0 | 0x7f | 0x9f | 0xad => None,
+            byte @ 0x18..=0x1f => LOW.chars().nth(usize::from(byte - 0x18)),
+            byte @ 0x80..=0x9e => HIGH.chars().nth(usize::from(byte - 0x80)),
+            0xa0 => Some('€'),
+            byte => Some(char::from(byte)),
+        };
+        text.extend(c);
+    }
+    text
+}
+
+fn read_date(value: &str) -> Option<i64> {
+    let digits = value.strip_prefix("D:").unwrap_or(value).get(..14)?;
+    let part = |start: usize, end: usize| text::parse_digits(digits.get(start..end)?);
+    clock::from_parts(part(0, 4)?, part(4, 6)?, part(6, 8)?, part(8, 10)?, part(10, 12)?, part(12, 14)?)
+}
+
+/// `FileMetadataExtractor.ExtractFromPdf`. Fails if this isn't a PDF with pages.
+pub fn read(file: &[u8]) -> Result<Option<Metadata>, ()> {
+    read_document(file).ok_or(())
+}
+
+fn read_document(file: &[u8]) -> Option<Option<Metadata>> {
+    let start = file.get(..file.len().min(1024))?;
+    if !start.windows(5).any(|window| window == b"%PDF-") {
+        return None;
+    }
+    let document = Document::open(file);
+    let root = document.resolve(document.root.as_ref()?)?;
+    let pages = document.resolve(entry(&root, b"Pages")?);
+    let mut metadata = Metadata::new();
+    if let Some(pages) = pages && let Some(Value::Number(count)) = entry(&pages, b"Count") {
+        metadata.page_count = i32::try_from(*count).ok().filter(|count| *count > 0);
+    }
+    if let Some(info) = document.info.as_ref().and_then(|info| document.resolve(info)) {
+        metadata.author = document.text(&info, b"Author");
+        metadata.title = document.text(&info, b"Title");
+        metadata.subject = document.text(&info, b"Subject");
+        metadata.creator_tool = document.text(&info, b"Producer").or(document.text(&info, b"Creator"));
+        metadata.taken_at = document.text(&info, b"CreationDate").and_then(|date| read_date(&date));
+    }
+    Some(if metadata.is_empty() { None } else { Some(metadata) })
+}

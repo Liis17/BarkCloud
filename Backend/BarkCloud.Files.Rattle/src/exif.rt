@@ -1,0 +1,338 @@
+//! What cameras note in pictures: `Exif`, whose form is that of a TIFF file.
+
+use crate::bytes::Reader;
+use crate::clock;
+use crate::metadata::Metadata;
+use crate::text;
+
+const MAKE: u16 = 0x010f;
+const MODEL: u16 = 0x0110;
+const ORIENTATION: u16 = 0x0112;
+const SOFTWARE: u16 = 0x0131;
+const DETAILS: u16 = 0x8769;
+const PLACE: u16 = 0x8825;
+const EXPOSURE_TIME: u16 = 0x829a;
+const F_NUMBER: u16 = 0x829d;
+const ISO: u16 = 0x8827;
+const TAKEN_AT: u16 = 0x9003;
+const FLASH: u16 = 0x9209;
+const FOCAL_LENGTH: u16 = 0x920a;
+const LENS: u16 = 0xa434;
+const THUMBNAIL: u16 = 0x0201;
+
+const MAX_ENTRIES: usize = 1000;
+
+#[derive(Clone, Copy)]
+struct Tiff<'a> {
+    bytes: &'a [u8],
+    is_little: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    tag: u16,
+    kind: u16,
+    count: usize,
+    value: &'a [u8],
+}
+
+impl<'a> Tiff<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Tiff<'a>> {
+        let is_little = match bytes.get(..4)? {
+            [b'I', b'I', 42, 0] => true,
+            [b'M', b'M', 0, 42] => false,
+            _ => return None,
+        };
+        Some(Tiff { bytes, is_little })
+    }
+
+    fn u16_of(&self, bytes: &[u8]) -> Option<u16> {
+        let bytes = *bytes.first_chunk::<2>()?;
+        Some(if self.is_little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) })
+    }
+
+    fn u32_of(&self, bytes: &[u8]) -> Option<u32> {
+        let bytes = *bytes.first_chunk::<4>()?;
+        Some(if self.is_little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    }
+
+    fn offset_at(&self, position: usize) -> Option<usize> {
+        Some(self.u32_of(self.bytes.get(position..)?)? as usize)
+    }
+
+    /// The entries of a directory, and where the offset of the next one is.
+    fn directory(&self, offset: usize) -> Option<(Vec<Entry<'a>>, usize)> {
+        let count = usize::from(self.u16_of(self.bytes.get(offset..)?)?);
+        let mut entries = Vec::new();
+        for index in 0..count.min(MAX_ENTRIES) {
+            let start = offset + 2 + index * 12;
+            let Some(entry) = self.bytes.get(start..start + 12) else { break };
+            let (tag, kind) = (self.u16_of(entry)?, self.u16_of(entry.get(2..)?)?);
+            let count = self.u32_of(entry.get(4..)?)? as usize;
+            let size = match kind {
+                1 | 2 | 6 | 7 | 129 => 1usize,
+                3 | 8 => 2,
+                4 | 9 | 11 | 13 => 4,
+                5 | 10 | 12 => 8,
+                _ => continue,
+            };
+            let Some(length) = count.checked_mul(size) else { continue };
+            let inline = entry.get(8..)?;
+            let value = if length <= 4 {
+                inline.get(..length)
+            } else {
+                let start = self.u32_of(inline)? as usize;
+                self.bytes.get(start..start.saturating_add(length))
+            };
+            if let Some(value) = value {
+                entries.push(Entry { tag, kind, count, value });
+            }
+        }
+        Some((entries, offset + 2 + count * 12))
+    }
+
+    fn number(&self, entry: Entry<'a>) -> Option<i64> {
+        match entry.kind {
+            1 | 7 => entry.value.first().map(|byte| i64::from(*byte)),
+            6 => entry.value.first().map(|byte| i64::from(byte.cast_signed())),
+            3 => Some(i64::from(self.u16_of(entry.value)?)),
+            8 => Some(i64::from(self.u16_of(entry.value)?.cast_signed())),
+            4 | 13 => Some(i64::from(self.u32_of(entry.value)?)),
+            9 => Some(i64::from(self.u32_of(entry.value)?.cast_signed())),
+            5 | 10 => Some(self.ratio(entry, 0)? as i64),
+            _ => None,
+        }
+    }
+
+    fn ratio(&self, entry: Entry<'a>, index: usize) -> Option<f64> {
+        if entry.kind != 5 && entry.kind != 10 {
+            return if index == 0 { Some(self.number(entry)? as f64) } else { None };
+        }
+        let (above, below) =
+            (self.u32_of(entry.value.get(index * 8..)?)?, self.u32_of(entry.value.get(index * 8 + 4..)?)?);
+        let show = |value: u32| if entry.kind == 10 { f64::from(value.cast_signed()) } else { f64::from(value) };
+        if above == 0 {
+            return Some(0.0);
+        }
+        if below == 0 {
+            return None;
+        }
+        Some(show(above) / show(below))
+    }
+}
+
+fn find<'a>(entries: &[Entry<'a>], tag: u16) -> Option<Entry<'a>> {
+    entries.iter().find(|entry| entry.tag == tag).copied()
+}
+
+fn string(entries: &[Entry<'_>], tag: u16) -> Option<String> {
+    let entry = find(entries, tag)?;
+    if !matches!(entry.kind, 2 | 129) {
+        return None;
+    }
+    let end = entry.value.iter().position(|byte| *byte == 0).unwrap_or(entry.value.len());
+    let text = String::from_utf8_lossy(entry.value.get(..end)?).to_string();
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+/// Reads `2024:03:05 10:20:30`, or something close to it.
+fn read_time(value: &str) -> Option<i64> {
+    let mut numbers = Vec::new();
+    for part in value.trim().split(|c: char| matches!(c, ':' | '-' | '.' | ' ' | 'T')) {
+        numbers.push(text::parse_digits(part)?);
+    }
+    let part = |index: usize, or: i64| numbers.get(index).copied().unwrap_or(or);
+    if numbers.len() < 3 || numbers.len() == 4 {
+        return None;
+    }
+    clock::from_parts(part(0, 0), part(1, 0), part(2, 0), part(3, 0), part(4, 0), part(5, 0))
+}
+
+/// `FileMetadataExtractor.ExtractFromImage`.
+pub fn read(exif: &[u8]) -> Option<Metadata> {
+    let tiff = Tiff::new(exif)?;
+    let (main, _) = tiff.directory(tiff.offset_at(4)?)?;
+    let within = |tag: u16| {
+        let offset = find(&main, tag).and_then(|entry| tiff.number(entry))?;
+        Some(tiff.directory(usize::try_from(offset).ok()?)?.0)
+    };
+    let details = within(DETAILS).unwrap_or(Vec::new());
+    let place = within(PLACE).unwrap_or(Vec::new());
+    let number = |entries: &[Entry<'_>], tag: u16| {
+        find(entries, tag).and_then(|entry| tiff.number(entry)).and_then(|value| i32::try_from(value).ok())
+    };
+    let ratio = |entries: &[Entry<'_>], tag: u16| find(entries, tag).and_then(|entry| tiff.ratio(entry, 0));
+
+    let mut metadata = Metadata::new();
+    metadata.camera_make = string(&main, MAKE);
+    metadata.camera_model = string(&main, MODEL);
+    metadata.creator_tool = string(&main, SOFTWARE);
+    metadata.orientation = number(&main, ORIENTATION);
+    metadata.taken_at = string(&details, TAKEN_AT).and_then(|value| read_time(&value));
+    metadata.lens_model = string(&details, LENS);
+    metadata.focal_length = ratio(&details, FOCAL_LENGTH);
+    metadata.f_number = ratio(&details, F_NUMBER);
+    metadata.exposure_time = ratio(&details, EXPOSURE_TIME);
+    metadata.iso = number(&details, ISO);
+    metadata.flash = number(&details, FLASH).map(|flash| flash & 1 == 1);
+
+    let angle = |tag: u16| {
+        let entry = find(&place, tag)?;
+        if entry.count != 3 {
+            return None;
+        }
+        let part = |index: usize| tiff.ratio(entry, index);
+        let angle = part(0)?.abs() + part(1)? / 60.0 + part(2)? / 3600.0;
+        let side = string(&place, tag - 1)?;
+        let is_negative = matches!(side.as_str(), "S" | "s" | "W" | "w");
+        Some(if is_negative { -angle } else { angle })
+    };
+    if let (Some(latitude), Some(longitude)) = (angle(2), angle(4)) && (latitude != 0.0 || longitude != 0.0) {
+        metadata.latitude = Some(latitude);
+        metadata.longitude = Some(longitude);
+    }
+    if let Some(altitude) = ratio(&place, 6) {
+        metadata.altitude = Some(if number(&place, 5) == Some(1) { -altitude } else { altitude });
+    }
+    if metadata.is_empty() { None } else { Some(metadata) }
+}
+
+/// How the picture has to be turned.
+pub fn orientation(exif: &[u8]) -> u16 {
+    let find = || {
+        let tiff = Tiff::new(exif)?;
+        let (main, _) = tiff.directory(tiff.offset_at(4)?)?;
+        u16::try_from(tiff.number(find(&main, ORIENTATION)?)?).ok()
+    };
+    find().unwrap_or(1)
+}
+
+/// Leaves out the small picture, which wouldn't be that of a smaller one.
+pub fn without_thumbnail(mut exif: Vec<u8>) -> Vec<u8> {
+    let found = {
+        let look = || {
+            let tiff = Tiff::new(&exif)?;
+            let (_, next) = tiff.directory(tiff.offset_at(4)?)?;
+            let second = tiff.offset_at(next)?;
+            let (entries, _) = tiff.directory(second)?;
+            Some((next, find(&entries, THUMBNAIL).and_then(|entry| tiff.number(entry))))
+        };
+        look()
+    };
+    if let Some((next, thumbnail)) = found {
+        if let Some(place) = exif.get_mut(next..next + 4) {
+            place.fill(0);
+        }
+        // It is the last thing there as a rule.
+        if let Some(start) = thumbnail.and_then(|start| usize::try_from(start).ok()) && start > exif.len() / 2 {
+            exif.truncate(start);
+        }
+    }
+    exif
+}
+
+/// The parts of a file of boxes, each of which starts with its size and its name.
+fn find_box<'a>(bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut reader = Reader::new(bytes);
+    loop {
+        let size = reader.u32()? as usize;
+        let found = reader.take(4)?;
+        let length = match size {
+            0 => reader.rest().len(),
+            1 => usize::try_from(reader.i64()?).ok()?.checked_sub(16)?,
+            _ => size.checked_sub(8)?,
+        };
+        let content = reader.take(length.min(reader.rest().len()))?;
+        if found == name {
+            return Some(content);
+        }
+    }
+}
+
+fn read_sized(reader: &mut Reader<'_>, size: u8) -> Option<usize> {
+    match size {
+        0 => Some(0),
+        4 => Some(reader.u32()? as usize),
+        8 => usize::try_from(reader.i64()?).ok(),
+        _ => None,
+    }
+}
+
+/// `Exif` in a HEIC picture, where it is an item of its own.
+fn find_in_boxes(file: &[u8]) -> Option<&[u8]> {
+    let meta = find_box(file, b"meta")?.get(4..)?;
+    let mut infos = Reader::new(find_box(meta, b"iinf")?);
+    let version = infos.u32()? >> 24;
+    if version == 0 {
+        infos.u16()?;
+    } else {
+        infos.u32()?;
+    }
+    let mut item = None;
+    while item.is_none() {
+        let size = infos.u32()? as usize;
+        let mut info = Reader::new(infos.take(size.checked_sub(4)?)?);
+        info.take(4)?;
+        let version = info.u32()? >> 24;
+        let id = if version >= 3 { info.u32()? } else { u32::from(info.u16()?) };
+        info.u16()?;
+        if version >= 2 && info.take(4)? == b"Exif" {
+            item = Some(id);
+        }
+    }
+
+    let mut places = Reader::new(find_box(meta, b"iloc")?);
+    let version = places.u32()? >> 24;
+    let (sizes, more) = (places.byte()?, places.byte()?);
+    let count = if version < 2 { u32::from(places.u16()?) } else { places.u32()? };
+    for _ in 0..count {
+        let id = if version < 2 { u32::from(places.u16()?) } else { places.u32()? };
+        if version > 0 {
+            places.u16()?;
+        }
+        places.u16()?;
+        let base = read_sized(&mut places, more >> 4)?;
+        let mut found = None;
+        for _ in 0..places.u16()? {
+            if version > 0 {
+                read_sized(&mut places, more & 15)?;
+            }
+            let start = read_sized(&mut places, sizes >> 4)?;
+            let length = read_sized(&mut places, sizes & 15)?;
+            found = found.or(Some((base.saturating_add(start), length)));
+        }
+        if Some(id) == item {
+            let (start, length) = found?;
+            let mut content = Reader::new(file.get(start..start.saturating_add(length))?);
+            let skipped = content.u32()? as usize;
+            return content.rest().get(skipped..);
+        }
+    }
+    None
+}
+
+fn find_in_webp(file: &[u8]) -> Option<&[u8]> {
+    let mut rest = file.get(12..)?;
+    loop {
+        let size = u32::from_le_bytes(*rest.get(4..)?.first_chunk::<4>()?) as usize;
+        let content = rest.get(8..8usize.checked_add(size)?)?;
+        if rest.starts_with(b"EXIF") {
+            return Some(content.strip_prefix(b"Exif\0\0").unwrap_or(content));
+        }
+        rest = rest.get(8 + size + size % 2..)?;
+    }
+}
+
+/// `Exif` in a file that isn't a JPEG or a PNG, whose readers find it themselves.
+pub fn find_in(file: &[u8]) -> Option<&[u8]> {
+    if Tiff::new(file).is_some() {
+        Some(file)
+    } else if file.starts_with(b"RIFF") && file.get(8..12) == Some(b"WEBP".as_slice()) {
+        find_in_webp(file)
+    } else if file.get(4..8) == Some(b"ftyp".as_slice()) {
+        find_in_boxes(file)
+    } else {
+        None
+    }
+}

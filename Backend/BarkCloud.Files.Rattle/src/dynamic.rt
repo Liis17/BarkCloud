@@ -213,7 +213,7 @@ fn take(text: &mut &str, start: &str) -> bool {
 }
 
 /// `DateTime.TryParse` for dates like `2024-01-31` and `01/31/2024`, with a time and an offset or without them.
-fn parse_date(value: &str) -> Option<i64> {
+pub fn parse_date(value: &str) -> Option<i64> {
     let mut rest = value.trim();
     let first = take_number(&mut rest, 4)?;
     let separator = if take(&mut rest, "-") {
@@ -263,7 +263,8 @@ fn parse_date(value: &str) -> Option<i64> {
         };
         if sign != 0 {
             let hours = take_number(&mut rest, 2)?;
-            let minutes = if take(&mut rest, ":") { take_number(&mut rest, 2)? } else { 0 };
+            let has_minutes = take(&mut rest, ":") || !rest.is_empty();
+            let minutes = if has_minutes { take_number(&mut rest, 2)? } else { 0 };
             offset = sign.saturating_mul(hours.saturating_mul(60).saturating_add(minutes)).saturating_mul(clock::MINUTE);
         }
     }
