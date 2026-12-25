@@ -147,6 +147,10 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
+import com.barkfluff.BarkCloud.ui.offline.offlineActionIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionLabel
+import com.barkfluff.BarkCloud.ui.offline.rememberOfflineActions
 import kotlinx.coroutines.launch
 import kotlin.math.min
 
@@ -215,6 +219,7 @@ fun GalleryScreen(
     var dragSelecting by remember { mutableStateOf(false) }
     var selectionToolbarHeightPx by remember { mutableStateOf(0) }
     val sharer = rememberSelectionSharer()
+    val offline = rememberOfflineActions()
 
     val timeline = remember(cloudPhotos.items, cloudVideos.items) {
         (cloudPhotos.items + cloudVideos.items).distinctBy { it.id }.map { PhotoTimelineItem.Cloud(it) }
@@ -624,6 +629,11 @@ fun GalleryScreen(
                 allFavorites = allFavorites,
                 hasDownload = selectedCloudIds.isNotEmpty() && selectedDeviceMediaKeys.isEmpty(),
                 onInfo = { showDetails = true },
+                offlineSaved = offline.isSaved(OfflineRootKind.FILE, selectedCloudIds),
+                onOffline = {
+                    offline.toggleFiles(selectedAssets.map { it to it.fileName })
+                    viewModel.clearSelection()
+                },
                 onDownload = {
                     if (!downloading) scope.launch {
                         downloading = true
@@ -905,6 +915,8 @@ internal fun GallerySelectionToolbar(
     hasDownload: Boolean = false,
     onInfo: () -> Unit = {},
     onDownload: () -> Unit = {},
+    offlineSaved: Boolean = false,
+    onOffline: () -> Unit = {},
 ) {
     SelectionActionBar(
         modifier = modifier,
@@ -913,6 +925,7 @@ internal fun GallerySelectionToolbar(
             add(SelectionAction(Icons.Outlined.Share, stringResource(R.string.viewer_action_share), enabled = !isBusy, loading = isSharing, onClick = onShare))
             add(SelectionAction(Icons.Outlined.Info, stringResource(R.string.viewer_action_info), enabled = !isBusy, onClick = onInfo))
             if (hasDownload) add(SelectionAction(Icons.Outlined.FileDownload, stringResource(R.string.viewer_action_download), enabled = !isBusy, onClick = onDownload))
+            if (hasDownload) add(SelectionAction(offlineActionIcon(offlineSaved), offlineActionLabel(offlineSaved), enabled = !isBusy, onClick = onOffline))
             if (actions.uploadCount > 0) {
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,10 +153,10 @@ class OfflineLibrary(
         collectGarbageLocked()
     }
 
-    suspend fun removeFiles(fileIds: Collection<String>) {
+    suspend fun removeTargets(kind: OfflineRootKind, targetIds: Collection<String>) {
         val scope = currentScope() ?: return
-        val ids = fileIds.toSet()
-        remove(roots(scope).filter { it.kind == OfflineRootKind.FILE && it.targetId in ids }.map { it.id })
+        val ids = targetIds.toSet()
+        remove(roots(scope).filter { it.kind == kind && it.targetId in ids }.map { it.id })
     }
 
     /** Выход из аккаунта: удаляет всё. Начатая работа не найдёт свой корень и ничего не запишет. */
@@ -227,7 +228,8 @@ class OfflineLibrary(
     }
 
     // Мьютекс берётся и отпускается только на IO: выход ждёт его с заблокированным главным потоком.
-    private suspend fun <T> commit(block: suspend () -> T): T = withContext(ioDispatcher) {
+    // Отмена вызывающего (закрыт экран, остановлен воркер) не разрывает запись базы и файлов.
+    private suspend fun <T> commit(block: suspend () -> T): T = withContext(NonCancellable + ioDispatcher) {
         commitMutex.withLock { block() }
     }
 

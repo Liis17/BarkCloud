@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -74,6 +75,7 @@ import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 fun FilesRootScreen(
     menu: @Composable () -> Unit = {},
     onOpenLocal: (String) -> Unit,
+    onOpenOffline: () -> Unit,
     onOpenCloud: () -> Unit,
     onOpenShared: () -> Unit,
     onOpenSmartFolder: (id: String, name: String) -> Unit,
@@ -155,6 +157,15 @@ fun FilesRootScreen(
                             onClick = { onOpenLocal(volume.path) },
                         )
                     }
+                }
+                item {
+                    Spacer(Modifier.height(8.dp))
+                    NavCard(
+                        icon = Icons.Outlined.OfflinePin,
+                        title = stringResource(R.string.offline_title),
+                        subtitle = stringResource(R.string.offline_card_subtitle),
+                        onClick = onOpenOffline,
+                    )
                 }
                 item { Spacer(modifier = Modifier.height(24.dp)) }
                 item {

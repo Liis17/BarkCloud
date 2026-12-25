@@ -210,7 +210,7 @@ class OfflineSynchronizer(
                 val page = directoryPage(root, directoryId, cursorName, cursorEntryId)
                 page.subdirs.forEach { directory ->
                     if (directory.id != root.targetId && directory.id !in directories) {
-                        directories[directory.id] = OfflineDirectory.from(root.id, directory)
+                        directories[directory.id] = OfflineDirectory.from(root.id, directory).copy(parentId = directoryId)
                         queue.addLast(directory.id)
                     }
                 }

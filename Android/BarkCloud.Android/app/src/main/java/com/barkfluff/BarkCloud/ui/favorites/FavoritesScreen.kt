@@ -58,6 +58,7 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.CloudMediaTransitionLayout
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
@@ -68,6 +69,10 @@ import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
 import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.components.cloudMediaSharedElement
 import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceMark
+import com.barkfluff.BarkCloud.ui.offline.offlineActionIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionLabel
+import com.barkfluff.BarkCloud.ui.offline.rememberOfflineActions
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
 import com.barkfluff.BarkCloud.ui.selection.rememberSelectionSharer
@@ -92,6 +97,7 @@ fun FavoritesScreen(
     val scope = rememberCoroutineScope()
     val localCopies = rememberLocalCopyDeleter()
     val sharer = rememberSelectionSharer()
+    val offline = rememberOfflineActions()
     var pickAlbums by remember { mutableStateOf<List<AlbumCard>?>(null) }
     var loadingAlbums by remember { mutableStateOf(false) }
     var showDeleteSelected by remember { mutableStateOf(false) }
@@ -189,6 +195,11 @@ fun FavoritesScreen(
                             add(SelectionAction(Icons.Outlined.HeartBroken, stringResource(R.string.favorites_remove_selected, count), enabled = !state.busy) {
                                 viewModel.removeSelectedFavorites()
                             })
+                            val offlineSaved = offline.isSaved(OfflineRootKind.FILE, state.selected)
+                            add(SelectionAction(offlineActionIcon(offlineSaved), offlineActionLabel(offlineSaved), enabled = !state.busy) {
+                                offline.toggleFiles(state.items.filter { it.id in state.selected }.map { it to it.fileName })
+                                viewModel.clearSelection()
+                            })
                             add(SelectionAction(Icons.Outlined.LibraryAdd, stringResource(R.string.album_add_selected, count), enabled = !state.busy && !loadingAlbums, loading = loadingAlbums) {
                                 scope.launch {
                                     loadingAlbums = true
@@ -271,6 +282,7 @@ private fun FavoriteCell(
                 visible = LocalCloudMediaViewerAssetId.current != asset.id,
             ),
         )
+        SavedOnDeviceMark(asset.id, Modifier.align(Alignment.TopStart).padding(4.dp))
         if (selecting) {
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = if (selected) 0.25f else 0f)))
             Icon(

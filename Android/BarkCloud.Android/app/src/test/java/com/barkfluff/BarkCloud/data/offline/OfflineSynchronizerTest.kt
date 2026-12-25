@@ -440,7 +440,7 @@ class OfflineSynchronizerTest {
         val first = checkNotNull(h.files.pin(key))
         val second = checkNotNull(h.files.pin(key))
 
-        h.library.removeFiles(listOf("a"))
+        h.library.removeTargets(OfflineRootKind.FILE, listOf("a"))
 
         assertNull(h.files.pin(key))
         h.files.unpin(first.pin)
@@ -456,7 +456,7 @@ class OfflineSynchronizerTest {
         h.sync()
         val key = FileCacheKey.original(ACCOUNT_A, "a")
         val reader = checkNotNull(h.files.pin(key))
-        h.library.removeFiles(listOf("a"))
+        h.library.removeTargets(OfflineRootKind.FILE, listOf("a"))
         h.library.saveFile(asset("a"))
         h.sync()
 

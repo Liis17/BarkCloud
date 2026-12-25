@@ -86,6 +86,7 @@ import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.cloud.PlaylistCard
+import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
 import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
@@ -99,6 +100,11 @@ import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import com.barkfluff.BarkCloud.ui.components.rememberRemoteOpener
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceIcon
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceMark
+import com.barkfluff.BarkCloud.ui.offline.offlineActionIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionLabel
+import com.barkfluff.BarkCloud.ui.offline.rememberOfflineActions
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
 import com.barkfluff.BarkCloud.ui.selection.dragSelection
@@ -246,8 +252,15 @@ fun CloudBrowserScreen(
     }
 
     val labels = CloudMenuLabels.current()
+    val offline = rememberOfflineActions()
+    fun offlineAction(saved: Boolean, onClick: () -> Unit) =
+        CloudMenuAction(offlineActionIcon(saved), if (saved) labels.offlineRemove else labels.offlineSave, onClick = onClick)
+
     fun dirMenu(dir: CloudDirectory): List<List<CloudMenuAction>> = listOf(
-        listOf(CloudMenuAction(Icons.Outlined.Info, labels.info) { properties = CloudSelectionTargets(listOf(dir), emptyList()) }),
+        listOf(
+            offlineAction(offline.isSaved(OfflineRootKind.DIRECTORY, listOf(dir.id))) { offline.toggle(listOf(dir), emptyList()) },
+            CloudMenuAction(Icons.Outlined.Info, labels.info) { properties = CloudSelectionTargets(listOf(dir), emptyList()) },
+        ),
         listOf(
             CloudMenuAction(Icons.Outlined.Edit, labels.rename) { renameTarget = CloudTarget.Dir(dir.id, dir.name) },
             CloudMenuAction(Icons.Outlined.DriveFileMove, labels.move) { moveTarget = CloudTarget.Dir(dir.id, dir.name) },
@@ -258,6 +271,7 @@ fun CloudBrowserScreen(
     fun fileMenu(file: CloudFileEntry): List<List<CloudMenuAction>> = listOf(
         buildList {
             add(CloudMenuAction(Icons.Outlined.Download, labels.download) { viewModel.download(file) })
+            add(offlineAction(offline.isSaved(OfflineRootKind.FILE, listOf(file.fileId))) { offline.toggleFiles(listOf(file.asset to file.name)) })
             if (file.isGalleryMedia) {
                 add(CloudMenuAction(Icons.Outlined.FavoriteBorder, labels.favorite) { viewModel.addToFavorites(listOf(file.fileId)) })
                 add(CloudMenuAction(Icons.Outlined.LibraryAdd, labels.album) { pickAlbums(listOf(file.fileId)) })
@@ -379,9 +393,10 @@ fun CloudBrowserScreen(
                                 name = dir.name,
                                 iconKey = dir.iconKey,
                                 iconColor = dir.iconColor,
+                                savedOnDevice = offline.isSaved(OfflineRootKind.DIRECTORY, listOf(dir.id)),
                                 selecting = selecting,
                                 selected = cloudDirKey(dir.id) in state.selected,
-                                menu = remember(dir, labels) { dirMenu(dir) },
+                                menu = remember(dir, labels, offline) { dirMenu(dir) },
                             )
                         }
                         items(state.files.size, key = { cloudFileKey(state.files[it].id) }) { index ->
@@ -392,7 +407,7 @@ fun CloudBrowserScreen(
                                 file = file,
                                 selecting = selecting,
                                 selected = cloudFileKey(file.id) in state.selected,
-                                menu = remember(file, labels) { fileMenu(file) },
+                                menu = remember(file, labels, offline) { fileMenu(file) },
                             )
                         }
                         if (state.isLoadingMore) {
@@ -420,8 +435,9 @@ fun CloudBrowserScreen(
                                 name = dir.name,
                                 selecting = selecting,
                                 selected = cloudDirKey(dir.id) in state.selected,
-                                menu = remember(dir, labels) { dirMenu(dir) },
+                                menu = remember(dir, labels, offline) { dirMenu(dir) },
                                 leading = { FolderTile(dir.iconKey, dir.iconColor) },
+                                mark = { if (offline.isSaved(OfflineRootKind.DIRECTORY, listOf(dir.id))) SavedOnDeviceIcon() },
                             )
                         }
                         items(state.files, key = { cloudFileKey(it.id) }) { file ->
@@ -431,8 +447,9 @@ fun CloudBrowserScreen(
                                 name = file.name,
                                 selecting = selecting,
                                 selected = cloudFileKey(file.id) in state.selected,
-                                menu = remember(file, labels) { fileMenu(file) },
+                                menu = remember(file, labels, offline) { fileMenu(file) },
                                 leading = { CloudFileListLeading(file) },
+                                mark = { SavedOnDeviceMark(file.fileId) },
                                 showFullName = true,
                             )
                         }
@@ -475,6 +492,17 @@ fun CloudBrowserScreen(
                     modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { actionBarHeightPx = it.height },
                     actions = buildList {
                         add(SelectionAction(Icons.Outlined.DriveFileMove, labels.move, enabled = !busy) { moveSelection = true })
+                        val offlineSaved = offline.areSaved(targets.directories, targets.files.map { it.fileId })
+                        add(
+                            SelectionAction(
+                                offlineActionIcon(offlineSaved),
+                                if (offlineSaved) labels.offlineRemove else labels.offlineSave,
+                                enabled = !busy && targets.count > 0,
+                            ) {
+                                offline.toggle(targets.directories, targets.files.map { it.asset to it.name })
+                                viewModel.clearSelection()
+                            },
+                        )
                         if (targets.mediaFileIds.isNotEmpty()) {
                             add(SelectionAction(Icons.Outlined.LibraryAdd, labels.album, enabled = !busy) { pickAlbums(targets.mediaFileIds) })
                             add(SelectionAction(Icons.Outlined.FavoriteBorder, labels.favorite, enabled = !busy) {
@@ -627,6 +655,8 @@ private data class CloudMenuLabels(
     val rename: String,
     val move: String,
     val delete: String,
+    val offlineSave: String,
+    val offlineRemove: String,
 ) {
     companion object {
         @Composable
@@ -639,6 +669,8 @@ private data class CloudMenuLabels(
             rename = stringResource(R.string.files_action_rename),
             move = stringResource(R.string.files_action_move),
             delete = stringResource(R.string.files_action_delete),
+            offlineSave = offlineActionLabel(saved = false),
+            offlineRemove = offlineActionLabel(saved = true),
         )
     }
 }

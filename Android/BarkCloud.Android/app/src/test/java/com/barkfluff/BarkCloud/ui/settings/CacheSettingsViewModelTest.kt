@@ -3,6 +3,14 @@ package com.barkfluff.BarkCloud.ui.settings
 import coil3.SingletonImageLoader
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.data.cache.CloudListingCache
+import com.barkfluff.BarkCloud.data.gallery.AutoUploadNetworkPolicy
+import com.barkfluff.BarkCloud.data.offline.OfflineLibrary
+import com.barkfluff.BarkCloud.data.offline.OfflineSettings
+import com.barkfluff.BarkCloud.data.offline.OfflineSyncScheduler
+import io.mockk.just
+import io.mockk.runs
+import io.mockk.verify
+import kotlinx.coroutines.flow.flowOf
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.cache.FileCacheStats
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
@@ -31,10 +39,15 @@ class CacheSettingsViewModelTest {
         val files = mockk<FileCacheService>(relaxed = true) {
             coEvery { statistics() } returns FileCacheStats(emptyMap(), 0, 0, false, 0, 0)
         }
-        mockkObject(SingletonImageLoader)
+        val offline = mockk<OfflineLibrary> { every { sizeBytes } returns flowOf(700L) }
+        val offlineSettings = mockk<OfflineSettings>(relaxed = true) {
+            every { policy } returns AutoUploadNetworkPolicy.WIFI_ONLY
+        }
+        mockkObject(SingletonImageLoader, OfflineSyncScheduler)
         try {
+            every { OfflineSyncScheduler.apply(any(), any(), any()) } just runs
             every { SingletonImageLoader.get(any()) } returns mockk(relaxed = true)
-            val vm = CacheSettingsViewModel(mockk<BarkCloudApplication>(relaxed = true), files, listings, mockk(relaxed = true))
+            val vm = CacheSettingsViewModel(mockk<BarkCloudApplication>(relaxed = true), files, listings, mockk(relaxed = true), offline, offlineSettings)
             vm.load()
             runCurrent()
             assertEquals(4_096L, vm.state.value.listingsSize)
@@ -42,8 +55,14 @@ class CacheSettingsViewModelTest {
             vm.clearAll()
             runCurrent()
             assertEquals(0L, vm.state.value.listingsSize)
+            assertEquals("Очистка кеша не трогает офлайн-файлы", 700L, vm.state.value.offlineSize)
+
+            vm.setOfflinePolicy(AutoUploadNetworkPolicy.OFF)
+            assertEquals(AutoUploadNetworkPolicy.OFF, vm.state.value.offlinePolicy)
+            verify { offlineSettings.policy = AutoUploadNetworkPolicy.OFF }
+            verify { OfflineSyncScheduler.apply(any(), AutoUploadNetworkPolicy.OFF, changed = true) }
         } finally {
-            unmockkObject(SingletonImageLoader)
+            unmockkObject(SingletonImageLoader, OfflineSyncScheduler)
         }
     }
 }

@@ -12,9 +12,14 @@ import com.barkfluff.BarkCloud.data.cache.CloudListingCache
 import com.barkfluff.BarkCloud.data.cache.FileCacheStats
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.cache.FileCacheSettings
+import com.barkfluff.BarkCloud.data.gallery.AutoUploadNetworkPolicy
+import com.barkfluff.BarkCloud.data.offline.OfflineLibrary
+import com.barkfluff.BarkCloud.data.offline.OfflineSettings
+import com.barkfluff.BarkCloud.data.offline.OfflineSyncScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -32,6 +37,8 @@ data class CacheSettingsUiState(
     val isOverLimit: Boolean = false,
     val maxCacheBytes: Long = FileCacheSettings.DEFAULT_MAX_BYTES,
     val staleMaxAgeMillis: Long = FileCacheSettings.DEFAULT_STALE_AGE_MILLIS,
+    val offlineSize: Long = 0,
+    val offlinePolicy: AutoUploadNetworkPolicy = AutoUploadNetworkPolicy.WIFI_ONLY,
     val snackbar: String? = null,
 )
 
@@ -66,6 +73,8 @@ class CacheSettingsViewModel(
     private val fileCache: FileCacheService,
     private val cloudListings: CloudListingCache,
     private val settings: FileCacheSettings,
+    private val offlineLibrary: OfflineLibrary,
+    private val offlineSettings: OfflineSettings,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(CacheSettingsUiState())
@@ -80,7 +89,10 @@ class CacheSettingsViewModel(
                 maxCacheBytes = settings.maxCacheBytes,
                 staleMaxAgeMillis = settings.staleMaxAgeMillis,
             )
-            _state.update { loaded.copy(snackbar = it.snackbar) }
+            val offlineSize = offlineLibrary.sizeBytes.first()
+            _state.update {
+                loaded.copy(offlineSize = offlineSize, offlinePolicy = offlineSettings.policy, snackbar = it.snackbar)
+            }
         }
     }
 
@@ -95,6 +107,12 @@ class CacheSettingsViewModel(
     fun setStaleMaxAge(value: Long) {
         settings.staleMaxAgeMillis = value
         load()
+    }
+
+    fun setOfflinePolicy(value: AutoUploadNetworkPolicy) {
+        offlineSettings.policy = value
+        OfflineSyncScheduler.apply(app, value, changed = true)
+        _state.update { it.copy(offlinePolicy = value) }
     }
 
     fun clearStale() {
@@ -124,7 +142,7 @@ class CacheSettingsViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return CacheSettingsViewModel(app, app.fileCache, app.cloudListings, app.fileCacheSettings) as T
+                return CacheSettingsViewModel(app, app.fileCache, app.cloudListings, app.fileCacheSettings, app.offlineLibrary, app.offlineSettings) as T
             }
         }
     }
