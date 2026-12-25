@@ -60,9 +60,13 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cache.LocalShareFileCache
 import com.barkfluff.BarkCloud.data.cache.withCloudOriginal
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.files.data.FileShareHelper
 import com.barkfluff.BarkCloud.files.data.MimeIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionLabel
+import com.barkfluff.BarkCloud.ui.offline.rememberOfflineActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -114,6 +118,7 @@ internal fun CloudMediaActions(
     val localCopies = rememberLocalCopyDeleter()
 
     val notices = rememberNoticeHostState()
+    val offline = rememberOfflineActions()
 
     fun showToast(message: String) {
         scope.launch { notices.showSnackbar(message) }
@@ -238,6 +243,16 @@ internal fun CloudMediaActions(
                         }
                     }
                 },
+            )
+        }
+        if (overflowOnly && actions.offline) {
+            val saved = offline.isSaved(OfflineRootKind.FILE, listOf(asset.id))
+            CloudMediaActionButton(
+                icon = offlineActionIcon(saved),
+                menuItem = true,
+                label = offlineActionLabel(saved),
+                enabled = runningAction == null,
+                onClick = { menuOpen = false; offline.toggleFiles(listOf(asset to asset.fileName)) },
             )
         }
         if (overflowOnly && actions.delete) {

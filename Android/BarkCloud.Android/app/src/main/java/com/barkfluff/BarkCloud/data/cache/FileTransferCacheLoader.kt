@@ -13,7 +13,7 @@ class FileTransferCacheLoader(
     private val temporaryDirectory: File,
 ) : FileCacheLoader {
     override suspend fun load(request: FileCacheLoadRequest, destination: File) {
-        val transferTempName = "barkcloud-cache-${UUID.randomUUID()}.tmp"
+        val transferTempName = "$TEMP_PREFIX${UUID.randomUUID()}$TEMP_SUFFIX"
         val transferTemp = File(temporaryDirectory, transferTempName)
         var downloaded: File? = null
         try {
@@ -44,6 +44,19 @@ class FileTransferCacheLoader(
         } finally {
             downloaded?.delete()
             transferTemp.delete()
+        }
+    }
+
+    companion object {
+        private const val TEMP_PREFIX = "barkcloud-cache-"
+        private const val TEMP_SUFFIX = ".tmp"
+
+        /** Удаляет загрузки, которые прошлый процесс не успел ни закончить, ни убрать. */
+        fun deleteAbandonedDownloads(temporaryDirectory: File, processStartedAtMillis: Long) {
+            temporaryDirectory.listFiles()?.filter { file ->
+                file.name.startsWith(TEMP_PREFIX) && file.name.endsWith(TEMP_SUFFIX) &&
+                    file.lastModified() < processStartedAtMillis
+            }?.forEach(File::delete)
         }
     }
 }

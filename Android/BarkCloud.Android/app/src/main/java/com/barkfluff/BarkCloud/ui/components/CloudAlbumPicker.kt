@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
@@ -78,8 +79,9 @@ internal suspend fun loadAllAlbumsOrShowError(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
+            val hasNetwork = (context.applicationContext as BarkCloudApplication).networkStatus.hasNetwork
             val result = snackbarHostState.showSnackbar(
-                message = context.getString(cloudErrorMessageRes(error)),
+                message = context.getString(cloudErrorMessageRes(error, hasNetwork)),
                 actionLabel = context.getString(R.string.common_retry),
                 withDismissAction = true,
             )
@@ -107,7 +109,7 @@ internal fun CloudAlbumPickerDialog(
     onDismiss: () -> Unit,
     fileIds: List<String> = emptyList(),
 ) {
-    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as com.barkfluff.BarkCloud.BarkCloudApplication
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as BarkCloudApplication
     var locked by remember(albums, fileIds) { mutableStateOf(emptySet<String>()) }
     var selected by remember(albums, fileIds) { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(albums, fileIds) {

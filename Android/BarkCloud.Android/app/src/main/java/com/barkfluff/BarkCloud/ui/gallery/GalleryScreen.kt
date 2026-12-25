@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
@@ -99,6 +101,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
@@ -144,6 +147,10 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
+import com.barkfluff.BarkCloud.ui.offline.offlineActionIcon
+import com.barkfluff.BarkCloud.ui.offline.offlineActionLabel
+import com.barkfluff.BarkCloud.ui.offline.rememberOfflineActions
 import kotlinx.coroutines.launch
 import kotlin.math.min
 
@@ -190,7 +197,7 @@ fun GalleryScreen(
     val cloudVideos by videos.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
-    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val connection by app.serverConnection.state.collectAsStateWithLifecycle()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val permissions = remember { requiredMediaPermissions() }
@@ -212,6 +219,7 @@ fun GalleryScreen(
     var dragSelecting by remember { mutableStateOf(false) }
     var selectionToolbarHeightPx by remember { mutableStateOf(0) }
     val sharer = rememberSelectionSharer()
+    val offline = rememberOfflineActions()
 
     val timeline = remember(cloudPhotos.items, cloudVideos.items) {
         (cloudPhotos.items + cloudVideos.items).distinctBy { it.id }.map { PhotoTimelineItem.Cloud(it) }
@@ -368,13 +376,13 @@ fun GalleryScreen(
         }
     }
 
-    LaunchedEffect(isOnline) {
-        if (isOnline) {
-            photos.reload()
-            videos.reload()
-        } else {
+    LaunchedEffect(connection.isOffline) {
+        if (connection.isOffline) {
             photos.loadIfNeeded()
             videos.loadIfNeeded()
+        } else {
+            photos.reload()
+            videos.reload()
         }
     }
     LaunchedEffect(cloudPhotos.snackbar) {
@@ -459,6 +467,7 @@ fun GalleryScreen(
     // Во время выделения нижние вкладки скрываются, их место занимает панель действий.
     LaunchedEffect(state.selecting) { onSelectingChange(state.selecting) }
 
+    val savedAtMillis = oldestSavedAt(cloudPhotos.savedAtMillis, cloudVideos.savedAtMillis)
     CloudMediaTransitionLayout(cloudViewer?.id) {
     Box(
         Modifier.fillMaxSize()
@@ -540,20 +549,24 @@ fun GalleryScreen(
                     }
                     dateSections.forEach { section ->
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(
-                                section.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.fillMaxWidth()
-                                    .onSizeChanged { dateHeadingHeightPx = it.height }
-                                    .clickable(enabled = !deletionState.isBusy) {
-                                        val keys = section.items.map { it.key }
-                                        viewModel.setSelection(
-                                            if (state.selected.containsAll(keys)) state.selected - keys.toSet()
-                                            else state.selected + keys,
-                                        )
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                            )
+                            Column {
+                                // Внутри первого заголовка, чтобы не сдвигать индексы сетки.
+                                if (section === dateSections.first()) SavedAtLabel(savedAtMillis)
+                                Text(
+                                    section.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .onSizeChanged { dateHeadingHeightPx = it.height }
+                                        .clickable(enabled = !deletionState.isBusy) {
+                                            val keys = section.items.map { it.key }
+                                            viewModel.setSelection(
+                                                if (state.selected.containsAll(keys)) state.selected - keys.toSet()
+                                                else state.selected + keys,
+                                            )
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                )
+                            }
                         }
                         items(section.items, key = { it.key }) { item ->
                             when (item) {
@@ -586,7 +599,10 @@ fun GalleryScreen(
                         cloudPhotos.listErrorRes == null && cloudVideos.listErrorRes == null
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
+                            Column {
+                                SavedAtLabel(savedAtMillis)
+                                Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
+                            }
                         }
                     }
 
@@ -613,6 +629,11 @@ fun GalleryScreen(
                 allFavorites = allFavorites,
                 hasDownload = selectedCloudIds.isNotEmpty() && selectedDeviceMediaKeys.isEmpty(),
                 onInfo = { showDetails = true },
+                offlineSaved = offline.isSaved(OfflineRootKind.FILE, selectedCloudIds),
+                onOffline = {
+                    offline.toggleFiles(selectedAssets.map { it to it.fileName })
+                    viewModel.clearSelection()
+                },
                 onDownload = {
                     if (!downloading) scope.launch {
                         downloading = true
@@ -620,7 +641,7 @@ fun GalleryScreen(
                             downloadGallerySelection(context, selectedCloudIds, selectedAssets)
                             R.string.viewer_action_download_complete
                         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-                        catch (error: Exception) { com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error) }
+                        catch (error: Exception) { com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error, app.networkStatus.hasNetwork) }
                         finally { downloading = false }
                         snackbarHostState.showSnackbar(context.getString(message))
                     }
@@ -789,7 +810,7 @@ fun GalleryScreen(
                         try {
                             if (verified.isEmpty() || localCopies.deleteVerifiedCopies(verified)) viewModel.deleteCloudOnly(ids)
                         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-                        catch (error: Exception) { snackbarHostState.showSnackbar(context.getString(com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error))) }
+                        catch (error: Exception) { snackbarHostState.showSnackbar(context.getString(com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error, app.networkStatus.hasNetwork))) }
                     }
                 }) { Text(stringResource(if (ids.isEmpty()) R.string.common_delete else R.string.gallery_trash_action)) }
             },
@@ -894,6 +915,8 @@ internal fun GallerySelectionToolbar(
     hasDownload: Boolean = false,
     onInfo: () -> Unit = {},
     onDownload: () -> Unit = {},
+    offlineSaved: Boolean = false,
+    onOffline: () -> Unit = {},
 ) {
     SelectionActionBar(
         modifier = modifier,
@@ -902,6 +925,7 @@ internal fun GallerySelectionToolbar(
             add(SelectionAction(Icons.Outlined.Share, stringResource(R.string.viewer_action_share), enabled = !isBusy, loading = isSharing, onClick = onShare))
             add(SelectionAction(Icons.Outlined.Info, stringResource(R.string.viewer_action_info), enabled = !isBusy, onClick = onInfo))
             if (hasDownload) add(SelectionAction(Icons.Outlined.FileDownload, stringResource(R.string.viewer_action_download), enabled = !isBusy, onClick = onDownload))
+            if (hasDownload) add(SelectionAction(offlineActionIcon(offlineSaved), offlineActionLabel(offlineSaved), enabled = !isBusy, onClick = onOffline))
             if (actions.uploadCount > 0) {
                 add(SelectionAction(Icons.Outlined.CloudUpload, stringResource(R.string.gallery_upload_selected, actions.uploadCount), enabled = !isBusy && !isQueueing, onClick = onUpload))
             }

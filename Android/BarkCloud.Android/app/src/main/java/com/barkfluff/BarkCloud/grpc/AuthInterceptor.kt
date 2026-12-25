@@ -10,6 +10,8 @@ import io.grpc.Metadata
 import io.grpc.MethodDescriptor
 import io.grpc.Status
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeUnit
 
 class AuthInterceptor(
     /** Сервер отверг отправленный access-token (UNAUTHENTICATED): его нужно перевыпустить. */
@@ -28,7 +30,10 @@ class AuthInterceptor(
             override fun start(responseListener: Listener<RespT>, headers: Metadata) {
                 val methodName = method.fullMethodName.substringAfterLast('/')
                 val token = if (methodName in UNAUTHENTICATED_METHODS) null else runBlocking {
-                    tokenProvider(methodName)
+                    val deadline = callOptions.deadline ?: return@runBlocking tokenProvider(methodName)
+                    // Ожидание токена входит в дедлайн вызова; пустая строка отличает «нет сессии» от таймаута.
+                    withTimeoutOrNull(deadline.timeRemaining(TimeUnit.MILLISECONDS)) { tokenProvider(methodName).orEmpty() }
+                        ?: throw Status.DEADLINE_EXCEEDED.withDescription("Access token wait").asRuntimeException()
                 }
                 if (token.isNullOrBlank()) {
                     super.start(responseListener, headers)

@@ -10,6 +10,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.search.SearchHistoryAccess
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
+import io.grpc.Status
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -227,6 +228,17 @@ class SearchViewModelTest {
         advanceUntilIdle()
 
         assertEquals(listOf(SearchSection.SEARCH_SECTION_PHOTOS), vm.state.value.sections.map { it.section })
+    }
+
+    @Test
+    fun `search without a network reports the missing network`() = runTest {
+        coEvery { repository.search(any(), any()) } throws Status.UNAVAILABLE.asRuntimeException()
+        val vm = SearchViewModel(repository, hasNetwork = { false })
+
+        vm.setQuery("cats")
+        advanceUntilIdle()
+
+        assertEquals(R.string.cloud_error_no_network, vm.state.value.initialErrorRes)
     }
 
     @Test

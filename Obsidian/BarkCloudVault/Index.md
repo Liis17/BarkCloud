@@ -60,6 +60,7 @@
 | [[Android/AndroidApp]] | Android-приложение |
 | [[Android/Authentication]] | Первый запуск и авторизация на Android |
 | [[Android/ResumableUpload]] | Upload 2.0 на Android |
+| [[Android/Offline]] | «Доступно офлайн» на Android: хранение, обновление и смена сессии |
 | [[Android/Widgets]] | Виджеты хранилища, корзины и фото из альбома |
 | [[Ios/IosApp]] | iOS-приложение |
 | [[Ios/BackgroundUpload]] | Фоновая загрузка и Live Activity |

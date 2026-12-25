@@ -47,7 +47,7 @@ class VideoPlaybackResolverTest {
         val cache = mockk<FileCacheService>()
         val transfer = mockk<FileTransferService>()
         val file = File("cached-video.mp4")
-        coEvery { cache.pinCachedOriginal("video-1", false, any()) } returns PinnedFile(file, FileCachePin(1L))
+        coEvery { cache.pinCachedOriginal("video-1", false, any()) } returns PinnedFile(file, FileCachePin(1L, cache))
 
         val resolved = VideoPlaybackResolver(cache, transfer) { error("shared RPC must not run for own files") }.resolve(asset)
 
@@ -95,7 +95,7 @@ class VideoPlaybackResolverTest {
     fun cancellationBetweenAcquireAndReturnReleasesTheOwnedPin() {
         val cache = mockk<FileCacheService>()
         val transfer = mockk<FileTransferService>()
-        val pin = FileCachePin(7L)
+        val pin = FileCachePin(7L, cache)
         coEvery { cache.pinCachedOriginal("video-1", false, any()) } coAnswers {
             thirdArg<(FileCachePin) -> Unit>().invoke(pin)
             throw CancellationException("cancelled after the pin was acquired")

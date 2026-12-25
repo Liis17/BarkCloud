@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.files.ui
 
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderCard
+import com.barkfluff.BarkCloud.data.cloud.DynamicFoldersPage
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderRepository
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
 import io.mockk.coEvery
@@ -19,7 +20,7 @@ class FilesRootViewModelTest {
     @Test fun `failed refresh preserves smart folders and exposes a retry`() = runTest {
         val repository = mockk<DynamicFolderRepository>()
         val folder = mockk<DynamicFolderCard>()
-        coEvery { repository.listFolders() } returns listOf(folder)
+        coEvery { repository.listFolders() } returns DynamicFoldersPage(listOf(folder))
         val vm = FilesRootViewModel(repository)
         vm.loadSmartFolders()
         advanceUntilIdle()
@@ -33,7 +34,7 @@ class FilesRootViewModelTest {
         assertNull(vm.state.value.snackbar)
         assertFalse(vm.state.value.isLoadingSmartFolders)
 
-        coEvery { repository.listFolders() } returns listOf(folder)
+        coEvery { repository.listFolders() } returns DynamicFoldersPage(listOf(folder))
         vm.loadSmartFolders()
         advanceUntilIdle()
 

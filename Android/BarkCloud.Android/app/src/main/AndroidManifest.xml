@@ -146,6 +146,10 @@
             android:name=".data.upload.UploadNotificationDismissReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".data.offline.OfflineSyncCancelReceiver"
+            android:exported="false" />
+
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"

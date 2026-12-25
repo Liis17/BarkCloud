@@ -6,6 +6,9 @@ import barkcloud.files.FilesApiOuterClass.PathResponse
 import barkcloud.files.FilesApiOuterClass.ListTrashResponse
 import barkcloud.files.FilesApiOuterClass.ListFavoritesResponse
 import com.barkfluff.BarkCloud.data.cache.CloudListingCache
+import com.barkfluff.BarkCloud.data.cache.ListingChange
+import com.barkfluff.BarkCloud.data.cache.ListingGroup
+import com.barkfluff.BarkCloud.data.cache.applying
 import com.barkfluff.BarkCloud.data.cache.readPage
 import java.util.concurrent.TimeUnit
 
@@ -15,6 +18,7 @@ import barkcloud.files.FilesApiOuterClass.FileSearchMetadata
 import barkcloud.files.FilesApiOuterClass.GetFileMetadataRequest
 import barkcloud.files.FilesApiOuterClass.GetFileSearchMetadataRequest
 import barkcloud.files.FilesApiOuterClass.ReplaceFileSearchMetadataRequest
+import barkcloud.files.FilesApiOuterClass.UserImageItem
 import barkcloud.files.FilesApiOuterClass.UserTagData
 import barkcloud.files.FilesApiOuterClass.AttachFileRequest
 import barkcloud.files.FilesApiOuterClass.CheckFileHashesRequest
@@ -39,6 +43,7 @@ import barkcloud.files.FilesApiOuterClass.RenameFileEntryRequest
 import barkcloud.files.FilesApiOuterClass.RestoreFromTrashRequest
 import com.google.protobuf.Empty
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import com.google.protobuf.Timestamp
 import com.barkfluff.BarkCloud.net.FileTransferService
 
 /**
@@ -102,21 +107,23 @@ class CloudRepository(
             .setCursorFileId(cursorFileId)
         if (cursorCreatedAtMillis != null) req.setCursorCreatedAt(cursorCreatedAtMillis.toTimestamp())
         val request = req.build()
-        val resp = listings.readPage(request, ListUserMediaResponse::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.MEDIA, null, request, ListUserMediaResponse::parseFrom, ListUserMediaResponse::without) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listUserMedia(request)
         }
         return MediaPage(
             items = resp.itemsList.map { MediaAsset.from(it.file) },
             nextCursorCreatedAtMillis = if (resp.hasNextCursorCreatedAt()) resp.nextCursorCreatedAt.toEpochMillis() else null,
             nextCursorFileId = resp.nextCursorFileId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
     suspend fun deleteUserMedia(fileId: String) {
-        grpc.cloudStub().deleteUserMedia(
-            DeleteUserMediaRequest.newBuilder().setFileId(fileId).build(),
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.fileDeleted(entryId = null, fileId = fileId)) {
+            grpc.cloudStub().deleteUserMedia(
+                DeleteUserMediaRequest.newBuilder().setFileId(fileId).build(),
+            )
+        }
         CloudLibraryChanges.publish(CloudLibraryChange.FileDeleted(fileId))
     }
 
@@ -153,7 +160,7 @@ class CloudRepository(
         if (!cursorName.isNullOrEmpty()) req.setCursorName(cursorName)
 
         val request = req.build()
-        val resp = listings.readPage(request, DirectoryListingDetailed::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.DIRECTORY, directoryId, request, DirectoryListingDetailed::parseFrom, DirectoryListingDetailed::without) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listDirectoryDetailed(request)
         }
         return CloudDirectoryPage(
@@ -161,6 +168,7 @@ class CloudRepository(
             files = resp.filesList.map { CloudFileEntry.from(it) },
             nextCursorName = resp.nextCursorName.takeIf { it.isNotEmpty() },
             nextCursorEntryId = resp.nextCursorEntryId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
@@ -190,39 +198,44 @@ class CloudRepository(
     /** Хлебные крошки до папки (от корня, не включая саму папку). */
     suspend fun path(directoryId: String): List<PathCrumb> {
         val request = GetPathRequest.newBuilder().setDirectoryId(directoryId).build()
-        val resp = listings.readPage(request, PathResponse::parseFrom) {
+        val resp = listings.readPage(ListingGroup.PATHS, null, request, PathResponse::parseFrom) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).getPath(request)
         }
-        return resp.segmentsList.map { PathCrumb(it.id, it.name) }
+        return resp.value.segmentsList.map { PathCrumb(it.id, it.name) }
     }
 
     suspend fun createDirectory(parentId: String, name: String): CloudDirectory {
-        val resp = grpc.cloudStub().createDirectory(
-            CreateDirectoryRequest.newBuilder().setParentId(parentId).setName(name).build()
-        )
-        listings?.invalidate()
+        val resp = listings.applying(ListingChange.directoryCreated(parentId)) {
+            grpc.cloudStub().createDirectory(
+                CreateDirectoryRequest.newBuilder().setParentId(parentId).setName(name).build()
+            )
+        }
         return CloudDirectory.from(resp)
     }
 
     suspend fun renameDirectory(directoryId: String, newName: String) {
-        grpc.cloudStub().renameDirectory(
-            RenameDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewName(newName).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.directoryMoved()) {
+            grpc.cloudStub().renameDirectory(
+                RenameDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewName(newName).build()
+            )
+        }
     }
 
     suspend fun moveDirectory(directoryId: String, newParentId: String) {
-        grpc.cloudStub().moveDirectory(
-            MoveDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewParentId(newParentId).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.directoryMoved()) {
+            grpc.cloudStub().moveDirectory(
+                MoveDirectoryRequest.newBuilder().setDirectoryId(directoryId).setNewParentId(newParentId).build()
+            )
+        }
     }
 
     suspend fun deleteDirectory(directoryId: String) {
-        grpc.cloudStub().deleteDirectory(
-            DeleteDirectoryRequest.newBuilder().setDirectoryId(directoryId).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.directoryDeleted()) {
+            grpc.cloudStub().deleteDirectory(
+                DeleteDirectoryRequest.newBuilder().setDirectoryId(directoryId).build()
+            )
+        }
+        CloudLibraryChanges.publish(CloudLibraryChange.DirectoryDeleted(directoryId))
     }
 
     // MARK: Записи о файлах
@@ -235,57 +248,66 @@ class CloudRepository(
         uploadSessionId: String = "",
         isUploadRetry: Boolean = false,
     ) {
-        grpc.cloudStub().attachFile(
-            AttachFileRequest.newBuilder()
-                .setFileId(fileId)
-                .setDirectoryId(directoryId)
-                .setName(name)
-                .setRouteByMediaKind(routeByMediaKind)
-                .setUploadSessionId(uploadSessionId)
-                .setIsUploadRetry(isUploadRetry)
-                .build(),
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.fileAttached(directoryId.takeUnless { routeByMediaKind })) {
+            grpc.cloudStub().attachFile(
+                AttachFileRequest.newBuilder()
+                    .setFileId(fileId)
+                    .setDirectoryId(directoryId)
+                    .setName(name)
+                    .setRouteByMediaKind(routeByMediaKind)
+                    .setUploadSessionId(uploadSessionId)
+                    .setIsUploadRetry(isUploadRetry)
+                    .build(),
+            )
+        }
     }
 
-    suspend fun renameFileEntry(entryId: String, newName: String) {
-        grpc.cloudStub().renameFileEntry(
-            RenameFileEntryRequest.newBuilder().setEntryId(entryId).setNewName(newName).build()
-        )
-        listings?.invalidate()
+    /** [directoryId] — папка записи, если она известна. */
+    suspend fun renameFileEntry(entryId: String, newName: String, directoryId: String? = null) {
+        listings.applying(ListingChange.fileMoved(directoryId)) {
+            grpc.cloudStub().renameFileEntry(
+                RenameFileEntryRequest.newBuilder().setEntryId(entryId).setNewName(newName).build()
+            )
+        }
     }
 
-    suspend fun moveFileEntry(entryId: String, newDirectoryId: String) {
-        grpc.cloudStub().moveFileEntry(
-            MoveFileEntryRequest.newBuilder().setEntryId(entryId).setNewDirectoryId(newDirectoryId).build()
-        )
-        listings?.invalidate()
+    /** [sourceDirectoryId] — папка, из которой перемещается запись, если она известна. */
+    suspend fun moveFileEntry(entryId: String, newDirectoryId: String, sourceDirectoryId: String? = null) {
+        listings.applying(ListingChange.fileMoved(sourceDirectoryId, newDirectoryId)) {
+            grpc.cloudStub().moveFileEntry(
+                MoveFileEntryRequest.newBuilder().setEntryId(entryId).setNewDirectoryId(newDirectoryId).build()
+            )
+        }
     }
 
-    suspend fun deleteFileEntry(entryId: String) {
-        grpc.cloudStub().deleteFileEntry(
-            DeleteFileEntryRequest.newBuilder().setEntryId(entryId).build()
-        )
-        listings?.invalidate()
+    /** [fileId] — файл записи, если он известен: по нему файл скрывается из остальных сохранённых списков. */
+    suspend fun deleteFileEntry(entryId: String, fileId: String? = null) {
+        listings.applying(ListingChange.fileDeleted(entryId, fileId)) {
+            grpc.cloudStub().deleteFileEntry(
+                DeleteFileEntryRequest.newBuilder().setEntryId(entryId).build()
+            )
+        }
+        CloudLibraryChanges.publish(CloudLibraryChange.EntryDeleted(entryId, fileId))
     }
 
     // MARK: Корзина
 
     suspend fun listTrash(
         limit: Int = 50,
-        cursorDeletedAtMillis: Long? = null,
+        cursorDeletedAt: Timestamp? = null,
         cursorEntryId: String = "",
     ): TrashPage {
         val req = ListTrashRequest.newBuilder().setLimit(limit).setCursorEntryId(cursorEntryId)
-        if (cursorDeletedAtMillis != null) req.setCursorDeletedAt(cursorDeletedAtMillis.toTimestamp())
+        if (cursorDeletedAt != null) req.setCursorDeletedAt(cursorDeletedAt)
         val request = req.build()
-        val resp = listings.readPage(request, ListTrashResponse::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.TRASH, null, request, ListTrashResponse::parseFrom) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listTrash(request)
         }
         return TrashPage(
             items = resp.itemsList.map { TrashItem.from(it) },
-            nextCursorDeletedAtMillis = if (resp.hasNextCursorDeletedAt()) resp.nextCursorDeletedAt.toEpochMillis() else null,
+            nextCursorDeletedAt = if (resp.hasNextCursorDeletedAt()) resp.nextCursorDeletedAt else null,
             nextCursorEntryId = resp.nextCursorEntryId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
@@ -298,30 +320,36 @@ class CloudRepository(
         )
     }
 
-    suspend fun restoreFromTrash(entryId: String) {
-        grpc.cloudStub().restoreFromTrash(
-            RestoreFromTrashRequest.newBuilder().setEntryId(entryId).build()
-        )
-        listings?.invalidate()
+    /** [fileId] — файл записи, если он известен. */
+    suspend fun restoreFromTrash(entryId: String, fileId: String? = null) {
+        listings.applying(ListingChange.restored(entryId, fileId)) {
+            grpc.cloudStub().restoreFromTrash(
+                RestoreFromTrashRequest.newBuilder().setEntryId(entryId).build()
+            )
+        }
     }
 
     suspend fun deleteFromTrash(entryId: String) {
-        grpc.cloudStub().deleteFromTrash(
-            DeleteFromTrashRequest.newBuilder().setEntryId(entryId).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.purged()) {
+            grpc.cloudStub().deleteFromTrash(
+                DeleteFromTrashRequest.newBuilder().setEntryId(entryId).build()
+            )
+        }
     }
 
     suspend fun emptyTrash() {
-        grpc.cloudStub().emptyTrash(EmptyTrashRequest.getDefaultInstance())
-        listings?.invalidate()
+        listings.applying(ListingChange.purged()) {
+            grpc.cloudStub().emptyTrash(EmptyTrashRequest.getDefaultInstance())
+        }
     }
 
     // MARK: Избранное
 
     suspend fun createPhotoArchive(ids: List<String>): barkcloud.files.FilesApiOuterClass.CreateArchiveResponse {
         require(ids.size > 1)
-        return grpc.cloudStub().createArchive(barkcloud.files.FilesApiOuterClass.CreateArchiveRequest.newBuilder().addAllFileIds(ids.distinct()).build())
+        return listings.applying(ListingChange.archiveCreated()) {
+            grpc.cloudStub().createArchive(barkcloud.files.FilesApiOuterClass.CreateArchiveRequest.newBuilder().addAllFileIds(ids.distinct()).build())
+        }
     }
 
     suspend fun mediaFavorite(asset: MediaAsset): Boolean? {
@@ -339,13 +367,15 @@ class CloudRepository(
     }
 
     suspend fun addFavorite(fileId: String) {
-        grpc.cloudStub().addFavorite(AddFavoriteRequest.newBuilder().setFileId(fileId).build())
-        listings?.invalidate()
+        listings.applying(ListingChange.favorites()) {
+            grpc.cloudStub().addFavorite(AddFavoriteRequest.newBuilder().setFileId(fileId).build())
+        }
     }
 
     suspend fun removeFavorite(fileId: String) {
-        grpc.cloudStub().removeFavorite(RemoveFavoriteRequest.newBuilder().setFileId(fileId).build())
-        listings?.invalidate()
+        listings.applying(ListingChange.favorites()) {
+            grpc.cloudStub().removeFavorite(RemoveFavoriteRequest.newBuilder().setFileId(fileId).build())
+        }
     }
 
     suspend fun listFavorites(
@@ -356,13 +386,14 @@ class CloudRepository(
         val req = ListFavoritesRequest.newBuilder().setLimit(limit).setCursorFileId(cursorFileId)
         if (cursorFavoritedAtMillis != null) req.setCursorFavoritedAt(cursorFavoritedAtMillis.toTimestamp())
         val request = req.build()
-        val resp = listings.readPage(request, ListFavoritesResponse::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.FAVORITES, null, request, ListFavoritesResponse::parseFrom, ListFavoritesResponse::without) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listFavorites(request)
         }
         return FavoritesPage(
             items = resp.itemsList.map { FavoriteItem.from(it) },
             nextCursorFavoritedAtMillis = if (resp.hasNextCursorFavoritedAt()) resp.nextCursorFavoritedAt.toEpochMillis() else null,
             nextCursorFileId = resp.nextCursorFileId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
@@ -370,3 +401,19 @@ class CloudRepository(
 
     // Загрузка байтов идёт через очередь Upload 2.0 (data/upload), а не напрямую из репозитория.
 }
+
+private fun ListUserMediaResponse.without(hidden: Set<String>): ListUserMediaResponse =
+    if (hidden.isEmpty()) this
+    else toBuilder().clearItems().addAllItems(itemsList.filterNot { it.isHidden(hidden) }).build()
+
+private fun DirectoryListingDetailed.without(hidden: Set<String>): DirectoryListingDetailed =
+    if (hidden.isEmpty()) this
+    else toBuilder().clearFiles().addAllFiles(filesList.filterNot { it.entry.id in hidden || it.entry.fileId in hidden }).build()
+
+private fun ListFavoritesResponse.without(hidden: Set<String>): ListFavoritesResponse =
+    if (hidden.isEmpty()) this
+    else toBuilder().clearItems().addAllItems(itemsList.filterNot { it.file.id in hidden }).build()
+
+/** Файл скрыт, если скрыт он сам или все его записи. */
+internal fun UserImageItem.isHidden(hidden: Set<String>): Boolean =
+    file.id in hidden || entryIdsCount > 0 && hidden.containsAll(entryIdsList)

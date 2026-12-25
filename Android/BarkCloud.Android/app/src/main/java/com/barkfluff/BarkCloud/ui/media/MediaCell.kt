@@ -20,6 +20,7 @@ import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.ui.components.LocalCloudMediaViewerAssetId
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.cloudMediaSharedElement
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceMark
 
 /**
  * Ячейка облачного файла. Жесты (открыть, выбрать, протянуть диапазон) принадлежат контейнеру
@@ -46,6 +47,7 @@ internal fun MediaCell(
                 visible = LocalCloudMediaViewerAssetId.current != asset.id,
             ),
         )
+        SavedOnDeviceMark(asset.id, Modifier.align(Alignment.TopStart).padding(4.dp))
         if (selecting) {
             Box(
                 Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = if (selected) 0.25f else 0f)),

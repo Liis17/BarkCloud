@@ -33,6 +33,8 @@ class FileCacheService(
     private val currentScope: () -> CacheScope,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Файлы «Доступно офлайн»: закреплённое чтение сначала ищет их здесь, затем в кеше и в сети. */
+    private val offline: FileCacheService? = null,
 ) {
     private val root = File(baseDirectory, "BarkCloudFiles")
     private val originalsDir = File(root, CacheCategory.ORIGINAL.directoryName)
@@ -54,6 +56,8 @@ class FileCacheService(
     private val pins = mutableMapOf<String, MutableSet<Long>>()
     private val pinKeys = mutableMapOf<Long, String>()
     private val nextPinToken = AtomicLong(0L)
+    // Удалённые из индекса файлы, которые ещё читают: с диска уходят вместе с последним пином.
+    private val pendingDeletes = mutableMapOf<String, MutableSet<File>>()
     private val reboundAccounts = ConcurrentHashMap<String, String>()
     private var initialized = false
     private var clearing = false
@@ -122,7 +126,7 @@ class FileCacheService(
                 val cached = findFileLocked(activeKey)
                 if (cached != null) {
                     val pin = if (pinResult) {
-                        FileCachePin(addPinLocked(activeKey.storageKey)).also { onPinAcquired?.invoke(it) }
+                        FileCachePin(addPinLocked(activeKey.storageKey), this@FileCacheService).also { onPinAcquired?.invoke(it) }
                     } else {
                         null
                     }
@@ -188,7 +192,7 @@ class FileCacheService(
                         null
                     } else {
                         val pin = if (pinResult) {
-                            FileCachePin(addPinLocked(activeKey.storageKey)).also { onPinAcquired?.invoke(it) }
+                            FileCachePin(addPinLocked(activeKey.storageKey), this@FileCacheService).also { onPinAcquired?.invoke(it) }
                         } else {
                             null
                         }
@@ -275,7 +279,7 @@ class FileCacheService(
                 temporary.delete()
                 stateMutex.withLock {
                     flights.remove(flight.storageKey, flight)
-                    removePinLocked(flight.pinToken)
+                    releasePinLocked(flight.pinToken)
                 }
             }
         }
@@ -358,23 +362,50 @@ class FileCacheService(
     private suspend fun pin(
         key: FileCacheKey,
         onPinAcquired: ((FileCachePin) -> Unit)?,
-    ): PinnedFile? = withContext(ioDispatcher) {
+    ): PinnedFile? = pinOffline(key, onPinAcquired) ?: withContext(ioDispatcher) {
         ensureInitialized()
         val operationEpoch = epoch.get()
         withCacheState {
             ensureCurrent(key, operationEpoch)
             val activeKey = canonicalKey(key)
             val file = findFileLocked(activeKey) ?: return@withCacheState null
-            val pin = FileCachePin(addPinLocked(activeKey.storageKey)).also { onPinAcquired?.invoke(it) }
+            val pin = FileCachePin(addPinLocked(activeKey.storageKey), this@FileCacheService).also { onPinAcquired?.invoke(it) }
             PinnedFile(file, pin)
         }
     }
 
-    suspend fun unpin(pin: FileCachePin) = withContext(NonCancellable) {
+    /** Закрепляет файл только из офлайн-хранилища; null, если его там нет или данные аккаунта закрыты. */
+    internal suspend fun pinOffline(key: FileCacheKey, onPinAcquired: ((FileCachePin) -> Unit)?): PinnedFile? = try {
+        offline?.pin(key, onPinAcquired)
+    } catch (_: CacheInvalidatedException) {
+        null
+    }
+
+    suspend fun unpin(pin: FileCachePin): Unit = withContext(NonCancellable) {
+        if (pin.owner !== this@FileCacheService) return@withContext pin.owner.unpin(pin)
         withContext(ioDispatcher) {
             withCacheState {
-                removePinLocked(pin.token)
+                releasePinLocked(pin.token)
                 evictLocked()
+            }
+        }
+    }
+
+    /** Снятие пина из кода, который не может ждать. */
+    internal fun unpinAsync(pin: FileCachePin) {
+        loaderScope.launch { unpin(pin) }
+    }
+
+    /** Убирает записи: новые читатели их не видят сразу, открытый файл остаётся на диске до последнего пина. */
+    internal suspend fun removeEntries(shouldRemove: (FileCacheEntry) -> Boolean) = withContext(ioDispatcher) {
+        ensureInitialized()
+        withCacheState {
+            index.all().filter(shouldRemove).forEach { entry ->
+                val storageKey = entry.key.storageKey
+                deleteEntryLocked(storageKey)
+                val file = resolveFile(entry) ?: return@forEach
+                if (pins[storageKey].isNullOrEmpty()) file.delete()
+                else pendingDeletes.getOrPut(storageKey) { mutableSetOf() }.add(file)
             }
         }
     }
@@ -398,6 +429,7 @@ class FileCacheService(
     ): T {
         var acquiredPin: FileCachePin? = null
         try {
+            pinOffline(key) { acquiredPin = it }?.let { return action(it.file) }
             val loaded = loadInternal(
                 key,
                 fileName,
@@ -755,6 +787,7 @@ class FileCacheService(
             flights.clear()
             pins.clear()
             pinKeys.clear()
+            pendingDeletes.clear()
             stateMutex.unlock()
             return gate to active
         }
@@ -779,6 +812,16 @@ class FileCacheService(
         pins.getOrPut(storageKey) { mutableSetOf() }.add(token)
         pinKeys[token] = storageKey
         return token
+    }
+
+    private suspend fun releasePinLocked(token: Long) {
+        val storageKey = pinKeys[token] ?: return
+        removePinLocked(token)
+        if (storageKey in pins) return
+        // Файл могли сохранить заново под тем же именем, пока его дочитывали.
+        pendingDeletes.remove(storageKey)?.forEach { file ->
+            if (getEntryLocked(storageKey)?.fileName != file.name) file.delete()
+        }
     }
 
     private fun removePinLocked(token: Long) {

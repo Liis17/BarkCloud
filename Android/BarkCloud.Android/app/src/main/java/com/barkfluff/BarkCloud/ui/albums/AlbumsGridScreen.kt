@@ -43,6 +43,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.files.ui.formatChildCount
 import com.barkfluff.BarkCloud.ui.components.RemoteImage
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
 import com.barkfluff.BarkCloud.ui.components.TextInputDialog
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
 import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
@@ -92,11 +93,14 @@ fun AlbumsGridScreen(
                     shortcuts()
                 }
                 item(key = "cloud_heading", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        stringResource(R.string.collections_cloud_albums),
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
-                    )
+                    Column {
+                        Text(
+                            stringResource(R.string.collections_cloud_albums),
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
+                        )
+                        SavedAtLabel(state.savedAtMillis)
+                    }
                 }
                 state.listErrorRes?.let { errorRes ->
                     item(key = "albums-error", span = { GridItemSpan(maxLineSpan) }) {

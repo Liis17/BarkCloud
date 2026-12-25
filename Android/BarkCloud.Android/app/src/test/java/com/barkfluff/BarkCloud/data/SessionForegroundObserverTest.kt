@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.data
 import androidx.lifecycle.LifecycleOwner
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -23,7 +24,7 @@ class SessionForegroundObserverTest {
             Unit
         }
         var calls = 0
-        val refresher = TokenRefresher(session) {
+        val refresher = TokenRefresher(session, StandardTestDispatcher(testScheduler)) {
             calls++
             TokenRefresher.RefreshedAccessToken("renewed", Long.MAX_VALUE)
         }

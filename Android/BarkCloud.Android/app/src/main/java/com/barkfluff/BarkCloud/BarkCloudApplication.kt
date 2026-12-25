@@ -22,9 +22,11 @@ import com.barkfluff.BarkCloud.data.AuthFlowRepository
 import com.barkfluff.BarkCloud.data.PendingRegistrationStore
 import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.NetworkStatus
+import com.barkfluff.BarkCloud.data.ServerConnection
 import com.barkfluff.BarkCloud.data.SessionManager
 import com.barkfluff.BarkCloud.data.SessionForegroundObserver
 import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
+import com.barkfluff.BarkCloud.data.cache.FileCachePolicy
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.cache.FileCacheSettings
 import com.barkfluff.BarkCloud.data.cache.CacheScope
@@ -55,12 +57,21 @@ import com.barkfluff.BarkCloud.data.gallery.DeviceCopyAdapter
 import com.barkfluff.BarkCloud.data.gallery.DeviceDeleteOperationStore
 import com.barkfluff.BarkCloud.data.gallery.HiddenDeviceSession
 import com.barkfluff.BarkCloud.data.gallery.VaultAdapter
+import com.barkfluff.BarkCloud.data.offline.CloudOfflineRemote
+import com.barkfluff.BarkCloud.data.offline.OfflineDatabase
+import com.barkfluff.BarkCloud.data.offline.OfflineFileIndex
+import com.barkfluff.BarkCloud.data.offline.OfflineLibrary
+import com.barkfluff.BarkCloud.data.offline.OfflineSettings
+import com.barkfluff.BarkCloud.data.offline.OfflineSyncScheduler
+import com.barkfluff.BarkCloud.data.offline.OfflineSynchronizer
 import com.barkfluff.BarkCloud.data.persistence.BarkCloudDatabase
 import com.barkfluff.BarkCloud.data.persistence.RoomFileCacheIndex
 import com.barkfluff.BarkCloud.data.vault.VaultStore
 import com.barkfluff.BarkCloud.files.data.LocalFileRepository
 import com.barkfluff.BarkCloud.grpc.ClientMetadataInterceptor
+import com.barkfluff.BarkCloud.grpc.FilesConnectionInterceptor
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import com.barkfluff.BarkCloud.grpc.ReflectionServerConnectionProbe
 import com.barkfluff.BarkCloud.grpc.ServerSettings
 import com.barkfluff.BarkCloud.net.FileTransferService
 import com.barkfluff.BarkCloud.net.InsecureHttp
@@ -70,6 +81,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import java.io.File
 import okio.Path.Companion.toOkioPath
@@ -90,6 +104,9 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
     internal lateinit var networkStatus: NetworkStatus
         private set
 
+    internal lateinit var serverConnection: ServerConnection
+        private set
+
     lateinit var grpcManager: GrpcManager
         private set
 
@@ -103,6 +120,10 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var fileTransfer: FileTransferService
+        private set
+
+    /** Один экземпляр на процесс: им пользуется и [com.barkfluff.BarkCloud.data.upload.UploadWorker]. */
+    lateinit var cloudListings: CloudListingCache
         private set
 
     lateinit var cloudRepository: CloudRepository
@@ -130,6 +151,15 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     lateinit var fileCache: FileCacheService
+        private set
+
+    lateinit var offlineSettings: OfflineSettings
+        private set
+
+    lateinit var offlineLibrary: OfflineLibrary
+        private set
+
+    lateinit var offlineSynchronizer: OfflineSynchronizer
         private set
 
     lateinit var autoUploadSettings: AutoUploadSettings
@@ -160,23 +190,37 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         globalParam = GlobalParam(this)
         searchHistoryStore = SearchHistoryStore(this, globalParam, { ServerSettings.serverKey }, appScope)
         networkStatus = NetworkStatus(this)
-        grpcManager = GrpcManager(globalParam, ClientMetadataInterceptor.create(this)) { networkStatus.hasNetwork }
+        serverConnection = ServerConnection(appScope, networkStatus.hasNetwork) {
+            val config = ServerSettings.config
+            ReflectionServerConnectionProbe().check(config, config.filesPort, "barkcloud.files.FilesApi")
+                .onSuccess { grpcManager.resetConnectBackoff() }
+        }
+        grpcManager = GrpcManager(
+            globalParam,
+            ClientMetadataInterceptor.create(this),
+            hasNetwork = { networkStatus.hasNetwork },
+            filesInterceptor = FilesConnectionInterceptor(serverConnection),
+            onShutdown = serverConnection::channelsClosing,
+        )
+        networkStatus.observeChanges(serverConnection::networkChanged)
         authRepository = AuthRepository(grpcManager, globalParam)
         authFlowRepository = AuthFlowRepository(grpcManager, globalParam, PendingRegistrationStore(this))
         localFileRepository = LocalFileRepository()
         fileTransfer = FileTransferService(this, grpcManager, InsecureHttp.client)
-        val listings = CloudListingCache(
+        cloudListings = CloudListingCache(
             disk = DiskCache.Builder()
                 .directory(File(cacheDir, "cloud-listings").toOkioPath())
                 .maxSizeBytes(32L * 1024 * 1024)
                 .build(),
+            journalFile = File(cacheDir, "cloud-listings-journal.json"),
             currentScope = { globalParam.refreshToken?.let { CacheScope(ServerSettings.serverKey, it) } },
             hasNetwork = { networkStatus.hasNetwork },
         )
-        cloudRepository = CloudRepository(grpcManager, fileTransfer, listings)
-        albumRepository = AlbumRepository(grpcManager, listings)
+        globalParam.onSignedIn = { appScope.launch { cloudListings.clear() } }
+        cloudRepository = CloudRepository(grpcManager, fileTransfer, cloudListings)
+        albumRepository = AlbumRepository(grpcManager, cloudListings)
         musicRepository = MusicRepository(grpcManager)
-        dynamicFolderRepository = DynamicFolderRepository(grpcManager, listings)
+        dynamicFolderRepository = DynamicFolderRepository(grpcManager, cloudListings)
         sharedRepository = SharedRepository(grpcManager)
         userRepository = UserRepository(grpcManager, fileTransfer, globalParam = globalParam)
         fileCacheSettings = FileCacheSettings(this)
@@ -186,9 +230,11 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             loader = FileTransferCacheLoader(fileTransfer, cacheDir),
             settings = fileCacheSettings,
             currentScope = ::currentCacheScope,
+            offline = createOfflineLibrary(),
         )
         globalParam.onCacheIdentityChanging = { previous, next ->
             fileCache.accountIdentityChanged(ServerSettings.serverKey, previous, next)
+            offlineLibrary.files.cancelInFlightLoads()
         }
         globalParam.onCacheIdentityChanged = { previous, next ->
             if (previous == null && next != null) {
@@ -196,7 +242,12 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                 appScope.launch { fileCache.rebindUnknownAccount(serverKey, next) }
             }
         }
-        ServerSettings.onChanged = fileCache::cancelInFlightLoads
+        ServerSettings.onChanged = {
+            fileCache.cancelInFlightLoads()
+            offlineLibrary.files.cancelInFlightLoads()
+            offlineLibrary.scopeChanged()
+            serverConnection.serverChanged()
+        }
         autoUploadSettings = AutoUploadSettings(this)
         uploadQueue = UploadQueueStore(this)
         vaultStore = VaultStore(this)
@@ -224,9 +275,11 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             globalParam,
             grpcManager,
             fileCache,
+            cloudListings,
             uploadQueue,
             vaultStore,
             searchHistoryStore,
+            offlineLibrary,
         )
         appLockStore = AppLockStore(this)
         appLockManager = AppLockManager(appLockStore)
@@ -236,6 +289,18 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             if (networkStatus.hasNetwork) grpcManager.validAccessToken()
             Unit
         })
+        ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) serverConnection.setForeground(true)
+            if (event == Lifecycle.Event.ON_STOP) serverConnection.setForeground(false)
+        })
+        ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                // Выход приложения на передний план сбрасывает лимит dataSync.
+                offlineSettings.foregroundLimitReached = false
+                appScope.launch { OfflineSyncScheduler.resume(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary) }
+            }
+        })
+        observeOfflineChanges()
         // Открытие приложения обновляет виджеты, чтобы после входа они не ждали периодического прохода.
         ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) WidgetRefresh.refreshNowIfAnyWidget(this)
@@ -281,6 +346,67 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         super.onTerminate()
     }
 
+    /** Создаёт «Доступно офлайн» и возвращает его файлы: их раньше кеша и сети видит [fileCache]. */
+    private fun createOfflineLibrary(): FileCacheService {
+        val database = OfflineDatabase.create(this)
+        offlineSettings = OfflineSettings(this)
+        val files = FileCacheService(
+            baseDirectory = File(filesDir, "offline"),
+            index = OfflineFileIndex(RoomFileCacheIndex(database.fileCacheEntryDao())),
+            // Большой файл по медленной сети качается дольше общего таймаута обычных загрузок.
+            loader = FileTransferCacheLoader(FileTransferService(this, grpcManager, InsecureHttp.streaming), cacheDir),
+            settings = object : FileCachePolicy {
+                override val maxCacheBytes = Long.MAX_VALUE
+                override val staleMaxAgeMillis = FileCacheSettings.NEVER
+                override var lastSweepAtMillis = 0L
+            },
+            currentScope = { offlineScope() ?: CacheScope(ServerSettings.serverKey, CacheScope.UNKNOWN_ACCOUNT) },
+        )
+        offlineLibrary = OfflineLibrary(
+            dao = database.offlineDao(),
+            files = files,
+            currentScope = ::offlineScope,
+            requestSync = {
+                OfflineSyncScheduler.runManual(this)
+                OfflineSyncScheduler.apply(this, offlineSettings.policy, changed = false)
+            },
+            sharingScope = appScope,
+        )
+        offlineSynchronizer = OfflineSynchronizer(
+            library = offlineLibrary,
+            remote = CloudOfflineRemote(grpcManager, fileTransfer),
+            currentScope = ::offlineScope,
+            usableSpaceBytes = filesDir::getUsableSpace,
+        )
+        return files
+    }
+
+    private fun observeOfflineChanges() {
+        val processStartedAt = System.currentTimeMillis()
+        appScope.launch {
+            // Остатки прерванной работы прошлого процесса: ненужные файлы и недокачанные загрузки.
+            offlineLibrary.collectGarbage()
+            FileTransferCacheLoader.deleteAbandonedDownloads(cacheDir, processStartedAt)
+            combine(globalParam.sessionActive, globalParam.identityGeneration) { _, _ -> offlineScope() }
+                .collectLatest { scope ->
+                    offlineLibrary.scopeChanged()
+                    if (scope == null) return@collectLatest
+                    offlineLibrary.discardOtherScopes()
+                    OfflineSyncScheduler.resume(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary)
+                }
+        }
+        appScope.launch {
+            CloudLibraryChanges.events
+                .onEach(offlineLibrary::cloudDeleted)
+                .collectLatest {
+                    offlineSynchronizer.checkDeleted()
+                    // Пачка загрузок или удалений даёт одно обновление.
+                    delay(OFFLINE_CHANGES_DEBOUNCE_MILLIS)
+                    OfflineSyncScheduler.libraryChanged(this@BarkCloudApplication, offlineSettings.policy, offlineLibrary)
+                }
+        }
+    }
+
     private fun observeMediaStoreChanges() {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
@@ -310,7 +436,11 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         return CacheScope(serverKey = ServerSettings.serverKey, accountId = accountId)
     }
 
+    /** Владелец офлайн-данных; после отзыва сессии они закрыты, даже если аккаунт ещё в памяти. */
+    internal fun offlineScope(): CacheScope? = if (globalParam.sessionActive.value) currentOperationScope() else null
+
     private companion object {
+        const val OFFLINE_CHANGES_DEBOUNCE_MILLIS = 5_000L
         const val PREVIEW_CACHE_MAX_BYTES = 256L * 1024L * 1024L
     }
 }

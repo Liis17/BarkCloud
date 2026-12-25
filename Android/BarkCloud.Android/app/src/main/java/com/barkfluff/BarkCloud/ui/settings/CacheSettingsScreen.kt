@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -46,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cache.FileCacheSettings
+import com.barkfluff.BarkCloud.data.gallery.AutoUploadNetworkPolicy
 import com.barkfluff.BarkCloud.files.ui.formatSize
 import kotlin.math.roundToInt
 
@@ -142,6 +144,12 @@ fun CacheSettingsScreen(
                         entryCount = state.originalEntryCount,
                         context = context,
                     )
+                    CacheCategorySummary(
+                        title = stringResource(R.string.cache_listings),
+                        sizeBytes = state.listingsSize,
+                        entryCount = null,
+                        context = context,
+                    )
                     if (state.legacyPreviewSize > 0 || state.legacyPreviewEntryCount > 0) {
                         CacheCategorySummary(
                             title = stringResource(R.string.cache_legacy_preview),
@@ -186,6 +194,23 @@ fun CacheSettingsScreen(
                 }
                 Button(onClick = { confirmClearAll = true }, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.cache_clear_all), textAlign = TextAlign.Center)
+                }
+            }
+
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.offline_title), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        stringResource(R.string.offline_settings_summary, formatSize(context, state.offlineSize)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(stringResource(R.string.offline_settings_policy), style = MaterialTheme.typography.bodyMedium)
+                    Column(Modifier.selectableGroup()) {
+                        PolicyOption(stringResource(R.string.upload_policy_wifi), AutoUploadNetworkPolicy.WIFI_ONLY, state.offlinePolicy, viewModel::setOfflinePolicy)
+                        PolicyOption(stringResource(R.string.upload_policy_any), AutoUploadNetworkPolicy.ANY_NETWORK, state.offlinePolicy, viewModel::setOfflinePolicy)
+                        PolicyOption(stringResource(R.string.upload_policy_off), AutoUploadNetworkPolicy.OFF, state.offlinePolicy, viewModel::setOfflinePolicy)
+                    }
                 }
             }
         }

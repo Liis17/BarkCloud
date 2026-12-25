@@ -18,7 +18,9 @@ import com.barkfluff.BarkCloud.net.queryFileName
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +35,8 @@ data class MediaGridUiState(
     val items: List<MediaAsset> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val isRefreshing: Boolean = false,
     val isUploading: Boolean = false,
@@ -64,7 +68,11 @@ class MediaGridViewModel(
         }
         // Удаления на других экранах (корзина, альбом, устройство) обновляют и эту страницу.
         viewModelScope.launch {
-            CloudLibraryChanges.events.collect { reload() }
+            CloudLibraryChanges.events.collectLatest {
+                // Пачка удалений даёт одну перезагрузку.
+                delay(CHANGES_DEBOUNCE_MILLIS)
+                reload()
+            }
         }
     }
 
@@ -91,6 +99,7 @@ class MediaGridViewModel(
                     items = page.items.distinctBy { asset -> asset.viewerId },
                     pagesCompleted = it.pagesCompleted + 1,
                     canLoadMore = page.hasMore,
+                    savedAtMillis = page.savedAtMillis,
                     listErrorRes = null,
                 )
             }
@@ -102,7 +111,8 @@ class MediaGridViewModel(
             if (denied) { cursorCreatedAt = null; cursorFileId = "" }
             _state.update {
                 it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
-                    items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                    items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
             }
         }
     }
@@ -128,6 +138,7 @@ class MediaGridViewModel(
                             items = (it.items + page.items).distinctBy { asset -> asset.viewerId },
                             pagesCompleted = it.pagesCompleted + 1,
                             canLoadMore = page.hasMore,
+                            savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                             appendFailed = false,
                             listErrorRes = null,
                         )
@@ -141,7 +152,8 @@ class MediaGridViewModel(
                     _state.update {
                         it.copy(isLoadingMore = false, appendFailed = !denied,
                             listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
-                            items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                            items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                     }
                 }
             }
@@ -219,6 +231,7 @@ class MediaGridViewModel(
     fun snackbarShown() = _state.update { it.copy(snackbar = null) }
 
     companion object {
+        private const val CHANGES_DEBOUNCE_MILLIS = 1_000L
         private const val UPLOAD_PARTIAL = "Часть файлов не загрузилась"
         private const val UPLOAD_QUEUED = "Загрузка поставлена в очередь"
         private const val FAVORITE_ADDED = "Добавлено в избранное"

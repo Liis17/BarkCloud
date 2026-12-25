@@ -28,6 +28,7 @@ import com.barkfluff.BarkCloud.grpc.ServerSettings
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.ui.gallery.GalleryAccountDialog
 import com.barkfluff.BarkCloud.ui.gallery.GalleryViewModel
 import androidx.compose.foundation.shape.CircleShape
@@ -67,9 +68,9 @@ internal fun MainMenu(
     }
     val storageInfo = LastProfileStorage.entry?.takeIf { it.first == owner }?.second
     var storageLoading by remember(owner, accountDialogOpen) { mutableStateOf(accountDialogOpen && storageInfo == null) }
-    val online by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val connection by app.serverConnection.state.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(accountDialogOpen, owner, online, lifecycle) {
+    LaunchedEffect(accountDialogOpen, owner, connection.isOffline, lifecycle) {
         if (!accountDialogOpen) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             viewModel.refreshAutoUploadPolicy()

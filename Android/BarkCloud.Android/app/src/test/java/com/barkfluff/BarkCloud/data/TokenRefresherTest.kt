@@ -7,11 +7,14 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.runs
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -103,5 +106,76 @@ class TokenRefresherTest {
 
         assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(result.exceptionOrNull()).code)
         verify(exactly = 0) { session.clearSession() }
+    }
+
+    @Test
+    fun `cancelled waiter does not cancel the shared refresh`() = runTest {
+        val session = mockk<GlobalParam>()
+        every { session.accessToken } returns "expired"
+        every { session.accessTokenExpiresAt } returns 0L
+        every { session.refreshToken } returns "refresh"
+        every { session.saveRefreshedAccessToken(any(), any()) } just runs
+        val calls = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val refresher = TokenRefresher(session) {
+            calls.incrementAndGet()
+            started.complete(Unit)
+            gate.await()
+            TokenRefresher.RefreshedAccessToken("fresh", Long.MAX_VALUE)
+        }
+
+        val impatient = async { refresher.validAccessToken() }
+        started.await()
+        val patient = async { refresher.validAccessToken() }
+        testScheduler.runCurrent()
+        impatient.cancelAndJoin()
+        gate.complete(Unit)
+
+        assertEquals("fresh", patient.await())
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `refresh finished after sign-in to another session does not touch it`() = runTest {
+        val session = mockk<GlobalParam>()
+        var refreshToken = "old"
+        every { session.accessToken } returns "expired"
+        every { session.accessTokenExpiresAt } returns 0L
+        every { session.refreshToken } answers { refreshToken }
+        val refresher = TokenRefresher(session) {
+            refreshToken = "new"
+            throw Status.UNAUTHENTICATED.asException()
+        }
+
+        assertTrue(runCatching { refresher.validAccessToken() }.isFailure)
+        verify(exactly = 0) { session.clearSession() }
+    }
+
+    @Test
+    fun `token refreshed for a finished session is not saved into the next one`() = runTest {
+        val session = mockk<GlobalParam>()
+        var refreshToken: String? = "old"
+        var access: String? = "expired"
+        var expiresAt = 0L
+        every { session.accessToken } answers { access }
+        every { session.accessTokenExpiresAt } answers { expiresAt }
+        every { session.refreshToken } answers { refreshToken }
+        every { session.saveRefreshedAccessToken(any(), any()) } just runs
+        var duringRefresh = {}
+        val refresher = TokenRefresher(session) {
+            duringRefresh()
+            TokenRefresher.RefreshedAccessToken("of the old session", Long.MAX_VALUE)
+        }
+
+        duringRefresh = { refreshToken = null; access = null }
+        assertNull(refresher.validAccessToken())
+
+        refreshToken = "old"
+        access = "expired"
+        duringRefresh = { refreshToken = "new"; access = "of the new session"; expiresAt = Long.MAX_VALUE }
+        assertEquals("of the new session", refresher.validAccessToken())
+
+        verify(exactly = 0) { session.saveRefreshedAccessToken(any(), any()) }
     }
 }

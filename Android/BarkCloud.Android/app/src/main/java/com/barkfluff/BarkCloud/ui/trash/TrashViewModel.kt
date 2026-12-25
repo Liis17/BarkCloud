@@ -9,11 +9,13 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.TrashItem
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.selection.BatchOutcome
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
+import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +29,8 @@ data class TrashUiState(
     val items: List<TrashItem> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val isRefreshing: Boolean = false,
     val isProcessing: Boolean = false,
     val selected: Set<String> = emptySet(),
@@ -45,7 +49,7 @@ class TrashViewModel(
     private val _state = MutableStateFlow(TrashUiState())
     val state: StateFlow<TrashUiState> = _state.asStateFlow()
 
-    private var cursorDeletedAt: Long? = null
+    private var cursorDeletedAt: Timestamp? = null
     private var cursorEntryId: String = ""
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -88,7 +92,7 @@ class TrashViewModel(
             try {
                 val page = cloudRepository.listTrash(limit = 50)
                 if (generation != requestGeneration) return@launch
-                cursorDeletedAt = page.nextCursorDeletedAtMillis
+                cursorDeletedAt = page.nextCursorDeletedAt
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
                     if (generation != requestGeneration) it else it.copy(
@@ -97,6 +101,7 @@ class TrashViewModel(
                         isLoadingMore = false,
                         items = page.items,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = page.savedAtMillis,
                     )
                 }
             } catch (e: CancellationException) {
@@ -116,6 +121,7 @@ class TrashViewModel(
                             listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                             items = if (denied) emptyList() else it.items,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -139,11 +145,11 @@ class TrashViewModel(
             try {
                 val page = cloudRepository.listTrash(
                     limit = 50,
-                    cursorDeletedAtMillis = requestedCursorDeletedAt,
+                    cursorDeletedAt = requestedCursorDeletedAt,
                     cursorEntryId = requestedCursorEntryId,
                 )
                 if (generation != requestGeneration) return@launch
-                cursorDeletedAt = page.nextCursorDeletedAtMillis
+                cursorDeletedAt = page.nextCursorDeletedAt
                 cursorEntryId = page.nextCursorEntryId
                 _state.update {
                     if (generation != requestGeneration) return@update it
@@ -152,6 +158,7 @@ class TrashViewModel(
                         isLoadingMore = false,
                         items = it.items + page.items.filter { item -> existingIds.add(item.id) },
                         canLoadMore = page.hasMore,
+                        savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                         listErrorRes = null,
                     )
                 }
@@ -171,6 +178,7 @@ class TrashViewModel(
                             listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                             items = if (denied) emptyList() else it.items,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -187,7 +195,10 @@ class TrashViewModel(
         } else reload()
     }
 
-    fun restore(entryId: String) = act(entryId) { cloudRepository.restoreFromTrash(entryId) }
+    fun restore(entryId: String) {
+        val fileId = _state.value.items.firstOrNull { it.id == entryId }?.fileId
+        act(entryId) { cloudRepository.restoreFromTrash(entryId, fileId) }
+    }
     fun deleteForever(entryId: String) = act(entryId) { cloudRepository.deleteFromTrash(entryId) }
 
     private fun act(entryId: String, action: suspend () -> Unit) {
@@ -224,6 +235,7 @@ class TrashViewModel(
                         items = emptyList(),
                         selected = emptySet(),
                         canLoadMore = false,
+                        savedAtMillis = null,
                     )
                 }
             } catch (e: CancellationException) {
@@ -254,7 +266,8 @@ class TrashViewModel(
 
     /** Восстанавливает выбранные; неудачные остаются выбранными. */
     fun restoreSelected() = runBatch {
-        val outcome = runCloudBatch(_state.value.selected) { cloudRepository.restoreFromTrash(it) }
+        val fileIds = _state.value.items.associate { it.id to it.fileId }
+        val outcome = runCloudBatch(_state.value.selected) { cloudRepository.restoreFromTrash(it, fileIds[it]) }
         applyOutcome(outcome)
     }
 
