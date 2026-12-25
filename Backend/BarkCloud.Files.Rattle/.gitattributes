@@ -1,0 +1,2 @@
+*.sh text eol=lf
+src/schema.sql text eol=lf
