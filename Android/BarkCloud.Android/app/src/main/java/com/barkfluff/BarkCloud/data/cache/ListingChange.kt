@@ -54,6 +54,9 @@ internal data class ListingChange(
             reveals = setOfNotNull(entryId, fileId),
         )
 
+        /** Архив создаётся сразу в корзине. */
+        fun archiveCreated() = groups(ListingGroup.TRASH)
+
         /** null — папку выбирает сервер. */
         fun fileAttached(directoryId: String?) =
             ListingChange(directories(directoryId) + setOf(ListingGroup.MEDIA.name, ListingGroup.DYNAMIC.name))

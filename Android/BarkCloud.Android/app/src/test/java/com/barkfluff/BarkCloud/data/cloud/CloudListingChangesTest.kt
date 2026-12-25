@@ -120,6 +120,7 @@ class CloudListingChangesTest {
         coEvery { cloudStub.restoreFromTrash(any(), any()) } returns ok
         coEvery { cloudStub.deleteFromTrash(any(), any()) } returns ok
         coEvery { cloudStub.emptyTrash(any(), any()) } returns ok
+        coEvery { cloudStub.createArchive(any(), any()) } returns CreateArchiveResponse.getDefaultInstance()
         coEvery { albumStub.createAlbum(any(), any()) } returns AlbumInfo.getDefaultInstance()
         coEvery { albumStub.updateAlbum(any(), any()) } returns AlbumInfo.getDefaultInstance()
         coEvery { albumStub.deleteAlbum(any(), any()) } returns ok
@@ -222,6 +223,8 @@ class CloudListingChangesTest {
         assertDrops(expected) { cloud.deleteFromTrash("e0") }
         assertDrops(expected) { cloud.emptyTrash() }
     }
+
+    @Test fun `archive goes straight to trash`() = assertDrops(setOf("TRASH")) { cloud.createPhotoArchive(listOf("f1", "f2")) }
 
     @Test fun `restore`() {
         assertDrops(pages.keys - "PATHS") { cloud.restoreFromTrash("e1", "f1") }

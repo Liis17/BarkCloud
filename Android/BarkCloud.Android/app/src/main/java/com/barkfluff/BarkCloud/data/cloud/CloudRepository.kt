@@ -344,7 +344,9 @@ class CloudRepository(
 
     suspend fun createPhotoArchive(ids: List<String>): barkcloud.files.FilesApiOuterClass.CreateArchiveResponse {
         require(ids.size > 1)
-        return grpc.cloudStub().createArchive(barkcloud.files.FilesApiOuterClass.CreateArchiveRequest.newBuilder().addAllFileIds(ids.distinct()).build())
+        return listings.applying(ListingChange.archiveCreated()) {
+            grpc.cloudStub().createArchive(barkcloud.files.FilesApiOuterClass.CreateArchiveRequest.newBuilder().addAllFileIds(ids.distinct()).build())
+        }
     }
 
     suspend fun mediaFavorite(asset: MediaAsset): Boolean? {
