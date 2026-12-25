@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, blobs, cloud, dynamic, gallery, gate, music, search, shares, stats, uploads};
+use crate::{albums, archive, blobs, cloud, dynamic, gallery, gate, music, search, shares, stats, uploads};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -82,6 +82,7 @@ fn find_cloud(name: &str) -> Option<Handler> {
         "ListUserImages" => gallery::list_user_images,
         "ListUserMedia" => gallery::list_user_media,
         "GetUserMediaStats" => gallery::get_user_media_stats,
+        "CreateArchive" => archive::create_archive,
         "DeleteUserMedia" => cloud::delete_user_media,
         "GetPath" => cloud::get_path,
         "ListFileActivity" => cloud::list_file_activity,

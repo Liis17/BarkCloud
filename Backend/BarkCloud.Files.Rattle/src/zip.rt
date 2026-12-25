@@ -1,0 +1,263 @@
+//! Writing ZIP archives.
+//!
+//! The size and checksum of a file follow it, as they are only known by then. A file that may take 4 GiB or more gets
+//! the fields of ZIP64.
+
+use crate::clock;
+use crate::deflate::Deflater;
+
+const FLAGS: u16 = 0x0808;
+const DEFLATED: u16 = 8;
+const LARGE: u32 = u32::MAX;
+/// From this size on, a file is written with ZIP64. It leaves room for what can't be compressed.
+const LARGE_FROM: u64 = 0xf000_0000;
+
+/// The checksum of PNG and ZIP.
+#[derive(Drop)]
+pub struct Crc {
+    /// The effect of a byte that is followed by as many zeros as the table's place.
+    tables: Vec<[u32; 256]>,
+}
+
+impl Crc {
+    pub fn new() -> Crc {
+        let mut first = [0u32; 256];
+        for (byte, place) in first.iter_mut().enumerate() {
+            let mut value = u32::try_from(byte).unwrap_or(0);
+            for _ in 0..8 {
+                value = value.wrapping_shr(1) ^ if value & 1 == 1 { 0xedb8_8320 } else { 0 };
+            }
+            *place = value;
+        }
+        let mut tables = vec![first];
+        let mut last = first;
+        for _ in 1..8 {
+            for place in last.iter_mut() {
+                *place = place.wrapping_shr(8) ^ look_up(&first, *place);
+            }
+            tables.push(last);
+        }
+        Crc { tables }
+    }
+
+    /// Continues a checksum, which starts at zero.
+    pub fn update(&self, checksum: u32, bytes: &[u8]) -> u32 {
+        let mut value = !checksum;
+        let mut rest = bytes;
+        if let [t0, t1, t2, t3, t4, t5, t6, t7] = self.tables.as_slice() {
+            while let Some((now, later)) = rest.split_at_checked(8) && let [a, b, c, d, e, f, g, h] = now {
+                let low = value ^ u32::from_le_bytes([*a, *b, *c, *d]);
+                value = look_up(t7, low)
+                    ^ look_up(t6, low.wrapping_shr(8))
+                    ^ look_up(t5, low.wrapping_shr(16))
+                    ^ look_up(t4, low.wrapping_shr(24))
+                    ^ look_up(t3, u32::from(*e))
+                    ^ look_up(t2, u32::from(*f))
+                    ^ look_up(t1, u32::from(*g))
+                    ^ look_up(t0, u32::from(*h));
+                rest = later;
+            }
+            for byte in rest {
+                value = value.wrapping_shr(8) ^ look_up(t0, value ^ u32::from(*byte));
+            }
+        }
+        !value
+    }
+}
+
+#[inline]
+fn look_up(table: &[u32; 256], value: u32) -> u32 {
+    let [index, ..] = value.to_le_bytes();
+    table.get(usize::from(index)).copied().unwrap_or(0)
+}
+
+#[derive(Drop)]
+struct Entry {
+    name: String,
+    offset: u64,
+    is_large: bool,
+    checksum: u32,
+    size: u64,
+    packed: u64,
+}
+
+/// Turns files into the bytes of an archive, which the caller takes from `output`.
+#[derive(Drop)]
+pub struct Archive {
+    pub output: Vec<u8>,
+    /// How many bytes have been taken.
+    taken: u64,
+    entries: Vec<Entry>,
+    deflater: Deflater,
+    crc: Crc,
+    /// The date and time of every file, in the format of DOS.
+    time: [u8; 4],
+}
+
+fn count(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(0)
+}
+
+fn small(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(LARGE)
+}
+
+impl Archive {
+    /// Its files get this time.
+    pub fn new(now: i64) -> Archive {
+        let part = |value: i64, shift: u32| u16::try_from(value).unwrap_or(0).wrapping_shl(shift);
+        let (year, month, day) = clock::date_of(now);
+        let second = now.div_euclid(clock::SECOND);
+        let days = part(year.wrapping_sub(1980), 9) | part(month, 5) | part(day, 0);
+        let seconds = part(second.div_euclid(3600).rem_euclid(24), 11)
+            | part(second.div_euclid(60).rem_euclid(60), 5)
+            | part(second.rem_euclid(60).wrapping_shr(1), 0);
+        let ([a, b], [c, d]) = (seconds.to_le_bytes(), days.to_le_bytes());
+        Archive {
+            output: Vec::new(),
+            taken: 0,
+            entries: Vec::new(),
+            deflater: Deflater::new(),
+            crc: Crc::new(),
+            time: [a, b, c, d],
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.taken.wrapping_add(count(self.output.len()))
+    }
+
+    /// Notes that `output` has been written somewhere.
+    pub fn clear(&mut self) {
+        self.taken = self.position();
+        self.output.clear();
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_start(&mut self, version: u16) {
+        self.u16(version);
+        self.u16(FLAGS);
+        self.u16(DEFLATED);
+        self.output.extend_from_slice(&self.time);
+    }
+
+    /// Starts a file of about `size` bytes.
+    pub fn start(&mut self, name: &str, size: u64) {
+        let is_large = size >= LARGE_FROM;
+        let offset = self.position();
+        self.u32(0x0403_4b50);
+        self.put_start(if is_large { 45 } else { 20 });
+        self.u32(0);
+        self.u32(if is_large { LARGE } else { 0 });
+        self.u32(if is_large { LARGE } else { 0 });
+        self.u16(u16::try_from(name.len()).unwrap_or(0));
+        self.u16(if is_large { 20 } else { 0 });
+        self.output.extend_from_slice(name.as_bytes());
+        if is_large {
+            self.u16(1);
+            self.u16(16);
+            self.u64(0);
+            self.u64(0);
+        }
+        let packed = self.position();
+        self.entries.push(Entry { name: name.to_string(), offset, is_large, checksum: 0, size: 0, packed });
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        if let Some(entry) = self.entries.last_mut() {
+            entry.checksum = self.crc.update(entry.checksum, bytes);
+            entry.size = entry.size.wrapping_add(count(bytes.len()));
+        }
+        self.deflater.write(bytes, &mut self.output);
+    }
+
+    pub fn end(&mut self) {
+        self.deflater.finish(&mut self.output);
+        let end = self.position();
+        let Some(entry) = self.entries.last_mut() else { return };
+        entry.packed = end.wrapping_sub(entry.packed);
+        let (checksum, packed, size, is_large) = (entry.checksum, entry.packed, entry.size, entry.is_large);
+        self.u32(0x0807_4b50);
+        self.u32(checksum);
+        if is_large {
+            self.u64(packed);
+            self.u64(size);
+        } else {
+            self.u32(small(packed));
+            self.u32(small(size));
+        }
+    }
+
+    /// Writes the directory of the archive.
+    pub fn finish(&mut self) {
+        let start = self.position();
+        let entries = std::mem::take(&mut self.entries);
+        for entry in &entries {
+            let has_far_offset = entry.offset >= u64::from(LARGE);
+            self.u32(0x0201_4b50);
+            // Made on Unix, so that names are read as UTF-8.
+            self.u16(0x0300 | 45);
+            self.put_start(if entry.is_large || has_far_offset { 45 } else { 20 });
+            self.u32(entry.checksum);
+            self.u32(if entry.is_large { LARGE } else { small(entry.packed) });
+            self.u32(if entry.is_large { LARGE } else { small(entry.size) });
+            self.u16(u16::try_from(entry.name.len()).unwrap_or(0));
+            let fields = (if entry.is_large { 16u16 } else { 0 }).wrapping_add(if has_far_offset { 8 } else { 0 });
+            self.u16(if fields > 0 { fields.wrapping_add(4) } else { 0 });
+            self.u16(0);
+            self.u16(0);
+            self.u16(0);
+            // A plain file that its owner may write, and others may read.
+            self.u32(0o100_644u32.wrapping_shl(16));
+            self.u32(small(entry.offset));
+            self.output.extend_from_slice(entry.name.as_bytes());
+            if fields > 0 {
+                self.u16(1);
+                self.u16(fields);
+                if entry.is_large {
+                    self.u64(entry.size);
+                    self.u64(entry.packed);
+                }
+                if has_far_offset {
+                    self.u64(entry.offset);
+                }
+            }
+        }
+        let end = self.position();
+        let files = count(entries.len());
+        if end >= u64::from(LARGE) || files >= 0xffff {
+            self.u32(0x0606_4b50);
+            self.u64(44);
+            self.u16(45);
+            self.u16(45);
+            self.u32(0);
+            self.u32(0);
+            self.u64(files);
+            self.u64(files);
+            self.u64(end.wrapping_sub(start));
+            self.u64(start);
+            self.u32(0x0706_4b50);
+            self.u32(0);
+            self.u64(end);
+            self.u32(1);
+        }
+        self.u32(0x0605_4b50);
+        self.u32(0);
+        self.u16(u16::try_from(files).unwrap_or(u16::MAX));
+        self.u16(u16::try_from(files).unwrap_or(u16::MAX));
+        self.u32(small(end.wrapping_sub(start)));
+        self.u32(small(start));
+        self.u16(0);
+    }
+}

@@ -33,8 +33,12 @@ impl Temporary {
     /// Only makes up a name for it.
     #[unconfined]
     pub fn new(app: &App, purpose: &str, extension: &str) -> Result<Temporary, Failure> {
-        let folder = folder(app);
-        if let Err(error) = fs::create_dir_all(folder.as_str()) {
+        Temporary::within(&folder(app), purpose, extension)
+    }
+
+    #[unconfined]
+    pub fn within(folder: &str, purpose: &str, extension: &str) -> Result<Temporary, Failure> {
+        if let Err(error) = fs::create_dir_all(folder) {
             return failure::other(&format!("Could not create {folder}: {error}"));
         }
         let name = id::show_plain(id::new());

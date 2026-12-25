@@ -21,7 +21,7 @@ from google.protobuf.json_format import MessageToDict
 
 import common
 
-CASES = ["cloud", "sharing", "folders", "music", "search", "uploads", "blobs"]
+CASES = ["cloud", "sharing", "folders", "music", "search", "uploads", "blobs", "archive"]
 ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)$")
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{22}$")

@@ -1,0 +1,286 @@
+//! Decompression of the DEFLATE format.
+
+use crate::deflate::{DISTANCE_BASES, DISTANCE_BITS, LENGTH_BASES, LENGTH_BITS, LENGTH_ORDER};
+
+/// Codes up to this length are looked up at once.
+const QUICK: u32 = 10;
+
+#[derive(Drop)]
+struct Input<'a> {
+    rest: &'a [u8],
+    pending: u64,
+    count: u32,
+}
+
+impl<'a> Input<'a> {
+    /// Makes sure that 32 bits are there, which are zeros after the end.
+    #[inline]
+    fn fill(&mut self) {
+        if self.count >= 32 {
+            return;
+        }
+        if let Some((now, later)) = self.rest.split_at_checked(4) && let [a, b, c, d] = now {
+            self.pending |= u64::from(u32::from_le_bytes([*a, *b, *c, *d])).wrapping_shl(self.count);
+            self.count = self.count.wrapping_add(32);
+            self.rest = later;
+            return;
+        }
+        while self.count < 32 && let Some((byte, later)) = self.rest.split_first() {
+            self.pending |= u64::from(*byte).wrapping_shl(self.count);
+            self.count = self.count.wrapping_add(8);
+            self.rest = later;
+        }
+    }
+
+    /// The next bits without taking them.
+    #[inline]
+    fn peek(&self, count: u32) -> u32 {
+        let mask = 1u64.wrapping_shl(count).wrapping_sub(1);
+        u32::try_from(self.pending & mask).unwrap_or(0)
+    }
+
+    #[inline]
+    fn skip(&mut self, count: u32) -> Option<()> {
+        self.count = self.count.checked_sub(count)?;
+        self.pending = self.pending.wrapping_shr(count);
+        Some(())
+    }
+
+    #[inline]
+    fn take(&mut self, count: u32) -> Option<u32> {
+        self.fill();
+        let value = self.peek(count);
+        self.skip(count)?;
+        Some(value)
+    }
+
+    #[inline]
+    fn take_size(&mut self, count: u32) -> Option<usize> {
+        usize::try_from(self.take(count)?).ok()
+    }
+}
+
+#[derive(Drop)]
+struct Code {
+    /// The symbol and above it the length, or zero for longer codes.
+    quick: Vec<u16>,
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Code {
+    fn new(lengths: &[u8]) -> Option<Code> {
+        let mut counts = [0u16; 16];
+        for length in lengths {
+            let count = counts.get_mut(usize::from(*length))?;
+            *count = count.wrapping_add(1);
+        }
+        if let Some(count) = counts.get_mut(0) {
+            *count = 0;
+        }
+        let mut left = 1i32;
+        let mut starts = [0usize; 17];
+        let mut total = 0usize;
+        let mut firsts = [0u32; 17];
+        let mut first = 0u32;
+        for (length, count) in counts.iter().enumerate() {
+            if let Some(start) = starts.get_mut(length) {
+                *start = total;
+            }
+            first = first.wrapping_shl(1);
+            if let Some(place) = firsts.get_mut(length) {
+                *place = first;
+            }
+            first = first.wrapping_add(u32::from(*count));
+            total = total.wrapping_add(usize::from(*count));
+            if length > 0 {
+                left = left.wrapping_mul(2).wrapping_sub(i32::from(*count));
+                if left < 0 {
+                    return None;
+                }
+            }
+        }
+        let mut symbols = vec![0u16; total];
+        let mut quick = vec![0u16; 1usize.wrapping_shl(QUICK)];
+        for (symbol, length) in lengths.iter().enumerate() {
+            if *length == 0 {
+                continue;
+            }
+            let symbol = u16::try_from(symbol).ok()?;
+            let start = starts.get_mut(usize::from(*length))?;
+            *symbols.get_mut(*start)? = symbol;
+            *start = start.wrapping_add(1);
+            let first = firsts.get_mut(usize::from(*length))?;
+            let bits = u32::from(*length);
+            let code = first.reverse_bits().wrapping_shr(32u32.wrapping_sub(bits));
+            *first = first.wrapping_add(1);
+            if bits <= QUICK {
+                let step = 1usize.wrapping_shl(bits);
+                let entry = symbol | u16::from(*length).wrapping_shl(12);
+                // Length 10 doesn't lose its bits there, as it takes four.
+                for place in quick.iter_mut().skip(usize::try_from(code).ok()?).step_by(step) {
+                    *place = entry;
+                }
+            }
+        }
+        Some(Code { quick, counts, symbols })
+    }
+
+    #[inline]
+    fn read(&self, input: &mut Input<'_>) -> Option<usize> {
+        input.fill();
+        let entry = self.quick.get(usize::try_from(input.peek(QUICK)).ok()?).copied()?;
+        if entry != 0 {
+            input.skip(u32::from(entry.wrapping_shr(12)))?;
+            return Some(usize::from(entry & 0xfff));
+        }
+        self.read_slowly(input)
+    }
+
+    fn read_slowly(&self, input: &mut Input<'_>) -> Option<usize> {
+        let (mut code, mut first, mut index) = (0u32, 0u32, 0u32);
+        for count in self.counts.iter().skip(1) {
+            code |= input.peek(1);
+            input.skip(1)?;
+            let count = u32::from(*count);
+            if code < first.wrapping_add(count) {
+                let place = index.wrapping_add(code.wrapping_sub(first));
+                return self.symbols.get(usize::try_from(place).ok()?).map(|symbol| usize::from(*symbol));
+            }
+            index = index.wrapping_add(count);
+            first = first.wrapping_add(count).wrapping_shl(1);
+            code = code.wrapping_shl(1);
+        }
+        None
+    }
+}
+
+fn read_codes(input: &mut Input<'_>) -> Option<(Code, Code)> {
+    let literals = input.take_size(5)?.wrapping_add(257);
+    let distances = input.take_size(5)?.wrapping_add(1);
+    let count = input.take_size(4)?.wrapping_add(4);
+    let mut lengths = [0u8; 19];
+    for symbol in LENGTH_ORDER.iter().take(count) {
+        *lengths.get_mut(usize::from(*symbol))? = u8::try_from(input.take(3)?).ok()?;
+    }
+    let code = Code::new(&lengths)?;
+    let total = literals.wrapping_add(distances);
+    let mut lengths: Vec<u8> = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let symbol = code.read(input)?;
+        let (value, count) = match symbol {
+            16 => (lengths.last().copied()?, input.take_size(2)?.wrapping_add(3)),
+            17 => (0, input.take_size(3)?.wrapping_add(3)),
+            18 => (0, input.take_size(7)?.wrapping_add(11)),
+            _ => (u8::try_from(symbol).ok()?, 1),
+        };
+        for _ in 0..count {
+            lengths.push(value);
+        }
+    }
+    let (literals, rest) = lengths.split_at_checked(literals)?;
+    Some((Code::new(literals)?, Code::new(rest.get(..distances)?)?))
+}
+
+fn fixed_codes() -> Option<(Code, Code)> {
+    let mut lengths = vec![8u8; 288];
+    for (symbol, length) in lengths.iter_mut().enumerate() {
+        if (144..256).contains(&symbol) {
+            *length = 9;
+        } else if (256..280).contains(&symbol) {
+            *length = 7;
+        }
+    }
+    Some((Code::new(&lengths)?, Code::new(&[5u8; 30])?))
+}
+
+/// Repeats what is `distance` bytes before the end.
+#[inline]
+fn repeat(output: &mut Vec<u8>, distance: usize, length: usize) -> Option<()> {
+    let start = output.len().checked_sub(distance)?;
+    if distance >= length {
+        output.extend_from_within(start..start.wrapping_add(length));
+        return Some(());
+    }
+    if distance == 1 {
+        let byte = output.last().copied()?;
+        output.resize(output.len().wrapping_add(length), byte);
+        return Some(());
+    }
+    let mut position = start;
+    for _ in 0..length {
+        output.push(output.get(position).copied()?);
+        position = position.wrapping_add(1);
+    }
+    Some(())
+}
+
+/// Decompresses a stream, and gives what was read up to the first mistake or `limit` bytes, and whether it is all.
+pub fn inflate_some(compressed: &[u8], limit: usize) -> (Vec<u8>, bool) {
+    let mut output = Vec::new();
+    let mut input = Input { rest: compressed, pending: 0, count: 0 };
+    let is_whole = inflate_into(&mut input, limit, &mut output).is_some();
+    (output, is_whole)
+}
+
+/// Decompresses a whole stream.
+pub fn inflate(compressed: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let (output, is_whole) = inflate_some(compressed, limit);
+    if is_whole { Some(output) } else { None }
+}
+
+fn inflate_into(input: &mut Input<'_>, limit: usize, output: &mut Vec<u8>) -> Option<()> {
+    loop {
+        let is_last = input.take(1)? == 1;
+        let codes = match input.take(2)? {
+            0 => {
+                input.skip(input.count % 8)?;
+                let length = input.take_size(16)?;
+                if input.take_size(16)? != !length & 0xffff {
+                    return None;
+                }
+                let mut left = length;
+                while left > 0 && input.count >= 8 {
+                    output.push(u8::try_from(input.peek(8)).ok()?);
+                    input.skip(8)?;
+                    left = left.wrapping_sub(1);
+                }
+                let (now, later) = input.rest.split_at_checked(left)?;
+                output.extend_from_slice(now);
+                input.rest = later;
+                None
+            }
+            1 => Some(fixed_codes()?),
+            2 => Some(read_codes(input)?),
+            _ => return None,
+        };
+        if let Some((literals, distances)) = codes {
+            loop {
+                let symbol = literals.read(input)?;
+                if symbol < 256 {
+                    output.push(u8::try_from(symbol).ok()?);
+                    continue;
+                }
+                if symbol == 256 {
+                    break;
+                }
+                let symbol = symbol.wrapping_sub(257);
+                let extra = input.take_size(u32::from(LENGTH_BITS.get(symbol).copied()?))?;
+                let length = usize::from(LENGTH_BASES.get(symbol).copied()?).wrapping_add(extra);
+                let symbol = distances.read(input)?;
+                let extra = input.take_size(u32::from(DISTANCE_BITS.get(symbol).copied()?))?;
+                let distance = usize::from(DISTANCE_BASES.get(symbol).copied()?).wrapping_add(extra);
+                repeat(output, distance, length)?;
+                if output.len() > limit {
+                    return None;
+                }
+            }
+        }
+        if output.len() > limit {
+            return None;
+        }
+        if is_last {
+            return Some(());
+        }
+    }
+}

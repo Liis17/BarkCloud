@@ -1,0 +1,480 @@
+//! Quick compression into the DEFLATE format, for the archives that we make.
+//!
+//! It looks for repetitions greedily through one table of hashes, and hurries over what doesn't repeat itself, as
+//! most pictures and videos don't.
+
+const HISTORY: usize = 32 * 1024;
+const BLOCK: usize = 128 * 1024;
+const HASH_BITS: u32 = 15;
+const MIN_MATCH: usize = 4;
+const MAX_MATCH: usize = 258;
+const LITERALS: usize = 286;
+const DISTANCES: usize = 30;
+const END: usize = 256;
+const IS_MATCH: u32 = 1 << 31;
+
+/// The order in which a block lists the lengths of its lengths' codes.
+pub const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+pub const LENGTH_BASES: [u16; 29] =
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub const LENGTH_BITS: [u8; 29] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub const DISTANCE_BASES: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+pub const DISTANCE_BITS: [u8; 30] =
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+#[derive(Drop)]
+struct Bits {
+    pending: u64,
+    count: u32,
+}
+
+impl Bits {
+    #[inline]
+    fn put(&mut self, output: &mut Vec<u8>, value: u32, count: u32) {
+        self.pending |= u64::from(value).wrapping_shl(self.count);
+        self.count = self.count.wrapping_add(count);
+        if self.count >= 32 {
+            let [a, b, c, d, _, _, _, _] = self.pending.to_le_bytes();
+            output.extend_from_slice(&[a, b, c, d]);
+            self.pending = self.pending.wrapping_shr(32);
+            self.count = self.count.wrapping_sub(32);
+        }
+    }
+
+    /// Fills up the last byte.
+    fn align(&mut self, output: &mut Vec<u8>) {
+        while self.count > 0 {
+            let [byte, ..] = self.pending.to_le_bytes();
+            output.push(byte);
+            self.pending = self.pending.wrapping_shr(8);
+            self.count = self.count.saturating_sub(8);
+        }
+        self.pending = 0;
+    }
+}
+
+/// A Huffman code: the bits of every symbol, which are reversed, and above them their count.
+#[derive(Drop)]
+struct Code {
+    lengths: Vec<u8>,
+    words: Vec<u32>,
+}
+
+/// The lengths of the best codes that aren't longer than `limit`.
+fn lengths_for(frequencies: &[u32], limit: usize) -> Vec<u8> {
+    let mut lengths = vec![0u8; frequencies.len()];
+    let mut used: Vec<(u32, usize)> = Vec::new();
+    for (symbol, count) in frequencies.iter().enumerate() {
+        if *count > 0 {
+            used.push((*count, symbol));
+        }
+    }
+    if used.len() < 2 {
+        let symbol = used.first().map(|(_, symbol)| *symbol).unwrap_or(0);
+        if let Some(length) = lengths.get_mut(symbol) {
+            *length = 1;
+        }
+        return lengths;
+    }
+    used.sort_unstable();
+
+    // Joins the two rarest nodes over and over. Joined nodes come out in the order of their weights.
+    let leaves = used.len();
+    let mut weights: Vec<u64> = used.iter().map(|(count, _)| u64::from(*count)).collect();
+    let nodes = leaves.saturating_mul(2).saturating_sub(1);
+    let mut parents = vec![0usize; nodes];
+    let (mut leaf, mut joined) = (0usize, leaves);
+    while weights.len() < nodes {
+        let next = weights.len();
+        let mut sum = 0u64;
+        for _ in 0..2 {
+            let of_leaf = if leaf < leaves { weights.get(leaf).copied() } else { None };
+            let of_joined = weights.get(joined).copied();
+            let is_leaf = match (of_leaf, of_joined) {
+                (Some(a), Some(b)) => a <= b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let node = if is_leaf { leaf } else { joined };
+            if is_leaf {
+                leaf = leaf.wrapping_add(1);
+            } else {
+                joined = joined.wrapping_add(1);
+            }
+            sum = sum.saturating_add(weights.get(node).copied().unwrap_or(0));
+            if let Some(parent) = parents.get_mut(node) {
+                *parent = next;
+            }
+        }
+        weights.push(sum);
+    }
+
+    // Counts the depths, and makes room for those that are too deep.
+    let mut depths = vec![0usize; nodes];
+    let mut counts = vec![0u32; limit.saturating_add(1)];
+    for node in (0..nodes.saturating_sub(1)).rev() {
+        let parent = parents.get(node).copied().unwrap_or(0);
+        let depth = depths.get(parent).copied().unwrap_or(0).saturating_add(1);
+        if let Some(place) = depths.get_mut(node) {
+            *place = depth;
+        }
+        if node < leaves && let Some(count) = counts.get_mut(depth.min(limit)) {
+            *count = count.saturating_add(1);
+        }
+    }
+    let shift = |length: usize| u32::try_from(limit.saturating_sub(length)).unwrap_or(0);
+    let mut total = 0u32;
+    for (length, count) in counts.iter().enumerate().skip(1) {
+        total = total.saturating_add(count.wrapping_shl(shift(length)));
+    }
+    let full = 1u32.wrapping_shl(shift(0));
+    while total > full {
+        if let Some(count) = counts.get_mut(limit) {
+            *count = count.saturating_sub(1);
+        }
+        for length in (1..limit).rev() {
+            let Some(count) = counts.get_mut(length) else { break };
+            if *count == 0 {
+                continue;
+            }
+            *count = count.saturating_sub(1);
+            if let Some(longer) = counts.get_mut(length.saturating_add(1)) {
+                *longer = longer.saturating_add(2);
+            }
+            break;
+        }
+        total = total.saturating_sub(1);
+    }
+
+    let mut order = used.iter();
+    for length in (1..=limit).rev() {
+        for _ in 0..counts.get(length).copied().unwrap_or(0) {
+            if let Some((_, symbol)) = order.next() && let Some(place) = lengths.get_mut(*symbol) {
+                *place = u8::try_from(length).unwrap_or(0);
+            }
+        }
+    }
+    lengths
+}
+
+impl Code {
+    fn new(lengths: Vec<u8>) -> Code {
+        let mut counts = [0u32; 17];
+        for length in &lengths {
+            if *length > 0 && let Some(count) = counts.get_mut(usize::from(*length)) {
+                *count = count.wrapping_add(1);
+            }
+        }
+        let mut next = [0u32; 17];
+        let mut code = 0u32;
+        for (length, count) in counts.iter().enumerate() {
+            code = code.wrapping_shl(1);
+            if let Some(place) = next.get_mut(length) {
+                *place = code;
+            }
+            code = code.wrapping_add(*count);
+        }
+        let mut words = Vec::with_capacity(lengths.len());
+        for length in &lengths {
+            let mut word = 0u32;
+            if *length > 0 && let Some(place) = next.get_mut(usize::from(*length)) {
+                let bits = u32::from(*length);
+                word = place.reverse_bits().wrapping_shr(32u32.wrapping_sub(bits)) | bits.wrapping_shl(16);
+                *place = place.wrapping_add(1);
+            }
+            words.push(word);
+        }
+        Code { lengths, words }
+    }
+
+    fn of(frequencies: &[u32], limit: usize) -> Code {
+        Code::new(lengths_for(frequencies, limit))
+    }
+
+    /// How many bits the symbols take.
+    fn cost(&self, frequencies: &[u32]) -> usize {
+        let mut bits = 0usize;
+        for (length, count) in self.lengths.iter().zip(frequencies.iter()) {
+            bits = bits.saturating_add(usize::from(*length).saturating_mul(usize::try_from(*count).unwrap_or(0)));
+        }
+        bits
+    }
+
+    #[inline]
+    fn put(&self, bits: &mut Bits, output: &mut Vec<u8>, symbol: usize) {
+        let word = self.words.get(symbol).copied().unwrap_or(0);
+        bits.put(output, word & 0xffff, word.wrapping_shr(16));
+    }
+}
+
+/// The symbols of lengths and distances.
+#[derive(Drop)]
+struct Symbols {
+    lengths: Vec<u8>,
+    near: Vec<u8>,
+    far: Vec<u8>,
+}
+
+impl Symbols {
+    fn new() -> Symbols {
+        let mut lengths = vec![0u8; 256];
+        for (symbol, base) in LENGTH_BASES.iter().enumerate() {
+            for place in lengths.iter_mut().skip(usize::from(*base).saturating_sub(3)) {
+                *place = u8::try_from(symbol).unwrap_or(0);
+            }
+        }
+        let (mut near, mut far) = (vec![0u8; 256], vec![0u8; 256]);
+        for (symbol, base) in DISTANCE_BASES.iter().enumerate() {
+            let start = usize::from(*base).saturating_sub(1);
+            for place in near.iter_mut().skip(start) {
+                *place = u8::try_from(symbol).unwrap_or(0);
+            }
+            for place in far.iter_mut().skip(start.div_ceil(128)) {
+                *place = u8::try_from(symbol).unwrap_or(0);
+            }
+        }
+        Symbols { lengths, near, far }
+    }
+
+    #[inline]
+    fn length(&self, extra: usize) -> usize {
+        usize::from(self.lengths.get(extra).copied().unwrap_or(0))
+    }
+
+    /// The symbol of a distance less one.
+    #[inline]
+    fn distance(&self, distance: usize) -> usize {
+        let symbol = if distance < 256 { self.near.get(distance) } else { self.far.get(distance.wrapping_shr(7)) };
+        usize::from(symbol.copied().unwrap_or(0))
+    }
+}
+
+/// The parts of a token for a match: its length less three, and its distance less one.
+#[inline]
+fn parts(token: u32) -> (usize, usize) {
+    let length = usize::try_from(token.wrapping_shr(16) & 0xff).unwrap_or(0);
+    (length, usize::try_from(token & 0xffff).unwrap_or(0))
+}
+
+fn offset(value: usize, bases: &[u16], symbol: usize, less: usize) -> u32 {
+    let base = usize::from(bases.get(symbol).copied().unwrap_or(0)).saturating_sub(less);
+    u32::try_from(value.saturating_sub(base)).unwrap_or(0)
+}
+
+#[derive(Drop)]
+pub struct Deflater {
+    /// Up to `HISTORY` bytes that are already compressed, and what comes after them.
+    data: Vec<u8>,
+    start: usize,
+    /// Where each hash was seen last in `data`, plus one.
+    seen: Vec<u32>,
+    tokens: Vec<u32>,
+    symbols: Symbols,
+    bits: Bits,
+}
+
+#[inline]
+fn word_at(data: &[u8], position: usize) -> u32 {
+    match data.get(position..position.wrapping_add(4)) {
+        Some([a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]),
+        _ => 0,
+    }
+}
+
+/// How many bytes are the same at both places.
+#[inline]
+fn common(data: &[u8], earlier: usize, position: usize) -> usize {
+    let limit = MAX_MATCH.min(data.len().saturating_sub(position));
+    let first = data.get(earlier..earlier.saturating_add(limit)).unwrap_or(&[]);
+    let second = data.get(position..position.saturating_add(limit)).unwrap_or(&[]);
+    let mut length = 0usize;
+    for (a, b) in first.iter().zip(second.iter()) {
+        if *a != *b {
+            break;
+        }
+        length = length.wrapping_add(1);
+    }
+    length
+}
+
+impl Deflater {
+    pub fn new() -> Deflater {
+        Deflater {
+            data: Vec::with_capacity(HISTORY.saturating_add(BLOCK)),
+            start: 0,
+            seen: vec![0u32; 1usize.wrapping_shl(HASH_BITS)],
+            tokens: Vec::new(),
+            symbols: Symbols::new(),
+            bits: Bits { pending: 0, count: 0 },
+        }
+    }
+
+    pub fn write(&mut self, input: &[u8], output: &mut Vec<u8>) {
+        let mut rest = input;
+        while !rest.is_empty() {
+            let room = self.start.saturating_add(BLOCK).saturating_sub(self.data.len());
+            let Some((now, later)) = rest.split_at_checked(room.min(rest.len())) else { return };
+            self.data.extend_from_slice(now);
+            rest = later;
+            if now.len() == room {
+                self.compress(false, output);
+            }
+        }
+    }
+
+    /// Writes what is left, and gets ready for the next stream.
+    pub fn finish(&mut self, output: &mut Vec<u8>) {
+        self.compress(true, output);
+        self.bits.align(output);
+        self.data.clear();
+        self.start = 0;
+        self.seen.fill(0);
+    }
+
+    fn find_tokens(&mut self) {
+        self.tokens.clear();
+        let data = self.data.as_slice();
+        let end = data.len();
+        let mut position = self.start;
+        // How much has been passed by since the last match.
+        let mut misses = 0usize;
+        while position < end {
+            let word = word_at(data, position);
+            let hash = word.wrapping_mul(0x9e37_79b1).wrapping_shr(32u32.wrapping_sub(HASH_BITS));
+            let mut length = 0usize;
+            let mut earlier = 0usize;
+            if end.wrapping_sub(position) >= MIN_MATCH
+                && let Some(place) = self.seen.get_mut(usize::try_from(hash).unwrap_or(0))
+            {
+                let found = usize::try_from(*place).unwrap_or(0);
+                *place = u32::try_from(position.wrapping_add(1)).unwrap_or(0);
+                if found > 0 {
+                    earlier = found.wrapping_sub(1);
+                    if position.wrapping_sub(earlier) <= HISTORY && word_at(data, earlier) == word {
+                        length = common(data, earlier, position);
+                    }
+                }
+            }
+            if length >= MIN_MATCH {
+                let distance = u32::try_from(position.wrapping_sub(earlier).wrapping_sub(1)).unwrap_or(0);
+                let extra = u32::try_from(length.wrapping_sub(3)).unwrap_or(0);
+                self.tokens.push(IS_MATCH | extra.wrapping_shl(16) | distance);
+                position = position.wrapping_add(length);
+                misses = 0;
+            } else {
+                let step = misses.wrapping_shr(5).wrapping_add(1).min(end.wrapping_sub(position));
+                for byte in data.get(position..position.wrapping_add(step)).unwrap_or(&[]) {
+                    self.tokens.push(u32::from(*byte));
+                }
+                position = position.wrapping_add(step);
+                misses = misses.wrapping_add(step);
+            }
+        }
+    }
+
+    fn compress(&mut self, is_last: bool, output: &mut Vec<u8>) {
+        self.find_tokens();
+        let mut literals = vec![0u32; LITERALS];
+        let mut distances = vec![0u32; DISTANCES];
+        let count = |counts: &mut Vec<u32>, symbol: usize| {
+            if let Some(count) = counts.get_mut(symbol) {
+                *count = count.wrapping_add(1);
+            }
+        };
+        let mut extra_bits = 0usize;
+        for token in &self.tokens {
+            if *token & IS_MATCH == 0 {
+                count(&mut literals, usize::try_from(*token).unwrap_or(0));
+                continue;
+            }
+            let (length, distance) = parts(*token);
+            let (length, distance) = (self.symbols.length(length), self.symbols.distance(distance));
+            count(&mut literals, length.wrapping_add(257));
+            count(&mut distances, distance);
+            extra_bits = extra_bits
+                .wrapping_add(usize::from(LENGTH_BITS.get(length).copied().unwrap_or(0)))
+                .wrapping_add(usize::from(DISTANCE_BITS.get(distance).copied().unwrap_or(0)));
+        }
+        count(&mut literals, END);
+        let literal = Code::of(&literals, 15);
+        let distance = Code::of(&distances, 15);
+
+        let mut lengths = vec![0u32; 19];
+        for length in literal.lengths.iter().chain(distance.lengths.iter()) {
+            count(&mut lengths, usize::from(*length));
+        }
+        let length = Code::of(&lengths, 7);
+        let header = length.cost(&lengths).saturating_add(17).saturating_add(19 * 3);
+        let cost = header
+            .saturating_add(literal.cost(&literals))
+            .saturating_add(distance.cost(&distances))
+            .saturating_add(extra_bits);
+        let raw = self.data.get(self.start..).unwrap_or(&[]);
+        if cost.wrapping_shr(3) >= raw.len() {
+            store(raw, is_last, &mut self.bits, output);
+        } else {
+            let bits = &mut self.bits;
+            bits.put(output, if is_last { 1 } else { 0 }, 1);
+            bits.put(output, 2, 2);
+            bits.put(output, 29, 5);
+            bits.put(output, 29, 5);
+            bits.put(output, 15, 4);
+            for symbol in LENGTH_ORDER {
+                let length = length.lengths.get(usize::from(symbol)).copied().unwrap_or(0);
+                bits.put(output, u32::from(length), 3);
+            }
+            for symbol in literal.lengths.iter().chain(distance.lengths.iter()) {
+                length.put(bits, output, usize::from(*symbol));
+            }
+            for token in &self.tokens {
+                if *token & IS_MATCH == 0 {
+                    literal.put(bits, output, usize::try_from(*token).unwrap_or(0));
+                    continue;
+                }
+                let (extra, away) = parts(*token);
+                let symbol = self.symbols.length(extra);
+                literal.put(bits, output, symbol.wrapping_add(257));
+                let count = u32::from(LENGTH_BITS.get(symbol).copied().unwrap_or(0));
+                bits.put(output, offset(extra, &LENGTH_BASES, symbol, 3), count);
+                let symbol = self.symbols.distance(away);
+                distance.put(bits, output, symbol);
+                let count = u32::from(DISTANCE_BITS.get(symbol).copied().unwrap_or(0));
+                bits.put(output, offset(away, &DISTANCE_BASES, symbol, 1), count);
+            }
+            literal.put(bits, output, END);
+        }
+
+        // Moves the history to the front.
+        let dropped = self.data.len().saturating_sub(HISTORY);
+        self.data.drain(..dropped);
+        self.start = self.data.len();
+        let dropped = u32::try_from(dropped).unwrap_or(0);
+        for place in self.seen.iter_mut() {
+            *place = place.saturating_sub(dropped);
+        }
+    }
+}
+
+/// Writes blocks that aren't compressed.
+fn store(raw: &[u8], is_last: bool, bits: &mut Bits, output: &mut Vec<u8>) {
+    let mut rest = raw;
+    loop {
+        let Some((now, later)) = rest.split_at_checked(rest.len().min(0xffff)) else { return };
+        rest = later;
+        bits.put(output, if is_last && rest.is_empty() { 1 } else { 0 }, 1);
+        bits.put(output, 0, 2);
+        bits.align(output);
+        let length = u16::try_from(now.len()).unwrap_or(0);
+        output.extend_from_slice(&length.to_le_bytes());
+        output.extend_from_slice(&(!length).to_le_bytes());
+        output.extend_from_slice(now);
+        if rest.is_empty() {
+            return;
+        }
+    }
+}
