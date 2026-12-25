@@ -269,9 +269,9 @@ class CloudRepository(
         }
     }
 
-    /** [directoryId] — исходная папка записи, если она известна. */
-    suspend fun moveFileEntry(entryId: String, newDirectoryId: String, directoryId: String? = null) {
-        listings.applying(ListingChange.fileMoved(directoryId, newDirectoryId)) {
+    /** [sourceDirectoryId] — папка, из которой перемещается запись, если она известна. */
+    suspend fun moveFileEntry(entryId: String, newDirectoryId: String, sourceDirectoryId: String? = null) {
+        listings.applying(ListingChange.fileMoved(sourceDirectoryId, newDirectoryId)) {
             grpc.cloudStub().moveFileEntry(
                 MoveFileEntryRequest.newBuilder().setEntryId(entryId).setNewDirectoryId(newDirectoryId).build()
             )
