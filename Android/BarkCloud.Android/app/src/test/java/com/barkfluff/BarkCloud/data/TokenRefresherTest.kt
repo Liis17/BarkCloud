@@ -7,8 +7,10 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.runs
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -102,6 +104,50 @@ class TokenRefresherTest {
         val result = runCatching { refresher.validAccessToken() }
 
         assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(result.exceptionOrNull()).code)
+        verify(exactly = 0) { session.clearSession() }
+    }
+
+    @Test
+    fun `cancelled waiter does not cancel the shared refresh`() = runTest {
+        val session = mockk<GlobalParam>()
+        every { session.accessToken } returns "expired"
+        every { session.accessTokenExpiresAt } returns 0L
+        every { session.refreshToken } returns "refresh"
+        every { session.saveRefreshedAccessToken(any(), any()) } just runs
+        val calls = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val refresher = TokenRefresher(session) {
+            calls.incrementAndGet()
+            started.complete(Unit)
+            gate.await()
+            TokenRefresher.RefreshedAccessToken("fresh", Long.MAX_VALUE)
+        }
+
+        val impatient = async { refresher.validAccessToken() }
+        started.await()
+        val patient = async { refresher.validAccessToken() }
+        testScheduler.runCurrent()
+        impatient.cancelAndJoin()
+        gate.complete(Unit)
+
+        assertEquals("fresh", patient.await())
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `refresh finished after sign-in to another session does not touch it`() = runTest {
+        val session = mockk<GlobalParam>()
+        var refreshToken = "old"
+        every { session.accessToken } returns "expired"
+        every { session.accessTokenExpiresAt } returns 0L
+        every { session.refreshToken } answers { refreshToken }
+        val refresher = TokenRefresher(session) {
+            refreshToken = "new"
+            throw Status.UNAUTHENTICATED.asException()
+        }
+
+        assertTrue(runCatching { refresher.validAccessToken() }.isFailure)
         verify(exactly = 0) { session.clearSession() }
     }
 }

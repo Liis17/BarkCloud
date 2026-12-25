@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Управляет gRPC-каналами ко всем сервисам. На каждый адрес — один кэшированный
- * канал (OkHttp-транспорт + интерсепторы [AuthInterceptor] и [ClientMetadataInterceptor]),
+ * канал (OkHttp-транспорт + интерсепторы [AuthInterceptor], [ClientMetadataInterceptor] и [DefaultDeadlineInterceptor]),
  * поверх которого создаются типизированные стабы. FilesApi / CloudApi / AlbumApi
  * живут на одном адресе (:8005) и делят канал.
  */
@@ -38,7 +38,7 @@ class GrpcManager(
     private val managedChannels = ConcurrentHashMap<String, ManagedChannel>()
 
     private val tokenRefresher = TokenRefresher(globalParam) { refreshToken ->
-        // Без дедлайна refresh на «мёртвом» соединении держал бы mutex, блокируя все вызовы с авторизацией.
+        // Refresh общий для всех вызовов: на «мёртвом» соединении его ждали бы все вызовы с авторизацией.
         val response = publicIdentityStub().withDeadlineAfter(REFRESH_DEADLINE_SECONDS, TimeUnit.SECONDS).createToken(
             CreateTokenRequest.newBuilder().setRefreshToken(refreshToken).build(),
         )
@@ -87,7 +87,7 @@ class GrpcManager(
         interceptedChannels.computeIfAbsent("${ServerSettings.config.key}|$address") {
             val managed = createChannel(address, ServerSettings.config.allowSelfSigned)
             managedChannels[it] = managed
-            ClientInterceptors.intercept(managed, AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { validAccessToken() }, metadataInterceptor)
+            ClientInterceptors.intercept(managed, AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { validAccessToken() }, metadataInterceptor, DefaultDeadlineInterceptor)
         }
 
     fun publicIdentityStub(): IdentityApiGrpcKt.IdentityApiCoroutineStub =
@@ -98,18 +98,18 @@ class GrpcManager(
 
     fun registrationIdentityStub(accessToken: String): IdentityApiGrpcKt.IdentityApiCoroutineStub =
         IdentityApiGrpcKt.IdentityApiCoroutineStub(ClientInterceptors.intercept(
-            publicChannelFor(ServerSettings.identityAddress), AuthInterceptor { accessToken },
+            publicChannelFor(ServerSettings.identityAddress), AuthInterceptor { accessToken }, DefaultDeadlineInterceptor,
         ))
 
     private fun publicChannelFor(address: String): Channel =
         publicChannels.computeIfAbsent("${ServerSettings.config.key}|$address") {
             val managed = createChannel(address, ServerSettings.config.allowSelfSigned)
             managedChannels["public:$it"] = managed
-            ClientInterceptors.intercept(managed, metadataInterceptor)
+            ClientInterceptors.intercept(managed, metadataInterceptor, DefaultDeadlineInterceptor)
         }
 
     private fun fixedTokenChannelFor(address: String, accessToken: String): Channel =
-        ClientInterceptors.intercept(publicChannelFor(address), FixedTokenInterceptor(accessToken))
+        ClientInterceptors.intercept(publicChannelFor(address), FixedTokenInterceptor(accessToken), DefaultDeadlineInterceptor)
 
     fun shutdown() {
         managedChannels.values.forEach { it.shutdownNow() }
