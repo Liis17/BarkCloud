@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{cloud, gallery, gate, shares};
+use crate::{albums, cloud, dynamic, gallery, gate, shares};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -102,6 +102,31 @@ fn find_cloud(name: &str) -> Option<Handler> {
     })
 }
 
+fn find_album(name: &str) -> Option<Handler> {
+    Some(match name {
+        "ListFileAlbumMemberships" => albums::list_memberships,
+        "CreateAlbum" => albums::create_album,
+        "UpdateAlbum" => albums::update_album,
+        "DeleteAlbum" => albums::delete_album,
+        "AddItemsToAlbum" => albums::add_items,
+        "RemoveItemsFromAlbum" => albums::remove_items,
+        "ListAlbums" => albums::list_albums,
+        "ListAlbumItems" => albums::list_album_items,
+        _ => return None,
+    })
+}
+
+fn find_dynamic(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateDynamicFolder" => dynamic::create_dynamic_folder,
+        "UpdateDynamicFolder" => dynamic::update_dynamic_folder,
+        "DeleteDynamicFolder" => dynamic::delete_dynamic_folder,
+        "ListDynamicFolders" => dynamic::list_dynamic_folders,
+        "ListDynamicFolderItems" => dynamic::list_dynamic_folder_items,
+        _ => return None,
+    })
+}
+
 fn find_server(name: &str) -> Option<Method> {
     let (permission, run): (&'static str, Handler) = match name {
         "BeginStorageCutover" => (STORAGE_ADMIN, gate::begin),
@@ -122,6 +147,8 @@ pub fn find(path: &str) -> Option<Method> {
     let run = match (service, name) {
         ("CloudApi", _) => find_cloud(name)?,
         ("FilesServerApi", _) => return find_server(name),
+        ("AlbumApi", _) => find_album(name)?,
+        ("DynamicFolderApi", _) => find_dynamic(name)?,
         ("DirectorySizeApi", "GetSubdirectorySizes") => cloud::get_subdirectory_sizes,
         _ => return None,
     };

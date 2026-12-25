@@ -55,8 +55,8 @@ pub fn trim_slashes(text: &str) -> &str {
     text.trim_end_matches('/')
 }
 
-/// `int.TryParse` with `NumberStyles.Integer` and the invariant culture.
-pub fn parse_int(text: &str) -> Option<i32> {
+/// `long.TryParse` with `NumberStyles.Integer` and the invariant culture.
+pub fn parse_long(text: &str) -> Option<i64> {
     let text = text.trim_matches(|character: char| matches!(character, ' ' | '\t'..='\r'));
     let (is_negative, digits) = if let Some(rest) = text.strip_prefix("-") {
         (true, rest)
@@ -64,7 +64,12 @@ pub fn parse_int(text: &str) -> Option<i32> {
         (false, text.strip_prefix("+").unwrap_or(text))
     };
     let number = parse_digits(digits)?;
-    i32::try_from(if is_negative { number.wrapping_neg() } else { number }).ok()
+    Some(if is_negative { number.wrapping_neg() } else { number })
+}
+
+/// `int.TryParse` in the same way.
+pub fn parse_int(text: &str) -> Option<i32> {
+    i32::try_from(parse_long(text)?).ok()
 }
 
 /// `long.TryParse` with `NumberStyles.None`: digits only.

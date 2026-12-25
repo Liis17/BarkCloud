@@ -104,13 +104,19 @@ pub fn get(pg: &mut Connection, id: Id) -> Result<Option<File>, Failure> {
 
 /// Those of the files that were received whole.
 #[unconfined]
-pub fn get_ready(pg: &mut Connection, ids: &[Id]) -> Result<HashMap<Id, File>, Failure> {
-    let mut files = HashMap::new();
+pub fn list_ready(pg: &mut Connection, ids: &[Id]) -> Result<Vec<File>, Failure> {
     if ids.is_empty() {
-        return Ok(files);
+        return Ok(Vec::new());
     }
     let sql = format!(r#"SELECT {COLUMNS} FROM "UploadedFiles" f WHERE {IS_READY} AND f."Id" = ANY ($1)"#);
-    for file in read_all(&pg.query(&sql, &[Parameter::Ids(ids)])?) {
+    Ok(read_all(&pg.query(&sql, &[Parameter::Ids(ids)])?))
+}
+
+/// The same by their identifiers.
+#[unconfined]
+pub fn get_ready(pg: &mut Connection, ids: &[Id]) -> Result<HashMap<Id, File>, Failure> {
+    let mut files = HashMap::new();
+    for file in list_ready(pg, ids)? {
         files.insert(file.id, file);
     }
     Ok(files)

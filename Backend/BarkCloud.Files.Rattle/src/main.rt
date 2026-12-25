@@ -4,6 +4,7 @@
 
 mod access;
 mod activity;
+mod albums;
 mod api;
 mod app;
 mod bytes;
@@ -12,6 +13,7 @@ mod cloud;
 mod config;
 mod crypto;
 mod db;
+mod dynamic;
 mod failure;
 mod files;
 mod gallery;
@@ -35,6 +37,7 @@ mod shares;
 mod text;
 mod tree;
 mod uri;
+mod workers;
 
 use access::Access;
 use app::App;
@@ -164,6 +167,7 @@ fn run() -> Result<(), String> {
 
     let port = app.config.text("RunSettings:Port");
     let listener = listen(&port)?;
+    workers::start(&app);
     service::start_workers(&app);
     log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
     http2::listen(&listener, &app);
