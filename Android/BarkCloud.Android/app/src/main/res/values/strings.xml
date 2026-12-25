@@ -1,5 +1,6 @@
 <resources>
     <string name="offline_badge">Нет сети</string>
+    <string name="server_unavailable_badge">Сервер недоступен</string>
     <string name="device_folder_sync">Загружать в облако</string>
     <string name="device_folder_sync_enabled">Синхронизация включена</string>
     <string name="app_name">BarkCloud</string>

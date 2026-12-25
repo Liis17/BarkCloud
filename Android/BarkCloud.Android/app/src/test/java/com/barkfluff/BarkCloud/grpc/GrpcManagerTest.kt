@@ -6,6 +6,7 @@ import barkcloud.files.FilesApiOuterClass.CloudEmpty
 import barkcloud.files.FilesApiOuterClass.EmptyTrashRequest
 import barkcloud.files.FilesApiOuterClass.GetTrashSummaryRequest
 import barkcloud.files.FilesApiOuterClass.GetTrashSummaryResponse
+import barkcloud.files.FilesApiOuterClass.ListTrashRequest
 import barkcloud.files.FilesApiOuterClass.UploadSessionIdRequest
 import barkcloud.files.FilesApiOuterClass.UploadSessionResponse
 import barkcloud.identity.IdentityApiGrpcKt
@@ -15,6 +16,8 @@ import barkcloud.identity.IdentityApiOuterClass.LogoutRequest
 import barkcloud.identity.IdentityApiOuterClass.LogoutResponse
 import barkcloud.identity.IdentityApiOuterClass.Token
 import com.barkfluff.BarkCloud.data.GlobalParam
+import com.barkfluff.BarkCloud.data.ServerConnection
+import com.barkfluff.BarkCloud.data.ServerConnectionState
 import com.google.protobuf.Timestamp
 import io.grpc.Channel
 import io.grpc.Context
@@ -31,6 +34,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -38,19 +42,22 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-/** Настоящий gRPC-сервер на localhost: проверяет, какой дедлайн доходит до сервера по каждому виду канала. */
-class GrpcManagerDeadlineTest {
+/** Настоящие серверы Files и Identity на localhost: дедлайны и сигналы связи по каждому виду канала. */
+class GrpcManagerTest {
     private val deadlines = ConcurrentHashMap<String, Long>()
     private val refreshGate = CompletableDeferred<Unit>()
     private var accessTokenExpiresAt = Long.MAX_VALUE
     private lateinit var server: Server
+    private lateinit var identityServer: Server
     private lateinit var grpc: GrpcManager
+    private val connection = ServerConnection(CoroutineScope(Dispatchers.Unconfined), hasNetwork = true) { Result.success(Unit) }
 
     @Before
     fun setUp() {
@@ -73,6 +80,9 @@ class GrpcManagerDeadlineTest {
                 override suspend fun getUploadSession(request: UploadSessionIdRequest) = UploadSessionResponse.getDefaultInstance()
                 override suspend fun completeUploadSession(request: UploadSessionIdRequest) = UploadSessionResponse.getDefaultInstance()
             })
+            .build().start()
+        identityServer = OkHttpServerBuilder.forPort(0, InsecureServerCredentials.create())
+            .intercept(recordDeadline)
             .addService(object : IdentityApiGrpcKt.IdentityApiCoroutineImplBase() {
                 override suspend fun logout(request: LogoutRequest) = LogoutResponse.getDefaultInstance()
                 override suspend fun createToken(request: CreateTokenRequest): CreateTokenResponse {
@@ -86,7 +96,7 @@ class GrpcManagerDeadlineTest {
             .build().start()
         mockkObject(ServerSettings)
         every { ServerSettings.config } returns
-            ServerConfig("http://127.0.0.1", server.port, server.port, server.port)
+            ServerConfig("http://127.0.0.1", identityServer.port, identityServer.port, server.port)
 
         var accessToken = "access"
         val session = mockk<GlobalParam>()
@@ -101,13 +111,14 @@ class GrpcManagerDeadlineTest {
         every { metadata.interceptCall<Any, Any>(any(), any(), any()) } answers {
             thirdArg<Channel>().newCall(firstArg(), secondArg())
         }
-        grpc = GrpcManager(session, metadata)
+        grpc = GrpcManager(session, metadata, filesInterceptor = FilesConnectionInterceptor(connection))
     }
 
     @After
     fun tearDown() {
         grpc.shutdown()
         server.shutdownNow()
+        identityServer.shutdownNow()
         unmockkObject(ServerSettings)
     }
 
@@ -153,6 +164,27 @@ class GrpcManagerDeadlineTest {
         patient.await()
         assertTrue(deadlines.containsKey("EmptyTrash"))
         assertFalse(deadlines.containsKey("GetTrashSummary"))
+    }
+
+    @Test
+    fun `only files calls report the server connection`() = runBlocking {
+        grpc.publicIdentityStub().logout(LogoutRequest.getDefaultInstance())
+        assertNull(connection.state.value)
+
+        grpc.cloudStub().getTrashSummary(GetTrashSummaryRequest.getDefaultInstance())
+        assertEquals(ServerConnectionState.ONLINE, connection.state.value)
+
+        connection.serverChanged()
+        // Метод не реализован: сервер отвечает ошибкой без тела.
+        runCatching { grpc.cloudStub().listTrash(ListTrashRequest.getDefaultInstance()) }
+        assertEquals(ServerConnectionState.ONLINE, connection.state.value)
+
+        server.shutdownNow().awaitTermination()
+        connection.serverChanged()
+        runCatching { grpc.publicIdentityStub().logout(LogoutRequest.getDefaultInstance()) }
+        assertNull(connection.state.value)
+        runCatching { grpc.filesStub("fixed").getUploadSession(UploadSessionIdRequest.getDefaultInstance()) }
+        assertEquals(ServerConnectionState.SERVER_UNAVAILABLE, connection.state.value)
     }
 
     private fun assertDefault(method: String) =

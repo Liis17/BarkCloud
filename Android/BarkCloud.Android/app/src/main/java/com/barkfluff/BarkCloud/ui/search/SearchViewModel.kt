@@ -66,12 +66,14 @@ class SearchViewModel internal constructor(
     private val search: suspend (String, List<SearchSectionPage>) -> List<SearchSectionResult>,
     private val historyStore: SearchHistoryAccess? = null,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    private val hasNetwork: () -> Boolean? = { null },
 ) : ViewModel() {
     internal constructor(
         repository: CloudRepository,
         historyStore: SearchHistoryAccess? = null,
         savedStateHandle: SavedStateHandle = SavedStateHandle(),
-    ) : this(repository::search, historyStore, savedStateHandle)
+        hasNetwork: () -> Boolean? = { null },
+    ) : this(repository::search, historyStore, savedStateHandle, hasNetwork)
 
     private val _state = MutableStateFlow(SearchUiState())
     val state = _state.asStateFlow()
@@ -259,7 +261,7 @@ class SearchViewModel internal constructor(
             } catch (error: Exception) {
                 if (isCurrent(generation, query, type)) {
                     _state.update {
-                        it.copy(isInitialLoading = false, initialErrorRes = cloudErrorMessageRes(error))
+                        it.copy(isInitialLoading = false, initialErrorRes = cloudErrorMessageRes(error, hasNetwork()))
                     }
                 }
             }
@@ -311,7 +313,7 @@ class SearchViewModel internal constructor(
                     _state.update {
                         it.copy(
                             loadingMore = it.loadingMore - section,
-                            appendErrors = it.appendErrors + (section to cloudErrorMessageRes(error)),
+                            appendErrors = it.appendErrors + (section to cloudErrorMessageRes(error, hasNetwork())),
                         )
                     }
                 }
@@ -392,7 +394,7 @@ class SearchViewModel internal constructor(
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY] as BarkCloudApplication
-                return SearchViewModel(app.cloudRepository, app.searchHistoryStore, extras.createSavedStateHandle()) as T
+                return SearchViewModel(app.cloudRepository, app.searchHistoryStore, extras.createSavedStateHandle()) { app.networkStatus.hasNetwork } as T
             }
         }
     }

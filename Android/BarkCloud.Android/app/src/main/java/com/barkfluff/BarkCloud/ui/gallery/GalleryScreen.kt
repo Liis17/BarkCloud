@@ -99,6 +99,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
@@ -190,7 +191,7 @@ fun GalleryScreen(
     val cloudVideos by videos.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
-    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val connection by app.serverConnection.state.collectAsStateWithLifecycle()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val permissions = remember { requiredMediaPermissions() }
@@ -368,13 +369,13 @@ fun GalleryScreen(
         }
     }
 
-    LaunchedEffect(isOnline) {
-        if (isOnline) {
-            photos.reload()
-            videos.reload()
-        } else {
+    LaunchedEffect(connection.isOffline) {
+        if (connection.isOffline) {
             photos.loadIfNeeded()
             videos.loadIfNeeded()
+        } else {
+            photos.reload()
+            videos.reload()
         }
     }
     LaunchedEffect(cloudPhotos.snackbar) {
@@ -620,7 +621,7 @@ fun GalleryScreen(
                             downloadGallerySelection(context, selectedCloudIds, selectedAssets)
                             R.string.viewer_action_download_complete
                         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-                        catch (error: Exception) { com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error) }
+                        catch (error: Exception) { com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error, app.networkStatus.hasNetwork) }
                         finally { downloading = false }
                         snackbarHostState.showSnackbar(context.getString(message))
                     }
@@ -789,7 +790,7 @@ fun GalleryScreen(
                         try {
                             if (verified.isEmpty() || localCopies.deleteVerifiedCopies(verified)) viewModel.deleteCloudOnly(ids)
                         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-                        catch (error: Exception) { snackbarHostState.showSnackbar(context.getString(com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error))) }
+                        catch (error: Exception) { snackbarHostState.showSnackbar(context.getString(com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes(error, app.networkStatus.hasNetwork))) }
                     }
                 }) { Text(stringResource(if (ids.isEmpty()) R.string.common_delete else R.string.gallery_trash_action)) }
             },

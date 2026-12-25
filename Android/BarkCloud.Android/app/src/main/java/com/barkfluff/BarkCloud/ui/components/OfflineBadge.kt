@@ -12,9 +12,10 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.ServerConnectionState
 
 @Composable
-internal fun OfflineBadge(modifier: Modifier = Modifier) {
+internal fun OfflineBadge(state: ServerConnectionState?, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
         shape = MaterialTheme.shapes.small,
@@ -22,7 +23,9 @@ internal fun OfflineBadge(modifier: Modifier = Modifier) {
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
     ) {
         Text(
-            stringResource(R.string.offline_badge),
+            stringResource(
+                if (state == ServerConnectionState.SERVER_UNAVAILABLE) R.string.server_unavailable_badge else R.string.offline_badge,
+            ),
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelMedium,
         )

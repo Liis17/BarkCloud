@@ -13,6 +13,7 @@ import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.TokenRefresher
 import com.barkfluff.BarkCloud.net.InsecureTls
 import io.grpc.Channel
+import io.grpc.ClientInterceptor
 import io.grpc.ClientInterceptors
 import io.grpc.ManagedChannel
 import io.grpc.Status
@@ -31,6 +32,8 @@ class GrpcManager(
     private val globalParam: GlobalParam,
     private val metadataInterceptor: ClientMetadataInterceptor,
     private val hasNetwork: () -> Boolean = { true },
+    /** Внутренний interceptor каналов Files, см. [FilesConnectionInterceptor]. */
+    private val filesInterceptor: ClientInterceptor? = null,
 ) {
 
     private val interceptedChannels = ConcurrentHashMap<String, Channel>()
@@ -87,7 +90,7 @@ class GrpcManager(
         interceptedChannels.computeIfAbsent("${ServerSettings.config.key}|$address") {
             val managed = createChannel(address, ServerSettings.config.allowSelfSigned)
             managedChannels[it] = managed
-            ClientInterceptors.intercept(managed, AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { validAccessToken() }, metadataInterceptor, DefaultDeadlineInterceptor)
+            ClientInterceptors.intercept(observed(managed, address), AuthInterceptor(onUnauthenticated = tokenRefresher::invalidate) { validAccessToken() }, metadataInterceptor, DefaultDeadlineInterceptor)
         }
 
     fun publicIdentityStub(): IdentityApiGrpcKt.IdentityApiCoroutineStub =
@@ -105,11 +108,18 @@ class GrpcManager(
         publicChannels.computeIfAbsent("${ServerSettings.config.key}|$address") {
             val managed = createChannel(address, ServerSettings.config.allowSelfSigned)
             managedChannels["public:$it"] = managed
-            ClientInterceptors.intercept(managed, metadataInterceptor, DefaultDeadlineInterceptor)
+            ClientInterceptors.intercept(observed(managed, address), metadataInterceptor, DefaultDeadlineInterceptor)
         }
 
     private fun fixedTokenChannelFor(address: String, accessToken: String): Channel =
         ClientInterceptors.intercept(publicChannelFor(address), FixedTokenInterceptor(accessToken), DefaultDeadlineInterceptor)
+
+    private fun observed(managed: Channel, address: String): Channel =
+        if (filesInterceptor == null || address != ServerSettings.filesAddress) managed
+        else ClientInterceptors.intercept(managed, filesInterceptor)
+
+    /** Сервер снова доступен: каналы переподключаются сразу, не дожидаясь паузы между попытками. */
+    fun resetConnectBackoff() = managedChannels.values.forEach { it.resetConnectBackoff() }
 
     fun shutdown() {
         managedChannels.values.forEach { it.shutdownNow() }

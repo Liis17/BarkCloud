@@ -46,6 +46,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.DeepLinkEvent
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.data.update.AndroidReleaseMetadata
 import com.barkfluff.BarkCloud.files.ui.FilesRootScreen
 import com.barkfluff.BarkCloud.files.ui.LocalBrowserScreen
@@ -90,7 +91,7 @@ fun MainScreen(
 ) {
     val navController = rememberNavController()
     val app = LocalContext.current.applicationContext as BarkCloudApplication
-    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val connection by app.serverConnection.state.collectAsStateWithLifecycle()
     val rootCloudTitle = stringResource(R.string.cloud_storage_title)
     val uploadViewModel: UploadQueueViewModel = viewModel(factory = UploadQueueViewModel.factory())
     val uploadState by uploadViewModel.state.collectAsStateWithLifecycle()
@@ -161,7 +162,7 @@ fun MainScreen(
                     GalleryScreen(
                         scrollRequest = galleryScrollRequest,
                         account = account,
-                        statusBarInsetConsumed = !isOnline,
+                        statusBarInsetConsumed = connection.isOffline,
                         onSelectingChange = { gallerySelecting = it },
                     )
                 }
@@ -355,11 +356,11 @@ fun MainScreen(
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                if (!isOnline) {
+                if (connection.isOffline) {
                     Box(
                         Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
                         contentAlignment = Alignment.Center,
-                    ) { OfflineBadge() }
+                    ) { OfflineBadge(connection) }
                 }
             },
             bottomBar = {

@@ -22,6 +22,7 @@ import com.barkfluff.BarkCloud.data.AuthFlowRepository
 import com.barkfluff.BarkCloud.data.PendingRegistrationStore
 import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.NetworkStatus
+import com.barkfluff.BarkCloud.data.ServerConnection
 import com.barkfluff.BarkCloud.data.SessionManager
 import com.barkfluff.BarkCloud.data.SessionForegroundObserver
 import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
@@ -60,7 +61,9 @@ import com.barkfluff.BarkCloud.data.persistence.RoomFileCacheIndex
 import com.barkfluff.BarkCloud.data.vault.VaultStore
 import com.barkfluff.BarkCloud.files.data.LocalFileRepository
 import com.barkfluff.BarkCloud.grpc.ClientMetadataInterceptor
+import com.barkfluff.BarkCloud.grpc.FilesConnectionInterceptor
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import com.barkfluff.BarkCloud.grpc.ReflectionServerConnectionProbe
 import com.barkfluff.BarkCloud.grpc.ServerSettings
 import com.barkfluff.BarkCloud.net.FileTransferService
 import com.barkfluff.BarkCloud.net.InsecureHttp
@@ -88,6 +91,9 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         private set
 
     internal lateinit var networkStatus: NetworkStatus
+        private set
+
+    internal lateinit var serverConnection: ServerConnection
         private set
 
     lateinit var grpcManager: GrpcManager
@@ -160,7 +166,18 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         globalParam = GlobalParam(this)
         searchHistoryStore = SearchHistoryStore(this, globalParam, { ServerSettings.serverKey }, appScope)
         networkStatus = NetworkStatus(this)
-        grpcManager = GrpcManager(globalParam, ClientMetadataInterceptor.create(this)) { networkStatus.hasNetwork }
+        serverConnection = ServerConnection(appScope, networkStatus.hasNetwork) {
+            val config = ServerSettings.config
+            ReflectionServerConnectionProbe().check(config, config.filesPort, "barkcloud.files.FilesApi")
+                .onSuccess { grpcManager.resetConnectBackoff() }
+        }
+        grpcManager = GrpcManager(
+            globalParam,
+            ClientMetadataInterceptor.create(this),
+            hasNetwork = { networkStatus.hasNetwork },
+            filesInterceptor = FilesConnectionInterceptor(serverConnection),
+        )
+        networkStatus.observeChanges(serverConnection::networkChanged)
         authRepository = AuthRepository(grpcManager, globalParam)
         authFlowRepository = AuthFlowRepository(grpcManager, globalParam, PendingRegistrationStore(this))
         localFileRepository = LocalFileRepository()
@@ -196,7 +213,10 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
                 appScope.launch { fileCache.rebindUnknownAccount(serverKey, next) }
             }
         }
-        ServerSettings.onChanged = fileCache::cancelInFlightLoads
+        ServerSettings.onChanged = {
+            fileCache.cancelInFlightLoads()
+            serverConnection.serverChanged()
+        }
         autoUploadSettings = AutoUploadSettings(this)
         uploadQueue = UploadQueueStore(this)
         vaultStore = VaultStore(this)
@@ -235,6 +255,10 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         ProcessLifecycleOwner.get().lifecycle.addObserver(SessionForegroundObserver(appScope) {
             if (networkStatus.hasNetwork) grpcManager.validAccessToken()
             Unit
+        })
+        ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) serverConnection.setForeground(true)
+            if (event == Lifecycle.Event.ON_STOP) serverConnection.setForeground(false)
         })
         // Открытие приложения обновляет виджеты, чтобы после входа они не ждали периодического прохода.
         ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
