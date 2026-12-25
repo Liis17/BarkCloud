@@ -1,0 +1,598 @@
+//! The server's side of HTTP/2 without TLS, from RFC 9113, as far as unary gRPC calls need it.
+//!
+//! Each connection has a thread that reads. Whoever has a response writes it, under the connection's lock.
+
+use crate::app::App;
+use crate::bytes::Reader;
+use crate::hpack::{self, Decoder, Request};
+use crate::service;
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+pub const PREFACE: &str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const HEADER_SIZE: usize = 9;
+const READ_SIZE: usize = 65_536;
+/// The longest frame that we take, which is the protocol's default.
+const FRAME_SIZE: usize = 16_384;
+const MAX_HEADERS: usize = 65_536;
+const MAX_STREAMS: usize = 100;
+/// The longest message that the original takes, with its prefix.
+pub const MAX_BODY: usize = 20 * 1024 * 1024 + 5;
+/// Any request fits, so we never extend a stream's window.
+const STREAM_WINDOW: u32 = 21_037_056;
+const DEFAULT_WINDOW: i64 = 65_535;
+/// How much of the connection's window may be used up before we give it back.
+const WINDOW_STEP: u32 = 32_768;
+/// How far a connection's window is opened at the start, so that a long message needn't wait for us.
+const CONNECTION_WINDOW: u32 = 1_048_576;
+const LARGEST_WINDOW: i64 = 0x7fff_ffff;
+const STACK_SIZE: usize = 524_288;
+const IDLE: Duration = Duration::from_secs(130);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub const DATA: u8 = 0;
+pub const HEADERS: u8 = 1;
+pub const RESET: u8 = 3;
+pub const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
+pub const PING: u8 = 6;
+pub const GO_AWAY: u8 = 7;
+pub const WINDOW_UPDATE: u8 = 8;
+pub const CONTINUATION: u8 = 9;
+
+pub const END_STREAM: u8 = 1;
+pub const ACK: u8 = 1;
+pub const END_HEADERS: u8 = 4;
+const PADDED: u8 = 8;
+const PRIORITY: u8 = 32;
+
+const PROTOCOL_ERROR: u32 = 1;
+const FLOW_CONTROL_ERROR: u32 = 3;
+const STREAM_CLOSED: u32 = 5;
+const FRAME_SIZE_ERROR: u32 = 6;
+const REFUSED_STREAM: u32 = 7;
+const COMPRESSION_ERROR: u32 = 9;
+const ENHANCE_YOUR_CALM: u32 = 11;
+
+/// Header blocks are already encoded. With an empty body, `head` ends the stream and `tail` isn't sent.
+#[derive(Drop)]
+pub struct Response {
+    pub head: Vec<u8>,
+    pub body: Vec<u8>,
+    pub tail: Vec<u8>,
+}
+
+/// A stream that has no whole response yet.
+#[derive(Drop)]
+struct Outgoing {
+    window: i64,
+    /// What is left of its body, and the headers that follow it.
+    rest: Option<(Vec<u8>, usize, Vec<u8>)>,
+}
+
+#[derive(Drop)]
+struct Sending {
+    window: i64,
+    /// What a new stream's window starts at.
+    initial_window: i64,
+    frame_size: usize,
+    streams: BTreeMap<u32, Outgoing>,
+    is_closed: bool,
+}
+
+#[derive(Drop)]
+pub struct Client {
+    socket: TcpStream,
+    sending: Mutex<Sending>,
+}
+
+pub fn put_frame_header(out: &mut Vec<u8>, length: usize, kind: u8, flags: u8, stream: u32) {
+    let [_, a, b, c] = u32::try_from(length).unwrap_or(0).to_be_bytes();
+    out.extend_from_slice(&[a, b, c, kind, flags]);
+    out.extend_from_slice(&stream.to_be_bytes());
+}
+
+fn put_headers(out: &mut Vec<u8>, block: &[u8], stream: u32, end: u8, frame_size: usize) {
+    let mut kind = HEADERS;
+    let mut flags = end;
+    let mut rest = block;
+    while let Some((part, after)) = rest.split_at_checked(frame_size) && !after.is_empty() {
+        put_frame_header(out, part.len(), kind, flags, stream);
+        out.extend_from_slice(part);
+        kind = CONTINUATION;
+        flags = 0;
+        rest = after;
+    }
+    put_frame_header(out, rest.len(), kind, flags | END_HEADERS, stream);
+    out.extend_from_slice(rest);
+}
+
+fn at_least_zero(value: i64) -> usize {
+    usize::try_from(value).unwrap_or(0)
+}
+
+fn signed(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+impl Sending {
+    /// Writes as much of a stream's response as the windows allow. Gives whether that was all.
+    fn advance(&mut self, id: u32, out: &mut Vec<u8>) -> bool {
+        let Some(stream) = self.streams.get_mut(&id) else { return true };
+        let Some((body, sent, tail)) = &mut stream.rest else { return false };
+        while *sent < body.len() {
+            let allowed = at_least_zero(self.window.min(stream.window)).min(self.frame_size);
+            let left = body.len().saturating_sub(*sent);
+            let count = left.min(allowed);
+            if count == 0 {
+                return false;
+            }
+            let end = sent.saturating_add(count);
+            let Some(part) = body.get(*sent..end) else { return true };
+            put_frame_header(out, count, DATA, 0, id);
+            out.extend_from_slice(part);
+            *sent = end;
+            self.window = self.window.saturating_sub(signed(count));
+            stream.window = stream.window.saturating_sub(signed(count));
+        }
+        put_headers(out, tail.as_slice(), id, END_STREAM, self.frame_size);
+        true
+    }
+}
+
+impl Client {
+    /// Answers a stream. It does nothing if the client gave up on it.
+    #[unconfined]
+    pub fn respond(&self, id: u32, response: Response) {
+        let mut sending = self.sending.lock();
+        if sending.is_closed {
+            return;
+        }
+        let frame_size = sending.frame_size;
+        let Some(stream) = sending.streams.get_mut(&id) else { return };
+        let Response { head, body, tail } = response;
+        let mut out = Vec::with_capacity(
+            head.len().saturating_add(body.len()).saturating_add(tail.len()).saturating_add(64),
+        );
+        if body.is_empty() {
+            put_headers(&mut out, head.as_slice(), id, END_STREAM, frame_size);
+            sending.streams.remove(&id);
+        } else {
+            put_headers(&mut out, head.as_slice(), id, 0, frame_size);
+            stream.rest = Some((body, 0, tail));
+            if sending.advance(id, &mut out) {
+                sending.streams.remove(&id);
+            }
+        }
+        self.write(&mut sending, &out);
+    }
+
+    #[unconfined]
+    fn write(&self, sending: &mut Sending, bytes: &[u8]) {
+        if sending.is_closed || bytes.is_empty() {
+            return;
+        }
+        let mut socket = &self.socket;
+        if socket.write_all(bytes).is_err() {
+            sending.is_closed = true;
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    #[unconfined]
+    fn send(&self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        let mut out = Vec::with_capacity(payload.len().saturating_add(HEADER_SIZE));
+        put_frame_header(&mut out, payload.len(), kind, flags, stream);
+        out.extend_from_slice(payload);
+        let mut sending = self.sending.lock();
+        self.write(&mut sending, &out);
+    }
+
+    #[unconfined]
+    fn reset(&self, id: u32, error: u32) {
+        self.sending.lock().streams.remove(&id);
+        self.send(RESET, 0, id, &error.to_be_bytes());
+    }
+
+    /// Registers a stream, unless there are too many.
+    #[unconfined]
+    fn open(&self, id: u32) -> bool {
+        let mut sending = self.sending.lock();
+        if sending.streams.len() >= MAX_STREAMS {
+            return false;
+        }
+        let window = sending.initial_window;
+        sending.streams.insert(id, Outgoing { window, rest: None });
+        true
+    }
+
+    #[unconfined]
+    fn is_idle(&self) -> bool {
+        self.sending.lock().streams.is_empty()
+    }
+
+    /// Goes on with the responses that waited for a window.
+    #[unconfined]
+    fn resume(&self, sending: &mut Sending) {
+        let mut waiting = Vec::new();
+        for (id, stream) in &sending.streams {
+            if stream.rest.is_some() {
+                waiting.push(*id);
+            }
+        }
+        let mut out = Vec::new();
+        for id in waiting {
+            if sending.advance(id, &mut out) {
+                sending.streams.remove(&id);
+            }
+        }
+        self.write(sending, &out);
+    }
+
+    #[unconfined]
+    fn extend_window(&self, id: u32, amount: i64) -> Result<(), u32> {
+        let mut sending = self.sending.lock();
+        if id == 0 {
+            sending.window = sending.window.saturating_add(amount);
+            if sending.window > LARGEST_WINDOW {
+                return Err(FLOW_CONTROL_ERROR);
+            }
+        } else {
+            let Some(stream) = sending.streams.get_mut(&id) else { return Ok(()) };
+            stream.window = stream.window.saturating_add(amount);
+            if stream.window > LARGEST_WINDOW {
+                return Err(FLOW_CONTROL_ERROR);
+            }
+        }
+        self.resume(&mut sending);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn apply_settings(&self, payload: &[u8]) -> Result<(), u32> {
+        let mut reader = Reader::new(payload);
+        let mut sending = self.sending.lock();
+        while let Some(name) = reader.u16() {
+            let Some(value) = reader.u32() else { return Err(FRAME_SIZE_ERROR) };
+            if name == 4 {
+                let window = i64::from(value);
+                if window > LARGEST_WINDOW {
+                    return Err(FLOW_CONTROL_ERROR);
+                }
+                let change = window.saturating_sub(sending.initial_window);
+                sending.initial_window = window;
+                let mut ids = Vec::new();
+                for (id, _) in &sending.streams {
+                    ids.push(*id);
+                }
+                for id in ids {
+                    if let Some(stream) = sending.streams.get_mut(&id) {
+                        stream.window = stream.window.saturating_add(change);
+                    }
+                }
+            } else if name == 5 {
+                if value < 16_384 || value > 16_777_215 {
+                    return Err(PROTOCOL_ERROR);
+                }
+                sending.frame_size = usize::try_from(value).unwrap_or(FRAME_SIZE);
+            }
+        }
+        self.resume(&mut sending);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn close(&self) {
+        let mut sending = self.sending.lock();
+        sending.is_closed = true;
+        sending.streams.clear();
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// A request whose end hasn't come yet.
+#[derive(Drop)]
+struct Incoming {
+    request: Request,
+    body: Vec<u8>,
+    is_too_long: bool,
+}
+
+#[derive(Drop)]
+struct Connection {
+    client: Arc<Client>,
+    app: Arc<App>,
+    decoder: Decoder,
+    incoming: BTreeMap<u32, Incoming>,
+    /// The headers that `CONTINUATION` frames have still to end: their stream, flags and block.
+    headers: Option<(u32, u8, Vec<u8>)>,
+    last_stream: u32,
+    /// How much of the connection's window was used since we last extended it.
+    used_window: u32,
+}
+
+/// The payload without its padding, and without the priority that it may start with.
+pub fn unpad(payload: &[u8], flags: u8, may_have_priority: bool) -> Option<&[u8]> {
+    let mut rest = payload;
+    let mut padding = 0usize;
+    if flags & PADDED != 0 {
+        let (first, after) = rest.split_first()?;
+        padding = usize::from(*first);
+        rest = after;
+    }
+    if may_have_priority && flags & PRIORITY != 0 {
+        rest = rest.get(5..)?;
+    }
+    rest.get(..rest.len().checked_sub(padding)?)
+}
+
+impl Connection {
+    /// Handles a frame, or gives the error that ends the connection.
+    #[unconfined]
+    fn handle(&mut self, kind: u8, flags: u8, id: u32, payload: &[u8]) -> Result<(), u32> {
+        if self.headers.is_some() != (kind == CONTINUATION) {
+            return Err(PROTOCOL_ERROR);
+        }
+        match kind {
+            DATA => self.take_data(flags, id, payload),
+            HEADERS => {
+                if id % 2 == 0 {
+                    return Err(PROTOCOL_ERROR);
+                }
+                let Some(block) = unpad(payload, flags, true) else { return Err(PROTOCOL_ERROR) };
+                self.headers = Some((id, flags & END_STREAM, block.to_vec()));
+                if flags & END_HEADERS != 0 { self.end_headers() } else { Ok(()) }
+            }
+            CONTINUATION => {
+                let Some((stream, _, block)) = &mut self.headers else { return Err(PROTOCOL_ERROR) };
+                if *stream != id {
+                    return Err(PROTOCOL_ERROR);
+                }
+                if block.len().saturating_add(payload.len()) > MAX_HEADERS {
+                    return Err(ENHANCE_YOUR_CALM);
+                }
+                block.extend_from_slice(payload);
+                if flags & END_HEADERS != 0 { self.end_headers() } else { Ok(()) }
+            }
+            RESET => {
+                self.incoming.remove(&id);
+                self.client.sending.lock().streams.remove(&id);
+                Ok(())
+            }
+            SETTINGS => {
+                if id != 0 {
+                    return Err(PROTOCOL_ERROR);
+                }
+                if flags & ACK == 0 {
+                    self.client.apply_settings(payload)?;
+                    self.client.send(SETTINGS, ACK, 0, &[]);
+                }
+                Ok(())
+            }
+            PING => {
+                if payload.len() != 8 {
+                    return Err(FRAME_SIZE_ERROR);
+                }
+                if flags & ACK == 0 {
+                    self.client.send(PING, ACK, 0, payload);
+                }
+                Ok(())
+            }
+            WINDOW_UPDATE => {
+                let Some(amount) = Reader::new(payload).u32() else { return Err(FRAME_SIZE_ERROR) };
+                let amount = amount & 0x7fff_ffff;
+                if amount == 0 {
+                    return Err(PROTOCOL_ERROR);
+                }
+                self.client.extend_window(id, i64::from(amount))
+            }
+            PUSH_PROMISE => Err(PROTOCOL_ERROR),
+            _ => Ok(()),
+        }
+    }
+
+    #[unconfined]
+    fn end_headers(&mut self) -> Result<(), u32> {
+        let Some((id, end, block)) = self.headers.take() else { return Err(PROTOCOL_ERROR) };
+        let mut request = Request::new();
+        if self.decoder.decode(&block, &mut request).is_none() {
+            return Err(COMPRESSION_ERROR);
+        }
+        if self.incoming.contains_key(&id) {
+            // These are trailers, which gRPC requests don't use.
+            if end != 0 {
+                self.end_request(id);
+            }
+            return Ok(());
+        }
+        if id <= self.last_stream {
+            return Err(STREAM_CLOSED);
+        }
+        self.last_stream = id;
+        if !self.client.open(id) {
+            self.client.reset(id, REFUSED_STREAM);
+            return Ok(());
+        }
+        self.incoming.insert(id, Incoming { request, body: Vec::new(), is_too_long: false });
+        if end != 0 {
+            self.end_request(id);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn take_data(&mut self, flags: u8, id: u32, payload: &[u8]) -> Result<(), u32> {
+        let Some(data) = unpad(payload, flags, false) else { return Err(PROTOCOL_ERROR) };
+        if id > self.last_stream || id == 0 {
+            return Err(PROTOCOL_ERROR);
+        }
+        self.used_window = self.used_window.saturating_add(u32::try_from(payload.len()).unwrap_or(0));
+        if self.used_window >= WINDOW_STEP {
+            self.client.send(WINDOW_UPDATE, 0, 0, &self.used_window.to_be_bytes());
+            self.used_window = 0;
+        }
+
+        // We may have reset the stream, or answered it.
+        let Some(incoming) = self.incoming.get_mut(&id) else { return Ok(()) };
+        if incoming.body.len().saturating_add(data.len()) > MAX_BODY {
+            incoming.is_too_long = true;
+            incoming.body.clear();
+        }
+        if !incoming.is_too_long {
+            incoming.body.extend_from_slice(data);
+        }
+        if incoming.is_too_long || flags & END_STREAM != 0 {
+            self.end_request(id);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn end_request(&mut self, id: u32) {
+        if let Some(incoming) = self.incoming.remove(&id) {
+            let Incoming { request, body, is_too_long } = incoming;
+            let job = service::Job { client: self.client.clone(), stream: id, request, body, is_too_long };
+            service::accept(&self.app, job);
+        }
+    }
+
+    /// Reads until the client leaves or breaks the protocol.
+    #[unconfined]
+    fn run(&mut self) -> Result<(), u32> {
+        let mut input = Vec::new();
+        let mut has_preface = false;
+        loop {
+            let filled = input.len();
+            input.resize(filled.saturating_add(READ_SIZE), 0);
+            let received = {
+                let mut socket = &self.client.socket;
+                let space = match input.get_mut(filled..) {
+                    Some(space) => space,
+                    None => return Ok(()),
+                };
+                match socket.read(space) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => count,
+                    Err(error) => {
+                        let is_waiting =
+                            error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut;
+                        if !is_waiting || self.client.is_idle() {
+                            return Ok(());
+                        }
+                        0
+                    }
+                }
+            };
+            input.truncate(filled.saturating_add(received));
+
+            let mut read = 0usize;
+            if !has_preface {
+                let preface = PREFACE.as_bytes();
+                match input.get(..preface.len()) {
+                    None => continue,
+                    Some(start) if start == preface => {
+                        has_preface = true;
+                        read = preface.len();
+                    }
+                    Some(_) => return Err(PROTOCOL_ERROR),
+                }
+            }
+            read = self.take_frames(&input, read)?;
+            input.drain(..read);
+        }
+    }
+
+    /// Handles the whole frames from `start` on, and gives where the rest starts.
+    #[unconfined]
+    fn take_frames(&mut self, input: &[u8], start: usize) -> Result<usize, u32> {
+        let mut read = start;
+        while let Some(rest) = input.get(read..) {
+            let mut reader = Reader::new(rest);
+            let Some(head) = reader.take(HEADER_SIZE) else { break };
+            let mut head = Reader::new(head);
+            let Some(sized) = head.u32() else { break };
+            let Some(flags) = head.byte() else { break };
+            let Some(id) = head.u32() else { break };
+            let [a, b, c, kind] = sized.to_be_bytes();
+            let length = usize::try_from(u32::from_be_bytes([0, a, b, c])).unwrap_or(usize::MAX);
+            if length > FRAME_SIZE {
+                return Err(FRAME_SIZE_ERROR);
+            }
+            let Some(payload) = reader.take(length) else { break };
+            self.handle(kind, flags, id & 0x7fff_ffff, payload)?;
+            read = read.saturating_add(HEADER_SIZE).saturating_add(length);
+        }
+        Ok(read)
+    }
+}
+
+#[unconfined]
+fn serve(socket: TcpStream, app: Arc<App>) {
+    let _ = socket.set_nodelay(true);
+    let _ = socket.set_read_timeout(Some(IDLE));
+    let _ = socket.set_write_timeout(Some(WRITE_TIMEOUT));
+    let sending = Sending {
+        window: DEFAULT_WINDOW,
+        initial_window: DEFAULT_WINDOW,
+        frame_size: FRAME_SIZE,
+        streams: BTreeMap::new(),
+        is_closed: false,
+    };
+    let client = Arc::new(Client { socket, sending: Mutex::new(sending) });
+
+    let mut settings = Vec::new();
+    settings.extend_from_slice(&[0, 3]);
+    settings.extend_from_slice(&u32::try_from(MAX_STREAMS).unwrap_or(0).to_be_bytes());
+    settings.extend_from_slice(&[0, 4]);
+    settings.extend_from_slice(&STREAM_WINDOW.to_be_bytes());
+    client.send(SETTINGS, 0, 0, &settings);
+    client.send(WINDOW_UPDATE, 0, 0, &CONNECTION_WINDOW.to_be_bytes());
+
+    let mut connection = Connection {
+        client: client.clone(),
+        app,
+        decoder: Decoder::new(),
+        incoming: BTreeMap::new(),
+        headers: None,
+        last_stream: 0,
+        used_window: 0,
+    };
+    if let Err(error) = connection.run() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&connection.last_stream.to_be_bytes());
+        payload.extend_from_slice(&error.to_be_bytes());
+        client.send(GO_AWAY, 0, 0, &payload);
+    }
+    client.close();
+}
+
+/// Accepts connections until the process ends.
+#[unconfined]
+pub fn listen(listener: &TcpListener, app: &Arc<App>) {
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let app = app.clone();
+                thread::spawn_detached_with_stack(STACK_SIZE, move || serve(socket, app));
+            }
+            // Most likely there are too many open files, so give the others time to close theirs.
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// The start of every response: `:status` and `content-type`.
+pub fn response_head(status: u16) -> Vec<u8> {
+    let mut head = Vec::new();
+    if status == 200 {
+        // Its place in the static table.
+        head.push(0x88);
+    } else {
+        hpack::encode(&mut head, ":status", &status.to_string());
+    }
+    head
+}

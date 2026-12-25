@@ -1,0 +1,111 @@
+//! The numbers that the database and the contracts give to kinds of files, and how names tell them.
+
+use crate::text;
+
+/// `UploadFileType`.
+pub const USER_AVATAR: i32 = 1;
+pub const CLOUD_FILE: i32 = 2;
+pub const VIDEO_VARIANT: i32 = 3;
+
+/// `MediaKind`.
+pub const OTHER: i32 = 0;
+pub const PHOTO: i32 = 1;
+pub const VIDEO: i32 = 2;
+pub const DOCUMENT: i32 = 3;
+pub const AUDIO: i32 = 4;
+
+/// `UploadSessionStatus`.
+pub const UPLOADING: i32 = 1;
+pub const PROCESSING: i32 = 2;
+pub const READY: i32 = 3;
+pub const FAILED: i32 = 4;
+pub const CANCELLED: i32 = 5;
+pub const EXPIRED: i32 = 6;
+
+/// `CloudDirectorySystemKind`.
+pub const PLAIN: i32 = 0;
+pub const PHOTOS: i32 = 1;
+pub const VIDEOS: i32 = 2;
+pub const OTHER_DOCUMENTS: i32 = 3;
+pub const MUSIC: i32 = 4;
+
+pub const OCTET_STREAM: &str = "application/octet-stream";
+
+/// `Path.GetExtension`: with its dot, or empty.
+pub fn extension(name: &str) -> &str {
+    let name = name.rsplit('/').next().unwrap_or("");
+    match name.rfind('.') {
+        Some(place) if place.saturating_add(1) < name.len() => name.get(place..).unwrap_or(""),
+        _ => "",
+    }
+}
+
+/// `Path.GetFileNameWithoutExtension`.
+pub fn stem(name: &str) -> &str {
+    let name = name.rsplit('/').next().unwrap_or("");
+    match name.rfind('.') {
+        Some(place) => name.get(..place).unwrap_or(""),
+        None => name,
+    }
+}
+
+pub fn content_type(name: &str) -> &'static str {
+    match text::to_lower(extension(name)).as_str() {
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".gif" => "image/gif",
+        ".bmp" => "image/bmp",
+        ".webp" => "image/webp",
+        ".svg" => "image/svg+xml",
+        ".heic" | ".heif" => "image/heic",
+        ".tiff" | ".tif" => "image/tiff",
+        ".pdf" => "application/pdf",
+        ".doc" => "application/msword",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls" => "application/vnd.ms-excel",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".txt" => "text/plain",
+        ".html" | ".htm" => "text/html",
+        ".css" => "text/css",
+        ".js" => "text/javascript",
+        ".json" => "application/json",
+        ".xml" => "application/xml",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".ogg" => "audio/ogg",
+        ".m4a" => "audio/mp4",
+        ".aac" => "audio/aac",
+        ".flac" => "audio/flac",
+        ".opus" => "audio/opus",
+        ".mp4" => "video/mp4",
+        ".avi" => "video/x-msvideo",
+        ".mov" => "video/quicktime",
+        ".mkv" => "video/x-matroska",
+        ".webm" => "video/webm",
+        ".zip" => "application/zip",
+        ".rar" => "application/x-rar-compressed",
+        ".7z" => "application/x-7z-compressed",
+        _ => OCTET_STREAM,
+    }
+}
+
+pub fn media_kind(name: &str) -> i32 {
+    let kind = content_type(name);
+    if kind.starts_with("image/") {
+        PHOTO
+    } else if kind.starts_with("video/") {
+        VIDEO
+    } else if kind.starts_with("audio/") {
+        AUDIO
+    } else if kind == "application/pdf"
+        || kind == "application/msword"
+        || kind.starts_with("application/vnd.")
+        || kind.starts_with("text/")
+    {
+        DOCUMENT
+    } else {
+        OTHER
+    }
+}

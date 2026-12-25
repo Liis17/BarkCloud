@@ -1,0 +1,366 @@
+//! Access tokens: RS256 signatures and the claims that the service needs.
+
+use crate::bytes::Reader;
+use crate::crypto;
+use crate::json::Json;
+use crate::clock;
+use std::fs;
+use std::str;
+
+/// A public key, whose numbers have their lowest word first.
+#[derive(Drop)]
+struct Key {
+    modulus: Vec<u64>,
+    exponent: Vec<u8>,
+    /// `-1 / modulus` in arithmetic modulo 2^64.
+    inverse: u64,
+    /// 2^(128 n) modulo the modulus, for a modulus of n words.
+    square: Vec<u64>,
+}
+
+fn at(words: &[u64], index: usize) -> u64 {
+    match words.get(index) {
+        Some(word) => *word,
+        None => 0,
+    }
+}
+
+fn low(value: u128) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = value.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+fn to_words(bytes: &[u8]) -> Vec<u64> {
+    let mut words = Vec::new();
+    let mut end = bytes.len();
+    while end > 0 {
+        let start = end.saturating_sub(8);
+        let mut word = 0u64;
+        if let Some(part) = bytes.get(start..end) {
+            for byte in part {
+                word = word.wrapping_shl(8) | u64::from(*byte);
+            }
+        }
+        words.push(word);
+        end = start;
+    }
+    words
+}
+
+fn is_less(left: &[u64], right: &[u64]) -> bool {
+    let mut index = left.len();
+    while index > 0 {
+        index -= 1;
+        let (one, other) = (at(left, index), at(right, index));
+        if one != other {
+            return one < other;
+        }
+    }
+    false
+}
+
+/// Subtracts, and gives whether it had to borrow.
+fn subtract(left: &mut Vec<u64>, right: &[u64]) -> bool {
+    let mut borrow = false;
+    let mut index = 0usize;
+    for word in left.iter_mut() {
+        let (first, one) = word.overflowing_sub(at(right, index));
+        let (second, other) = first.overflowing_sub(if borrow { 1 } else { 0 });
+        *word = second;
+        borrow = one || other;
+        index += 1;
+    }
+    borrow
+}
+
+impl Key {
+    fn new(modulus: &[u8], exponent: &[u8]) -> Option<Key> {
+        let modulus = to_words(trim_zeros(modulus));
+        let lowest = at(&modulus, 0);
+        if lowest & 1 == 0 {
+            return None;
+        }
+        // Newton's iteration doubles the number of right bits each time.
+        let mut inverse = 1u64;
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(lowest.wrapping_mul(inverse)));
+        }
+        let mut square = Vec::new();
+        square.resize(modulus.len(), 0u64);
+        if let Some(word) = square.first_mut() {
+            *word = 1;
+        }
+        for _ in 0..modulus.len().saturating_mul(128) {
+            let mut carry = 0u64;
+            for word in square.iter_mut() {
+                let next = word.wrapping_shr(63);
+                *word = word.wrapping_shl(1) | carry;
+                carry = next;
+            }
+            if carry != 0 || !is_less(&square, &modulus) {
+                subtract(&mut square, &modulus);
+            }
+        }
+        Some(Key { modulus, exponent: trim_zeros(exponent).to_vec(), inverse: inverse.wrapping_neg(), square })
+    }
+
+    fn bits(&self) -> usize {
+        let last = at(&self.modulus, self.modulus.len().saturating_sub(1));
+        let unused = usize::try_from(last.leading_zeros()).unwrap_or(0);
+        self.modulus.len().saturating_mul(64).saturating_sub(unused)
+    }
+
+    /// Montgomery's product: `left * right / 2^(64 n)`.
+    fn multiply(&self, left: &[u64], right: &[u64]) -> Vec<u64> {
+        let count = self.modulus.len();
+        let mut total = Vec::new();
+        total.resize(count.saturating_add(2), 0u64);
+        for one in left {
+            let mut carry = 0u128;
+            for index in 0..count {
+                let sum = u128::from(at(&total, index))
+                    .wrapping_add(u128::from(*one).wrapping_mul(u128::from(at(right, index))))
+                    .wrapping_add(carry);
+                total[index] = low(sum);
+                carry = sum.wrapping_shr(64);
+            }
+            let sum = u128::from(at(&total, count)).wrapping_add(carry);
+            total[count] = low(sum);
+            total[count + 1] = low(sum.wrapping_shr(64));
+
+            let factor = u128::from(at(&total, 0).wrapping_mul(self.inverse));
+            let first = factor.wrapping_mul(u128::from(at(&self.modulus, 0)));
+            let mut carry = u128::from(at(&total, 0)).wrapping_add(first).wrapping_shr(64);
+            for index in 1..count {
+                let sum = u128::from(at(&total, index))
+                    .wrapping_add(factor.wrapping_mul(u128::from(at(&self.modulus, index))))
+                    .wrapping_add(carry);
+                total[index - 1] = low(sum);
+                carry = sum.wrapping_shr(64);
+            }
+            let sum = u128::from(at(&total, count)).wrapping_add(carry);
+            total[count - 1] = low(sum);
+            total[count] = at(&total, count + 1).wrapping_add(low(sum.wrapping_shr(64)));
+        }
+        let is_over = at(&total, count) != 0;
+        total.truncate(count);
+        if is_over || !is_less(&total, &self.modulus) {
+            subtract(&mut total, &self.modulus);
+        }
+        total
+    }
+
+    /// Whether `signature` is the PKCS #1 v1.5 signature of a SHA-256 hash.
+    fn verifies(&self, signature: &[u8], hash: &[u8]) -> bool {
+        let size = self.bits().saturating_add(7) / 8;
+        if signature.len() != size {
+            return false;
+        }
+        let mut base = to_words(signature);
+        base.resize(self.modulus.len(), 0);
+        if !is_less(&base, &self.modulus) {
+            return false;
+        }
+        let base = self.multiply(&base, &self.square);
+        let mut result = base.clone();
+        let mut has_started = false;
+        for byte in &self.exponent {
+            for shift in 0u32..8 {
+                let bit = byte.wrapping_shr(7u32.wrapping_sub(shift)) & 1;
+                if has_started {
+                    result = self.multiply(&result, &result);
+                    if bit == 1 {
+                        result = self.multiply(&result, &base);
+                    }
+                }
+                has_started = has_started || bit == 1;
+            }
+        }
+        let result = self.multiply(&result, &[1]);
+
+        let mut found = Vec::with_capacity(size);
+        for word in result.iter().rev() {
+            found.extend_from_slice(&word.to_be_bytes());
+        }
+        let extra = found.len().saturating_sub(size);
+        found.drain(..extra);
+
+        let mut expected = Vec::with_capacity(size);
+        expected.extend_from_slice(&[0, 1]);
+        while expected.len().saturating_add(HASH_PREFIX.len()).saturating_add(hash.len()).saturating_add(1) < size {
+            expected.push(255);
+        }
+        expected.push(0);
+        expected.extend_from_slice(&HASH_PREFIX);
+        expected.extend_from_slice(hash);
+        crypto::are_equal(&found, &expected)
+    }
+}
+
+/// The start of a `DigestInfo` for SHA-256.
+const HASH_PREFIX: [u8; 19] =
+    [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+
+fn trim_zeros(bytes: &[u8]) -> &[u8] {
+    let mut rest = bytes;
+    while let Some((0, after)) = rest.split_first() {
+        rest = after;
+    }
+    rest
+}
+
+/// Takes a DER value of a type.
+fn take_value<'a>(reader: &mut Reader<'a>, kind: u8) -> Option<&'a [u8]> {
+    if reader.byte()? != kind {
+        return None;
+    }
+    let first = reader.byte()?;
+    let mut length = usize::from(first);
+    if first >= 128 {
+        length = 0;
+        for _ in 0..first & 127 {
+            length = length.checked_mul(256)?.checked_add(usize::from(reader.byte()?))?;
+        }
+    }
+    reader.take(length)
+}
+
+fn read_key(pem: &str) -> Option<Key> {
+    let is_plain = pem.contains("-----BEGIN RSA PUBLIC KEY-----");
+    let (_, rest) = pem.split_once(if is_plain {
+        "-----BEGIN RSA PUBLIC KEY-----"
+    } else {
+        "-----BEGIN PUBLIC KEY-----"
+    })?;
+    let (body, _) = rest.split_once("-----END")?;
+    let mut compact = String::new();
+    for character in body.chars() {
+        if !character.is_whitespace() {
+            compact.push(character);
+        }
+    }
+    let der = crypto::from_base64(&compact)?;
+    let mut sequence = Reader::new(take_value(&mut Reader::new(&der), 0x30)?);
+    if !is_plain {
+        take_value(&mut sequence, 0x30)?;
+        let (_, key) = take_value(&mut sequence, 3)?.split_first()?;
+        sequence = Reader::new(take_value(&mut Reader::new(key), 0x30)?);
+    }
+    let modulus = take_value(&mut sequence, 2)?;
+    let exponent = take_value(&mut sequence, 2)?;
+    Key::new(modulus, exponent)
+}
+
+/// Who made a request.
+#[derive(Drop, Clone)]
+pub struct Claims {
+    pub is_user: bool,
+    pub is_service: bool,
+    pub user_id: Option<i64>,
+    pub service_id: String,
+    pub device_id: String,
+    pub session_id: Option<i64>,
+    pub target_service: String,
+    pub permissions: Option<String>,
+    /// Seconds since 1970.
+    pub issued_at: i64,
+}
+
+#[derive(Drop)]
+pub struct Verifier {
+    keys: Vec<Key>,
+    issuer: String,
+    audience: String,
+}
+
+impl Verifier {
+    /// The error is the message of the original's exception.
+    #[unconfined]
+    pub fn new(files: &str, issuer: &str, audience: &str) -> Result<Verifier, String> {
+        if files.trim().is_empty() {
+            return Err("Не задан публичный JWT-ключ. Укажите путь к PEM-файлу в JwtSettings:PublicKeyFile \
+                        или переменной JWT_PUBLIC_KEY_FILE (несколько путей — через «;»)."
+                .to_string());
+        }
+        let mut keys = Vec::new();
+        for path in files.split(';') {
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let pem = match fs::read_to_string(path) {
+                Ok(pem) => pem,
+                Err(error) => return Err(format!("JWT-ключ «{path}» не читается: {error}")),
+            };
+            let Some(key) = read_key(&pem) else {
+                return Err(format!("JWT-ключ «{path}» не распознан как PUBLIC KEY PEM."));
+            };
+            if key.bits() < 2048 {
+                let bits = key.bits();
+                return Err(format!("Публичный JWT-ключ «{path}» — RSA-{bits}, требуется не менее 2048 бит."));
+            }
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            return Err(format!("Не удалось загрузить ни одного публичного JWT-ключа из «{files}»."));
+        }
+        Ok(Verifier { keys, issuer: issuer.to_string(), audience: audience.to_string() })
+    }
+
+    /// `None` if the token isn't good for this service now.
+    #[unconfined]
+    pub fn verify(&self, token: &str) -> Option<Claims> {
+        let (signed, signature) = token.rsplit_once(".")?;
+        let (header, payload) = signed.split_once(".")?;
+        let header = Json::parse(str::from_utf8(&crypto::from_base64_url(header)?).ok()?)?;
+        if header.get("alg").text() != "RS256" {
+            return None;
+        }
+        let signature = crypto::from_base64_url(signature)?;
+        let hash = crypto::sha256(signed.as_bytes());
+        if !self.keys.iter().any(|key| key.verifies(&signature, &hash)) {
+            return None;
+        }
+
+        let payload = Json::parse(str::from_utf8(&crypto::from_base64_url(payload)?).ok()?)?;
+        let now = clock::unix_seconds();
+        let expires_at = payload.get("exp").long()?;
+        if expires_at <= now || payload.get("nbf").long().is_some_and(|start| start > now) {
+            return None;
+        }
+        let audience = payload.get("aud");
+        let is_for_us = audience.text() == self.audience.as_str()
+            || audience.items().iter().any(|one| one.text() == self.audience.as_str());
+        if payload.get("iss").text() != self.issuer.as_str() || !is_for_us {
+            return None;
+        }
+        let claim = |name: &str| payload.get(name).as_claim();
+        let kind = claim("x-token-type").unwrap_or(String::new());
+        Some(Claims {
+            is_user: kind.as_str() == "User",
+            is_service: kind.as_str() == "Service",
+            user_id: claim("x-user-id").and_then(|text| text.parse::<i64>().ok()),
+            service_id: claim("x-service-id").unwrap_or(String::new()),
+            device_id: claim("x-device-id").unwrap_or(String::new()),
+            session_id: claim("x-session-id").and_then(|text| text.parse::<i64>().ok()),
+            target_service: claim("x-target-service").unwrap_or(String::new()),
+            permissions: claim("x-permissions"),
+            issued_at: payload.get("iat").long().unwrap_or(0),
+        })
+    }
+}
+
+impl Claims {
+    /// Whether it comes from one of our services, for this one, with this permission.
+    pub fn permits(&self, permission: &str) -> bool {
+        let is_known = matches!(
+            self.service_id.as_str(),
+            "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7"
+        );
+        let Some(permissions) = &self.permissions else { return false };
+        self.is_service
+            && self.target_service.as_str() == "5"
+            && is_known
+            && permissions.split(' ').any(|one| one == permission)
+    }
+}

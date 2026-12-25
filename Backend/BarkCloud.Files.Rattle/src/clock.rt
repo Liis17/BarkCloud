@@ -1,0 +1,154 @@
+//! The time of day, as microseconds since 2000-01-01 UTC, which is how PostgreSQL stores it.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds from 1970 to 2000.
+const EPOCH_OFFSET: i64 = 946_684_800;
+
+pub fn unix_micros() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_micros()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+pub fn unix_seconds() -> i64 {
+    unix_micros().div_euclid(1_000_000)
+}
+
+pub fn now() -> i64 {
+    unix_micros().wrapping_sub(EPOCH_OFFSET.wrapping_mul(1_000_000))
+}
+
+/// The seconds and nanoseconds of a protobuf `Timestamp`.
+pub fn to_unix(micros: i64) -> (i64, i32) {
+    let seconds = micros.div_euclid(1_000_000).wrapping_add(EPOCH_OFFSET);
+    let rest = micros.rem_euclid(1_000_000).wrapping_mul(1000);
+    (seconds, i32::try_from(rest).unwrap_or(0))
+}
+
+/// `yyyy-MM-dd` and `HH:mm:ss` of a Unix time.
+pub fn date_and_time(unix_seconds: i64) -> (String, String) {
+    let days = unix_seconds.div_euclid(86_400);
+    let second = unix_seconds.rem_euclid(86_400);
+
+    // Howard Hinnant's `civil_from_days`, for years that start in March.
+    let shifted = days.wrapping_add(719_468);
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let leaps = day_of_era
+        .wrapping_sub(day_of_era / 1460)
+        .wrapping_add(day_of_era / 36_524)
+        .wrapping_sub(day_of_era / 146_096);
+    let year_of_era = leaps / 365;
+    let before = year_of_era
+        .wrapping_mul(365)
+        .wrapping_add(year_of_era / 4)
+        .wrapping_sub(year_of_era / 100);
+    let day_of_year = day_of_era.wrapping_sub(before);
+    let march_month = day_of_year.wrapping_mul(5).wrapping_add(2) / 153;
+    let passed = march_month.wrapping_mul(153).wrapping_add(2) / 5;
+    let day = day_of_year.wrapping_sub(passed).wrapping_add(1);
+    let month = if march_month < 10 { march_month.wrapping_add(3) } else { march_month.wrapping_sub(9) };
+    let mut year = year_of_era.wrapping_add(era.wrapping_mul(400));
+    if month <= 2 {
+        year = year.wrapping_add(1);
+    }
+
+    let hour = second / 3600;
+    let minute = second / 60 % 60;
+    let rest = second % 60;
+    (format!("{year:04}-{month:02}-{day:02}"), format!("{hour:02}:{minute:02}:{rest:02}"))
+}
+
+pub const SECOND: i64 = 1_000_000;
+pub const MINUTE: i64 = 60_000_000;
+pub const DAY: i64 = 86_400_000_000;
+
+/// The time of a protobuf `Timestamp`.
+pub fn from_unix(seconds: i64, nanos: i32) -> i64 {
+    seconds.wrapping_sub(EPOCH_OFFSET).wrapping_mul(1_000_000).wrapping_add(i64::from(nanos).div_euclid(1000))
+}
+
+/// Days from 1970-01-01 to a date, by Howard Hinnant's `days_from_civil`.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year.wrapping_sub(1) } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let shifted = if month > 2 { month.wrapping_sub(3) } else { month.wrapping_add(9) };
+    let day_of_year = shifted.wrapping_mul(153).wrapping_add(2).div_euclid(5).wrapping_add(day).wrapping_sub(1);
+    let day_of_era = year_of_era
+        .wrapping_mul(365)
+        .wrapping_add(year_of_era.div_euclid(4))
+        .wrapping_sub(year_of_era.div_euclid(100))
+        .wrapping_add(day_of_year);
+    era.wrapping_mul(146_097).wrapping_add(day_of_era).wrapping_sub(719_468)
+}
+
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => {
+            let is_leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `None` unless it is a real date and time.
+pub fn from_parts(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    let is_date = (1..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && day >= 1
+        && day <= days_in_month(year, month);
+    if !is_date || !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .wrapping_mul(86_400)
+        .wrapping_add(hour.wrapping_mul(3600))
+        .wrapping_add(minute.wrapping_mul(60))
+        .wrapping_add(second);
+    Some(from_unix(seconds, 0))
+}
+
+/// Year, month and day of a time.
+pub fn date_of(micros: i64) -> (i64, i64, i64) {
+    let (seconds, _) = to_unix(micros);
+    let (date, _) = date_and_time(seconds);
+    let mut parts = date.split('-');
+    let mut next = || parts.next().unwrap_or("").parse::<i64>().unwrap_or(0);
+    let year = next();
+    let month = next();
+    let day = next();
+    (year, month, day)
+}
+
+/// The format in which Amazon signs requests: `20130524T000000Z`.
+pub fn compact(unix_seconds: i64) -> String {
+    let (date, time) = date_and_time(unix_seconds);
+    format!("{}T{}Z", date.replace("-", ""), time.replace(":", ""))
+}
+
+/// ISO 8601 with microseconds.
+pub fn iso(micros: i64) -> String {
+    let (seconds, nanos) = to_unix(micros);
+    let (date, time) = date_and_time(seconds);
+    format!("{date}T{time}.{:06}Z", nanos / 1000)
+}
+
+/// `DateTime.MinValue`.
+pub const MIN_VALUE: i64 = -63_082_281_600_000_000;
+
+/// The form in which System.Text.Json writes a `DateTime` of UTC: no zeros at the end of a second's fraction.
+pub fn json(micros: i64) -> String {
+    let (seconds, nanos) = to_unix(micros);
+    let (date, time) = date_and_time(seconds);
+    if nanos == 0 {
+        return format!("{date}T{time}Z");
+    }
+    let fraction = format!("{:06}", nanos / 1000);
+    format!("{date}T{time}.{}Z", fraction.trim_end_matches('0'))
+}

@@ -1,0 +1,94 @@
+//! Identifiers, which the original keeps as `Guid`. As a number, one orders as PostgreSQL's `uuid` and as its text.
+
+use crate::pg::random_bytes;
+
+pub type Id = u128;
+
+/// `Guid.Empty`, which is also the root directory.
+pub const EMPTY: Id = 0;
+
+/// `Guid.NewGuid`: 122 random bits.
+#[unconfined]
+pub fn new() -> Id {
+    let mut number = 0u128;
+    for byte in random_bytes(16) {
+        number = number.wrapping_shl(8) | u128::from(byte);
+    }
+    let version = 0xf000u128.wrapping_shl(64);
+    let variant = 0xc000u128.wrapping_shl(48);
+    (number & !version & !variant) | 0x4000u128.wrapping_shl(64) | 0x8000u128.wrapping_shl(48)
+}
+
+fn digit(value: u128) -> char {
+    let [low, ..] = (value & 15).to_le_bytes();
+    char::from(if low < 10 { b'0'.wrapping_add(low) } else { b'a'.wrapping_sub(10).wrapping_add(low) })
+}
+
+/// The format `D`.
+pub fn show(id: Id) -> String {
+    let mut text = String::with_capacity(36);
+    for index in 0u32..32 {
+        if matches!(index, 8 | 12 | 16 | 20) {
+            text.push('-');
+        }
+        text.push(digit(id.wrapping_shr(124u32.wrapping_sub(index.wrapping_mul(4)))));
+    }
+    text
+}
+
+/// The format `N`.
+pub fn show_plain(id: Id) -> String {
+    show(id).replace("-", "")
+}
+
+pub fn show_optional(id: Option<Id>) -> String {
+    match id {
+        Some(id) => show(id),
+        None => String::new(),
+    }
+}
+
+fn hex(byte: u8) -> Option<u128> {
+    let digit = match byte {
+        b'0'..=b'9' => byte.wrapping_sub(b'0'),
+        b'a'..=b'f' => byte.wrapping_sub(b'a').wrapping_add(10),
+        b'A'..=b'F' => byte.wrapping_sub(b'A').wrapping_add(10),
+        _ => return None,
+    };
+    Some(u128::from(digit))
+}
+
+/// `Guid.TryParse` for the formats `N`, `D`, `B` and `P`.
+pub fn parse(text: &str) -> Option<Id> {
+    let mut text = text.trim();
+    let mut must_have_dashes = false;
+    for (open, close) in [("{", "}"), ("(", ")")] {
+        if let Some(rest) = text.strip_prefix(open) {
+            text = rest.strip_suffix(close)?;
+            must_have_dashes = true;
+        }
+    }
+    let has_dashes = text.len() == 36;
+    if !has_dashes && (must_have_dashes || text.len() != 32) {
+        return None;
+    }
+    let mut number = 0u128;
+    let mut index = 0usize;
+    for byte in text.as_bytes() {
+        if has_dashes && matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return None;
+            }
+        } else {
+            number = number.wrapping_shl(4) | hex(*byte)?;
+        }
+        index = index.wrapping_add(1);
+    }
+    Some(number)
+}
+
+/// `Guid.ToByteArray`, whose first three parts are little-endian.
+pub fn to_net_bytes(id: Id) -> [u8; 16] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = id.to_be_bytes();
+    [d, c, b, a, f, e, h, g, i, j, k, l, m, n, o, p]
+}

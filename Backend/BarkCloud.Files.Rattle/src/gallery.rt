@@ -1,0 +1,282 @@
+//! `CloudApi`: the photos and videos of a user, wherever they lie.
+
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{cut, one_more};
+use crate::failure::Failure;
+use crate::files::{self, Detail, File, Looks};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::tree::{self, Entry, ROOT};
+use std::collections::HashMap;
+
+const MAX_NAMES: usize = 5;
+/// How many files of a day are looked at for the memories.
+const MAX_MEMORIES: i32 = 500;
+
+/// The order of a gallery, and where its page starts: the parameters 2, 3 and 4.
+const PAGE: &str = r#"AND (NOT $2 OR f."CreatedAt" < $3 OR (f."CreatedAt" = $3 AND f."Id"::text < $4))
+    ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT $5"#;
+
+/// How many entries the files of a page have, the names of the newest, and all their identifiers.
+#[derive(Drop)]
+pub struct Entries {
+    of: HashMap<Id, Vec<Entry>>,
+}
+
+impl Entries {
+    /// The entries have to come with the newest first.
+    pub fn new(entries: Vec<Entry>) -> Entries {
+        let mut of: HashMap<Id, Vec<Entry>> = HashMap::new();
+        for entry in entries {
+            of.entry(entry.file).or_insert(Vec::new()).push(entry);
+        }
+        Entries { of }
+    }
+
+    pub fn of(&self, file: Id) -> &[Entry] {
+        match self.of.get(&file) {
+            Some(entries) => entries.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+/// `UserImageItem`.
+pub fn show_item(file: Message, entries: &[Entry], has_ids: bool) -> Message {
+    let mut item = Message::new();
+    item.message(1, &file);
+    item.int(2, i32::try_from(entries.len()).unwrap_or(0));
+    for entry in entries.iter().take(MAX_NAMES) {
+        item.element(3, &entry.name);
+    }
+    if has_ids {
+        for entry in entries {
+            item.id(4, entry.id);
+        }
+    }
+    item
+}
+
+/// Runs a query for a page of files, and cuts it. Its first parameter is the owner.
+#[unconfined]
+fn read_page(
+    call: &mut Call<'_>,
+    condition: &str,
+    cursor: Option<(i64, Id)>,
+    limit: usize,
+) -> Result<(Vec<File>, bool), Failure> {
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let sql = format!(
+        r#"SELECT {} FROM "UploadedFiles" f WHERE {} AND {} {condition} {PAGE}"#,
+        files::COLUMNS,
+        files::IS_LISTED,
+        files::IS_IN_GALLERY,
+    );
+    let mut page = files::read_all(&call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?);
+    let has_more = cut(&mut page, limit);
+    Ok((page, has_more))
+}
+
+pub fn put_next(response: &mut Message, page: &[File], has_more: bool) {
+    if has_more && let Some(last) = page.last() {
+        response.time(2, last.created_at);
+        response.id(3, last.id);
+    }
+}
+
+#[unconfined]
+pub fn list_user_images(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let is_image = r#"AND (f."ImageWidth" > 0
+        OR lower(f."Filename") ~ '\.(jpg|jpeg|png|gif|webp|heic|heif|bmp|tiff|tif)$')"#;
+    let (page, has_more) = read_page(call, is_image, cursor, limit)?;
+    let shown: Vec<&File> = page.iter().collect();
+    let looks = files::load_looks(call.pg, &shown, Detail::Previews)?;
+    let ids: Vec<Id> = page.iter().map(|file| file.id).collect();
+    let columns = tree::ENTRY;
+    let sql = format!(
+        r#"SELECT {columns} FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "FileId" = ANY ($2)
+        ORDER BY "CreatedAt" DESC"#
+    );
+    let entries =
+        Entries::new(tree::read_entries(&call.pg.query(&sql, &[Parameter::Long(call.user), Parameter::Ids(&ids)])?));
+    let mut response = Message::new();
+    for file in &page {
+        let shown = files::show(call.app, file, &looks);
+        response.message(1, &show_item(shown, entries.of(file.id), false));
+    }
+    put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_user_media(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let limit = request.limit(2, 50, 200);
+    let kind = request.int(1);
+    let (page, has_more) = read_page(call, &format!(r#"AND f."MediaKind" = {kind}"#), cursor, limit)?;
+    let shown: Vec<&File> = page.iter().collect();
+    let looks = files::load_looks(call.pg, &shown, Detail::Whole)?;
+    let ids: Vec<Id> = page.iter().map(|file| file.id).collect();
+    let entries = Entries::new(tree::live_entries_of(call.pg, call.user, &ids)?);
+    let mut response = Message::new();
+    for file in &page {
+        let shown = files::show(call.app, file, &looks);
+        response.message(1, &show_item(shown, entries.of(file.id), true));
+    }
+    put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn get_user_media_stats(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let sql = format!(
+        r#"SELECT count(*), coalesce(sum(f."Size"), 0)::bigint FROM "UploadedFiles" f
+        WHERE {} AND {} AND f."MediaKind" = $2"#,
+        files::IS_LISTED,
+        files::IS_IN_GALLERY,
+    );
+    let rows = call.pg.query(&sql, &[Parameter::Long(call.user), Parameter::Int(request.int(1))])?;
+    let mut row = rows.row(0);
+    let mut response = Message::new();
+    response.long(1, row.long());
+    response.long(2, row.long());
+    Ok(response)
+}
+
+/// Photos and videos taken on the same day of other years.
+#[unconfined]
+pub fn get_memories(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (this_year, month, day) = clock::date_of(clock::now());
+    let month = match request.int(1) {
+        month @ 1..=12 => i64::from(month),
+        _ => month,
+    };
+    let day = match request.int(2) {
+        day @ 1..=31 => i64::from(day),
+        _ => day,
+    };
+    let limit = request.limit(3, 12, 60);
+    let sql = format!(
+        r#"SELECT {}, m."TakenAt" FROM "UploadedFiles" f JOIN "FileMetadata" m ON m."FileId" = f."Id"
+        WHERE {} AND {} AND f."MediaKind" IN (1, 2)
+            AND date_part('month', m."TakenAt" AT TIME ZONE 'UTC')::int = $2
+            AND date_part('day', m."TakenAt" AT TIME ZONE 'UTC')::int = $3
+        ORDER BY m."TakenAt" DESC LIMIT {MAX_MEMORIES}"#,
+        files::COLUMNS,
+        files::IS_LISTED,
+        files::IS_IN_GALLERY,
+    );
+    let rows = call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Int(i32::try_from(month).unwrap_or(0)),
+            Parameter::Int(i32::try_from(day).unwrap_or(0)),
+        ],
+    )?;
+    // The years come from new to old, as the files do.
+    let mut groups: Vec<(i64, i32, Vec<File>)> = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let file = File::read(&mut row);
+        let (year, _, _) = clock::date_of(row.long());
+        if groups.last().map(|group| group.0) != Some(year) {
+            groups.push((year, 0, Vec::new()));
+        }
+        if let Some((_, total, files)) = groups.last_mut() {
+            *total = total.saturating_add(1);
+            if files.len() < limit {
+                files.push(file);
+            }
+        }
+    }
+    let mut shown = Vec::new();
+    for (_, _, files) in &groups {
+        for file in files {
+            shown.push(file);
+        }
+    }
+    let looks = files::load_looks(call.pg, &shown, Detail::Previews)?;
+    let mut response = Message::new();
+    for (year, total, files) in &groups {
+        let mut group = Message::new();
+        group.int(1, i32::try_from(*year).unwrap_or(0));
+        group.int(2, i32::try_from(this_year.saturating_sub(*year)).unwrap_or(0));
+        group.int(3, *total);
+        for file in files {
+            group.message(4, &files::show(call.app, file, &looks));
+        }
+        response.message(1, &group);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_media_locations(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 500, 1000);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let sql = format!(
+        r#"SELECT {}, m."Latitude", m."Longitude", m."TakenAt"
+        FROM "UploadedFiles" f JOIN "FileMetadata" m ON m."FileId" = f."Id"
+        WHERE {} AND {} AND f."MediaKind" IN (1, 2) AND m."Latitude" IS NOT NULL AND m."Longitude" IS NOT NULL {PAGE}"#,
+        files::COLUMNS,
+        files::IS_LISTED,
+        files::IS_IN_GALLERY,
+    );
+    let rows = call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        page.push((File::read(&mut row), row.double(), row.double(), row.optional_long()));
+    }
+    let has_more = cut(&mut page, limit);
+    let ids: Vec<Id> = page.iter().map(|point| point.0.id).collect();
+    let looks = files::load_previews(call.pg, &ids)?;
+    let mut response = Message::new();
+    for (file, latitude, longitude, taken_at) in &page {
+        let mut point = Message::new();
+        point.id(1, file.id);
+        point.double(2, *latitude);
+        point.double(3, *longitude);
+        point.int(4, file.media);
+        // Here a picture of full size, whose width is given as zero, counts as the narrowest.
+        if let Some(preview) = looks.previews(file.id).first() {
+            point.text(5, &call.app.download_url(preview.file));
+        }
+        point.optional_time(6, *taken_at);
+        point.time(7, file.created_at);
+        response.message(1, &point);
+    }
+    if has_more && let Some((last, _, _, _)) = page.last() {
+        response.time(2, last.created_at);
+        response.id(3, last.id);
+    }
+    Ok(response)
+}

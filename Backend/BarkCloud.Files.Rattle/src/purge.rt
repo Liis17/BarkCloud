@@ -1,0 +1,209 @@
+//! Deleting for good: entries of the trash, and files that nobody owns any more.
+
+use crate::app::App;
+use crate::clock;
+use crate::failure::Failure;
+use crate::files::{self, File};
+use crate::gate;
+use crate::id::{self, Id};
+use crate::log;
+use crate::pg::{Connection, Parameter};
+use crate::tree;
+use std::collections::BTreeMap;
+
+const SOURCE: &str = "TrashPurgeService";
+/// How many expired entries are deleted at a time.
+const BATCH: usize = 500;
+
+/// The tables whose rows tie a file to its owner.
+const REFERENCES: [&str; 8] = [
+    "AlbumItems",
+    "FavoriteFiles",
+    "FileSearchAliases",
+    "FileTags",
+    "FileRatings",
+    "ShareLinks",
+    "FileGrants",
+    "MusicPlaylistItems",
+];
+
+/// Deletes entries that are still in the trash, and with `expired_at` only if their time has come.
+/// Gives how many entries and how many files that was.
+#[unconfined]
+pub fn purge_entries(
+    app: &App,
+    pg: &mut Connection,
+    entries: &[Id],
+    owners: &[i64],
+    expired_at: Option<i64>,
+) -> Result<(usize, usize), Failure> {
+    if entries.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    pg.begin();
+    for owner in &owners {
+        tree::push_lock(pg, *owner);
+    }
+    pg.push(
+        r#"DELETE FROM "CloudFileEntries" WHERE "Id" = ANY ($1) AND "IsDeleted"
+            AND ($2::timestamptz IS NULL OR "PurgeAt" <= $2)
+        RETURNING "OwnerId", "FileId""#,
+        &[Parameter::Ids(entries), Parameter::OptionalTime(expired_at)],
+    );
+    let answers = pg.finish()?;
+    let mut pairs = BTreeMap::new();
+    let mut count = 0usize;
+    if let Some(rows) = answers.last() {
+        count = rows.len();
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let owner = row.long();
+            pairs.insert((row.id(), owner), ());
+        }
+    }
+    if count == 0 {
+        pg.rollback();
+        return Ok((0, 0));
+    }
+
+    let mut originals: Vec<Id> = Vec::new();
+    let mut released: BTreeMap<i64, Vec<Id>> = BTreeMap::new();
+    for (file, owner) in pairs.keys() {
+        if originals.last() != Some(file) {
+            originals.push(*file);
+        }
+        let pair = [Parameter::Long(*owner), Parameter::Id(*file)];
+        let is_referenced = pg
+            .query(r#"SELECT EXISTS (SELECT 1 FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "FileId" = $2)"#, &pair)?
+            .scalar_bool();
+        if is_referenced {
+            continue;
+        }
+        for table in REFERENCES {
+            pg.push(&format!(r#"DELETE FROM "{table}" WHERE "OwnerId" = $1 AND "FileId" = $2"#), &pair);
+        }
+        pg.finish()?;
+        files::remove_owner(pg, *file, *owner)?;
+        released.entry(*owner).or_insert(Vec::new()).push(*file);
+    }
+    for (owner, files) in released.iter() {
+        files::release_derived(pg, files, *owner)?;
+    }
+    pg.commit()?;
+
+    let blobs = purge_orphans(app, pg, &originals)?;
+    log::info(SOURCE, &format!("Окончательно удалено: записей {count}, осиротевших блобов из S3 {blobs}"));
+    Ok((count, blobs))
+}
+
+/// Deletes those of the files, of their previews and of their variants that nobody owns.
+#[unconfined]
+pub fn purge_orphans(app: &App, pg: &mut Connection, candidates: &[Id]) -> Result<usize, Failure> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let sql = format!(
+        r#"SELECT {} FROM "UploadedFiles" f WHERE cardinality(f."Uploaders") = 0 AND f."Id" IN (
+            SELECT unnest($1)
+            UNION SELECT "PreviewFileId" FROM "FilePreviews" WHERE "OriginalFileId" = ANY ($1)
+            UNION SELECT "VariantFileId" FROM "VideoVariants" WHERE "OriginalFileId" = ANY ($1))"#,
+        files::COLUMNS
+    );
+    let orphans = files::read_all(&pg.query(&sql, &[Parameter::Ids(candidates)])?);
+    let mut deleted = 0usize;
+    for orphan in &orphans {
+        let is_deleted = delete_orphan(app, pg, orphan);
+        pg.reset();
+        if is_deleted? {
+            deleted = deleted.saturating_add(1);
+        }
+    }
+    Ok(deleted)
+}
+
+/// Deletes one file. If S3 fails, everything stays for the next attempt.
+#[unconfined]
+fn delete_orphan(app: &App, pg: &mut Connection, orphan: &File) -> Result<bool, Failure> {
+    let id = [Parameter::Id(orphan.id)];
+    pg.begin();
+    let found = pg.query(
+        r#"SELECT cardinality("Uploaders") = 0 AND NOT ("Type" = 2 AND EXISTS (SELECT 1 FROM "VideoTranscodeStates"
+            WHERE "FileId" = $1 AND "PendingVariantFileId" IS NOT NULL))
+        FROM "UploadedFiles" WHERE "Id" = $1 FOR UPDATE"#,
+        &id,
+    )?;
+    if !found.scalar_bool() {
+        return Ok(false);
+    }
+    let claimed = pg.execute(
+        r#"DELETE FROM "UploadedFiles" f WHERE f."Id" = $1 AND cardinality(f."Uploaders") = 0
+            AND NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e WHERE e."FileId" = f."Id")"#,
+        &id,
+    )?;
+    if claimed == 0 {
+        return Ok(false);
+    }
+    let profile = app.storage.read_profile(Some(&orphan.profile), orphan.kind, orphan.media)?;
+    if let Err(failure) = delete_object(app, &profile, orphan.id) {
+        let (file, message) = (id::show(orphan.id), failure.message());
+        log::warning(
+            SOURCE,
+            &format!(
+                "Не удалось удалить объект S3 (bucket={profile}, key={file}); блоб оставлен для повторной попытки. {message}"
+            ),
+        );
+        return Ok(false);
+    }
+    pg.push(r#"DELETE FROM "FileHashes" WHERE "FileId" = $1"#, &id);
+    pg.push(r#"DELETE FROM "FilePreviews" WHERE "OriginalFileId" = $1 OR "PreviewFileId" = $1"#, &id);
+    pg.push(r#"DELETE FROM "VideoVariants" WHERE "OriginalFileId" = $1 OR "VariantFileId" = $1"#, &id);
+    pg.push(r#"DELETE FROM "VideoTranscodeStates" WHERE "FileId" = $1 OR "PendingVariantFileId" = $1"#, &id);
+    pg.finish()?;
+    pg.commit()?;
+    Ok(true)
+}
+
+/// Deletes an object while its bucket is open.
+#[unconfined]
+pub fn delete_object(app: &App, profile: &str, id: Id) -> Result<(), Failure> {
+    let _lease = gate::enter(app, profile, false)?;
+    app.storage.delete(profile, &id::show(id))
+}
+
+/// Empties the trash of what has lain there for its whole time.
+#[unconfined]
+pub fn purge_expired(app: &App) -> Result<(), Failure> {
+    let now = clock::now();
+    let (mut entries, mut blobs) = (0usize, 0usize);
+    loop {
+        let mut lease = app.open()?;
+        let pg = lease.pg();
+        let rows = pg.query(
+            r#"SELECT "Id", "OwnerId" FROM "CloudFileEntries"
+            WHERE "IsDeleted" AND "PurgeAt" <= $1 ORDER BY "PurgeAt" LIMIT 500"#,
+            &[Parameter::Time(now)],
+        )?;
+        let (mut ids, mut owners) = (Vec::new(), Vec::new());
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            ids.push(row.id());
+            owners.push(row.long());
+        }
+        let (purged, deleted) = purge_entries(app, pg, &ids, &owners, Some(now))?;
+        entries = entries.saturating_add(purged);
+        blobs = blobs.saturating_add(deleted);
+        if ids.len() < BATCH || purged == 0 {
+            break;
+        }
+    }
+    if entries > 0 {
+        log::info(
+            "TrashCleanupService",
+            &format!("Корзина: окончательно удалено {entries} записей, {blobs} блобов из S3"),
+        );
+    }
+    Ok(())
+}

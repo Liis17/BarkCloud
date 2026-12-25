@@ -1,0 +1,36 @@
+//! Lines on standard output, in the format of the other services' console sink.
+
+use crate::clock;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static IS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// The variable `ConsoleOutput` turns the console off, as in the original.
+pub fn configure(console: Option<&str>) {
+    if let Some(value) = console && value.trim().eq_ignore_ascii_case("false") {
+        IS_OFF.store(true, Ordering::Release);
+    }
+}
+
+fn line(level: &str, source: &str, message: &str) {
+    if IS_OFF.load(Ordering::Acquire) {
+        return;
+    }
+    let (date, time) = clock::date_and_time(clock::unix_seconds());
+    let text = format!("{date} {time} [{level}] [BarkCloud.Files.{source}] [] [] {message}\n");
+    // One call for each line keeps the threads' lines apart. A closed pipe isn't worth stopping for.
+    let _ = io::stdout().write_all(text.as_bytes());
+}
+
+pub fn info(source: &str, message: &str) {
+    line("INF", source, message);
+}
+
+pub fn warning(source: &str, message: &str) {
+    line("WRN", source, message);
+}
+
+pub fn error(source: &str, message: &str) {
+    line("ERR", source, message);
+}

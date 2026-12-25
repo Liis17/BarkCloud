@@ -1,0 +1,129 @@
+//! The methods of every contract, and who may call them.
+
+use crate::failure::Failure;
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::{cloud, gallery, gate, shares};
+
+const PREFIX: &str = "/barkcloud.files.";
+const READ: &str = "files-server.read";
+const STORAGE_ADMIN: &str = "files-server.storage-admin";
+
+#[derive(Clone, Copy)]
+pub enum Policy {
+    User,
+    /// A service with this permission.
+    Service(&'static str),
+}
+
+pub type Reply = Result<Message, Failure>;
+pub type Handler = fn(&mut Call<'_>, &Arguments<'_>) -> Reply;
+
+#[derive(Clone, Copy)]
+pub struct Method {
+    pub policy: Policy,
+    pub run: Handler,
+}
+
+fn split(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix(PREFIX)?.split_once("/")
+}
+
+pub fn has_service(path: &str) -> bool {
+    let Some((service, _)) = split(path) else { return false };
+    matches!(
+        service,
+        "FilesApi"
+            | "CloudApi"
+            | "FilesServerApi"
+            | "AlbumApi"
+            | "MusicApi"
+            | "SearchApi"
+            | "DynamicFolderApi"
+            | "DirectorySizeApi"
+    )
+}
+
+fn find_cloud(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateDirectory" => cloud::create_directory,
+        "GetDirectoryProperties" => cloud::get_directory_properties,
+        "SetDirectoryVisibility" => cloud::set_directory_visibility,
+        "RenameDirectory" => cloud::rename_directory,
+        "SetDirectoryAppearance" => cloud::set_directory_appearance,
+        "MoveDirectory" => cloud::move_directory,
+        "DeleteDirectory" => cloud::delete_directory,
+        "ListDirectory" => cloud::list_directory,
+        "ListDirectoryDetailed" => cloud::list_directory_detailed,
+        "SearchFiles" => cloud::search_files,
+        "AttachFile" => cloud::attach_file,
+        "RenameFileEntry" => cloud::rename_file_entry,
+        "MoveFileEntry" => cloud::move_file_entry,
+        "DeleteFileEntry" => cloud::delete_file_entry,
+        "DeleteFileEntries" => cloud::delete_file_entries,
+        "MoveFileEntries" => cloud::move_file_entries,
+        "ListUserImages" => gallery::list_user_images,
+        "ListUserMedia" => gallery::list_user_media,
+        "GetUserMediaStats" => gallery::get_user_media_stats,
+        "DeleteUserMedia" => cloud::delete_user_media,
+        "GetPath" => cloud::get_path,
+        "ListFileActivity" => cloud::list_file_activity,
+        "GetMemories" => gallery::get_memories,
+        "ListMediaLocations" => gallery::list_media_locations,
+        "ListTrash" => cloud::list_trash,
+        "GetTrashSummary" => cloud::get_trash_summary,
+        "RestoreFromTrash" => cloud::restore_from_trash,
+        "DeleteFromTrash" => cloud::delete_from_trash,
+        "EmptyTrash" => cloud::empty_trash,
+        "AddFavorite" => cloud::add_favorite,
+        "RemoveFavorite" => cloud::remove_favorite,
+        "ListFavorites" => cloud::list_favorites,
+        "CreateShare" => shares::create_share,
+        "ListMyShares" => shares::list_my_shares,
+        "RevokeShare" => shares::revoke_share,
+        "CreateFolderShare" => shares::create_folder_share,
+        "ListMyFolderShares" => shares::list_my_folder_shares,
+        "RevokeFolderShare" => shares::revoke_folder_share,
+        "CreateAlbumShare" => shares::create_album_share,
+        "ListMyAlbumShares" => shares::list_my_album_shares,
+        "RevokeAlbumShare" => shares::revoke_album_share,
+        "ShareFileWithUser" => shares::share_file_with_user,
+        "RevokeUserShare" => shares::revoke_user_share,
+        "ListMyOutgoingShares" => shares::list_my_outgoing_shares,
+        "ListMyOutgoingSharesAll" => shares::list_my_outgoing_shares_all,
+        "ListSharedWithMe" => shares::list_shared_with_me,
+        "GetSharedFileDownloadUrl" => shares::get_shared_file_download_url,
+        "ShareFolderWithUser" => shares::share_folder_with_user,
+        "RevokeFolderUserShare" => shares::revoke_folder_user_share,
+        "ListMyOutgoingFolderShares" => shares::list_my_outgoing_folder_shares,
+        "ListSharedFoldersWithMe" => shares::list_shared_folders_with_me,
+        "ListSharedDirectory" => shares::list_shared_directory,
+        _ => return None,
+    })
+}
+
+fn find_server(name: &str) -> Option<Method> {
+    let (permission, run): (&'static str, Handler) = match name {
+        "BeginStorageCutover" => (STORAGE_ADMIN, gate::begin),
+        "FreezeStorageCutover" => (STORAGE_ADMIN, gate::freeze),
+        "MarkStorageCutoverApplying" => (STORAGE_ADMIN, gate::mark_applying),
+        "CancelStorageCutover" => (STORAGE_ADMIN, gate::cancel),
+        "GetStorageCutovers" => (STORAGE_ADMIN, gate::list),
+        "ResolveShare" => (READ, shares::resolve_share),
+        "ResolveFolderShare" => (READ, shares::resolve_folder_share),
+        "ResolveAlbumShare" => (READ, shares::resolve_album_share),
+        _ => return None,
+    };
+    Some(Method { policy: Policy::Service(permission), run })
+}
+
+pub fn find(path: &str) -> Option<Method> {
+    let (service, name) = split(path)?;
+    let run = match (service, name) {
+        ("CloudApi", _) => find_cloud(name)?,
+        ("FilesServerApi", _) => return find_server(name),
+        ("DirectorySizeApi", "GetSubdirectorySizes") => cloud::get_subdirectory_sizes,
+        _ => return None,
+    };
+    Some(Method { policy: Policy::User, run })
+}

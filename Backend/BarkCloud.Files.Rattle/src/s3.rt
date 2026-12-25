@@ -1,0 +1,635 @@
+//! The storage profiles, and the operations of S3 that the service uses, signed with Signature Version 4.
+
+use crate::config::Config;
+use crate::failure::Failure;
+use crate::http::{Pool, Reply};
+use crate::kinds;
+use crate::uri::{self, Uri};
+use crate::{clock, crypto, text};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+
+pub const AVATARS_OLD: &str = "user-avatars-old-v1";
+pub const FILES_OLD: &str = "cloud-files-old-v1";
+const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
+const MULTIPART_FROM: i64 = 100 * 1024 * 1024;
+const PART_SIZE: i64 = 64 * 1024 * 1024;
+const MAX_PARTS: i64 = 10_000;
+
+#[derive(Drop, Clone)]
+pub struct Profile {
+    pub id: String,
+    pub role: String,
+    pub service_url: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub bucket: String,
+    pub region: String,
+    pub is_r2: bool,
+    pub has_path_style: bool,
+    pub is_active: bool,
+    pub is_legacy: bool,
+    /// `S3Endpoint.Normalize` of the URL.
+    pub endpoint: String,
+}
+
+#[derive(Drop)]
+pub struct Storage {
+    profiles: BTreeMap<String, Profile>,
+    active: BTreeMap<String, String>,
+    pool: Pool,
+}
+
+/// A part of a multipart upload.
+#[derive(Drop, Clone)]
+pub struct Part {
+    pub number: i32,
+    pub size: i64,
+    pub etag: String,
+}
+
+/// `S3Uploader.CalculatePartSize`.
+pub fn part_size_of(size: i64) -> i64 {
+    PART_SIZE.max(size.wrapping_add(MAX_PARTS).wrapping_sub(1) / MAX_PARTS)
+}
+
+fn escape(text: &str, keeps_slashes: bool) -> String {
+    let mut escaped = String::new();
+    for byte in text.as_bytes() {
+        let is_plain = byte.is_ascii_alphanumeric()
+            || matches!(*byte, b'-' | b'.' | b'_' | b'~')
+            || (keeps_slashes && *byte == b'/');
+        if is_plain {
+            escaped.push(char::from(*byte));
+        } else {
+            escaped.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    escaped
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// The text of the first element of a name.
+fn element(xml: &str, name: &str) -> Option<String> {
+    let (_, rest) = xml.split_once(format!("<{name}>").as_str())?;
+    let (inner, _) = rest.split_once(format!("</{name}>").as_str())?;
+    Some(unescape_xml(inner))
+}
+
+fn number(xml: &str, name: &str) -> i64 {
+    match element(xml, name) {
+        Some(text) => text.parse::<i64>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Where the next page of a listing starts, if there is one.
+fn next_page(xml: &str, name: &str) -> Option<String> {
+    let is_cut = element(xml, "IsTruncated")?;
+    if is_cut.as_str() == "true" { element(xml, name) } else { None }
+}
+
+fn elements(xml: &str, name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once(open.as_str()) {
+        let Some((inner, after)) = after.split_once(close.as_str()) else { break };
+        found.push(inner.to_string());
+        rest = after;
+    }
+    found
+}
+
+/// What a request to S3 is made of, besides its profile.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    method: &'a str,
+    /// Empty for the bucket itself.
+    key: &'a str,
+    /// Sorted by name.
+    query: &'a [(&'a str, &'a str)],
+    /// With names in lowercase.
+    headers: &'a [(&'a str, &'a str)],
+}
+
+/// The error of S3, whose message is the exception's in the original.
+fn refused(status: u16, body: &[u8]) -> Failure {
+    let xml = String::from_utf8_lossy(body).to_string();
+    let message = match element(&xml, "Message") {
+        Some(message) => message,
+        None => format!("Error making request with Error Code {status} and Http Status Code {status}."),
+    };
+    Failure::Storage(status, message)
+}
+
+fn is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+impl Profile {
+    fn region_name(&self) -> &str {
+        if self.is_r2 {
+            "auto"
+        } else if self.region.is_empty() {
+            "us-east-1"
+        } else {
+            self.region.as_str()
+        }
+    }
+
+    /// The address to connect to, and the head of the request.
+    #[unconfined]
+    fn sign(&self, call: Call<'_>, size: Option<i64>, payload: &str) -> Result<(String, String), Failure> {
+        let uri = match Uri::parse(&self.endpoint) {
+            Ok(uri) if uri.is_plain() => uri,
+            _ => {
+                let message = format!("S3 endpoint {} needs TLS, which is not supported.", self.endpoint);
+                return Err(Failure::Other(message));
+            }
+        };
+        let base = text::trim_slashes(uri.path());
+        let (host, mut path) = if self.has_path_style {
+            (uri.authority(), format!("{base}/{}", self.bucket))
+        } else {
+            (format!("{}.{}", self.bucket, uri.authority()), base.to_string())
+        };
+        if !call.key.is_empty() {
+            path.push('/');
+            path.push_str(&escape(call.key, true));
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        let mut query = String::new();
+        for (name, value) in call.query {
+            if !query.is_empty() {
+                query.push('&');
+            }
+            query.push_str(&escape(*name, false));
+            query.push('=');
+            query.push_str(&escape(*value, false));
+        }
+
+        let time = clock::compact(clock::unix_seconds());
+        let day = time.get(..8).unwrap_or("").to_string();
+        let mut headers = Vec::new();
+        for (name, value) in call.headers {
+            headers.push((name.to_string(), value.trim().to_string()));
+        }
+        headers.push(("host".to_string(), host));
+        headers.push(("x-amz-content-sha256".to_string(), payload.to_string()));
+        headers.push(("x-amz-date".to_string(), time.clone()));
+        headers.sort();
+        let mut names = String::new();
+        let mut canonical = String::new();
+        let mut head = format!("{} {path}", call.method);
+        if !query.is_empty() {
+            head.push('?');
+            head.push_str(&query);
+        }
+        head.push_str(" HTTP/1.1\r\n");
+        for (name, value) in &headers {
+            if !names.is_empty() {
+                names.push(';');
+            }
+            names.push_str(name);
+            canonical.push_str(&format!("{name}:{value}\n"));
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+
+        let request = format!("{}\n{path}\n{query}\n{canonical}\n{names}\n{payload}", call.method);
+        let region = self.region_name();
+        let scope = format!("{day}/{region}/s3/aws4_request");
+        let hash = crypto::to_hex(&crypto::sha256(request.as_bytes()));
+        let signed = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{hash}");
+        let mut key = crypto::hmac(format!("AWS4{}", self.secret_key).as_bytes(), day.as_bytes());
+        for part in [region, "s3", "aws4_request"] {
+            key = crypto::hmac(&key, part.as_bytes());
+        }
+        let signature = crypto::to_hex(&crypto::hmac(&key, signed.as_bytes()));
+        head.push_str(&format!(
+            "authorization: AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}\r\n",
+            self.access_key
+        ));
+        if let Some(size) = size {
+            head.push_str(&format!("content-length: {size}\r\n"));
+        }
+        head.push_str("\r\n");
+        Ok((uri.address(), head))
+    }
+}
+
+/// The bucket of the original's settings from before there were profiles.
+fn old_profile(config: &Config, bucket: &str, id: &str, role: &str) -> Option<Profile> {
+    let section = format!("S3Buckets:{bucket}");
+    if config.children(&section).is_empty() {
+        return None;
+    }
+    let value = |name: &str| config.text(&format!("{section}:{name}"));
+    let service_url = value("ServiceUrl");
+    Some(Profile {
+        id: id.to_string(),
+        role: role.to_string(),
+        is_r2: service_url.to_ascii_lowercase().contains(".r2.cloudflarestorage.com"),
+        service_url,
+        access_key: value("AccessKey"),
+        secret_key: value("SecretKey"),
+        bucket: config.get(&format!("{section}:BucketName")).unwrap_or(bucket.to_string()),
+        region: value("Region"),
+        has_path_style: !value("ForcePathStyle").trim().eq_ignore_ascii_case("false"),
+        is_active: false,
+        is_legacy: true,
+        endpoint: String::new(),
+    })
+}
+
+impl Storage {
+    /// The error is the message of the original's exception.
+    pub fn new(config: &Config) -> Result<Storage, String> {
+        let mut found = Vec::new();
+        for section in config.children("StorageProfiles") {
+            let value = |name: &str| config.text(&format!("StorageProfiles:{section}:{name}"));
+            let is_true = |name: &str| value(name).trim().eq_ignore_ascii_case("true");
+            let id = value("ProfileId");
+            found.push(Profile {
+                id: if text::is_blank(&id) { section.clone() } else { id },
+                role: value("Role"),
+                service_url: value("ServiceUrl"),
+                access_key: value("AccessKey"),
+                secret_key: value("SecretKey"),
+                bucket: value("BucketName"),
+                region: value("Region"),
+                is_r2: is_true("IsR2"),
+                has_path_style: value("ForcePathStyle").is_empty() || is_true("ForcePathStyle"),
+                is_active: is_true("IsActive"),
+                is_legacy: is_true("IsLegacy"),
+                endpoint: String::new(),
+            });
+        }
+        for (bucket, id, role) in
+            [("user-avatars", AVATARS_OLD, "user-avatars-old"), ("cloud-files", FILES_OLD, "cloud-files-old")]
+        {
+            if !found.iter().any(|profile| profile.id.as_str() == id)
+                && let Some(profile) = old_profile(config, bucket, id, role)
+            {
+                found.push(profile);
+            }
+        }
+
+        let mut active = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
+        for mut profile in found {
+            let id = profile.id.clone();
+            let is_incomplete = text::is_blank(&profile.role)
+                || text::is_blank(&profile.service_url)
+                || text::is_blank(&profile.access_key)
+                || text::is_blank(&profile.secret_key)
+                || text::is_blank(&profile.bucket);
+            if is_incomplete {
+                return Err(format!("S3 profile '{id}' is incomplete."));
+            }
+            match uri::normalize_endpoint(&profile.service_url, profile.is_r2) {
+                Ok(endpoint) if endpoint.starts_with("http") => profile.endpoint = endpoint,
+                _ => return Err(format!("S3 profile '{id}' has an invalid endpoint.")),
+            }
+            if profile.is_active && !profile.is_legacy && active.insert(profile.role.clone(), id.clone()).is_some() {
+                let role = profile.role.clone();
+                return Err(format!("More than one active S3 profile is configured for role '{role}'."));
+            }
+            profiles.insert(id, profile);
+        }
+        Ok(Storage { profiles, active, pool: Pool::new() })
+    }
+
+    pub fn profiles(&self) -> Vec<&Profile> {
+        let mut all = Vec::new();
+        for profile in self.profiles.values() {
+            all.push(profile);
+        }
+        all
+    }
+
+    pub fn profile(&self, id: &str) -> Result<&Profile, Failure> {
+        match self.profiles.get(id) {
+            Some(profile) => Ok(profile),
+            None => Err(Failure::Other(format!("S3 profile '{id}' is not configured."))),
+        }
+    }
+
+    /// `ResolveWriteProfileId`.
+    pub fn write_profile(&self, kind: i32, media: i32, is_preview: bool) -> Result<String, Failure> {
+        let role = if is_preview {
+            "previews"
+        } else if kind == kinds::USER_AVATAR {
+            "avatars"
+        } else if kind == kinds::VIDEO_VARIANT {
+            "video-variants"
+        } else if kind != kinds::CLOUD_FILE {
+            "other"
+        } else {
+            match media {
+                kinds::PHOTO => "images",
+                kinds::VIDEO => "videos",
+                kinds::AUDIO => "audio",
+                kinds::DOCUMENT => "documents",
+                _ => "other",
+            }
+        };
+        for role in [role, "universal"] {
+            if let Some(id) = self.active.get(role) {
+                return Ok(id.clone());
+            }
+        }
+        Err(Failure::Other(format!("No active S3 profile is configured for role '{role}' or fallback 'universal'.")))
+    }
+
+    /// `ResolveReadProfileId`.
+    pub fn read_profile(&self, id: Option<&str>, kind: i32, media: i32) -> Result<String, Failure> {
+        if let Some(id) = id && !text::is_blank(id) {
+            return Ok(id.to_string());
+        }
+        let old = if kind == kinds::USER_AVATAR { AVATARS_OLD } else { FILES_OLD };
+        if self.profiles.contains_key(old) { Ok(old.to_string()) } else { self.write_profile(kind, media, false) }
+    }
+
+    /// Makes a request without a body, or with a short one.
+    #[unconfined]
+    fn exchange(&self, profile: &Profile, call: Call<'_>, body: &[u8]) -> Result<(Reply, Vec<u8>), Failure> {
+        let has_body = matches!(call.method, "PUT" | "POST");
+        let size = if has_body { i64::try_from(body.len()).ok() } else { None };
+        let (address, head) = profile.sign(call, size, &crypto::to_hex(&crypto::sha256(body)))?;
+        self.pool.exchange(&address, &head, body, call.method == "HEAD")
+    }
+
+    /// Makes such a request, and gives the text of the response if it succeeds.
+    #[unconfined]
+    fn run(&self, profile: &Profile, call: Call<'_>, body: &[u8]) -> Result<String, Failure> {
+        let (reply, content) = self.exchange(profile, call, body)?;
+        let status = reply.status;
+        self.pool.keep(reply);
+        if !is_success(status) {
+            return Err(refused(status, &content));
+        }
+        Ok(String::from_utf8_lossy(&content).to_string())
+    }
+
+    /// Sends an object or a part, whose bytes come from `source`, and gives its ETag.
+    #[unconfined]
+    fn send<F: FnMut(&mut [u8]) -> usize + Drop>(
+        &self,
+        profile: &Profile,
+        call: Call<'_>,
+        size: i64,
+        source: F,
+    ) -> Result<String, Failure> {
+        let (address, head) = profile.sign(call, Some(size), UNSIGNED)?;
+        let mut reply = self.pool.send(&address, &head, size, source)?;
+        let content = reply.read_all()?;
+        let status = reply.status;
+        let etag = reply.head.get("etag").unwrap_or("").to_string();
+        self.pool.keep(reply);
+        if is_success(status) { Ok(etag) } else { Err(refused(status, &content)) }
+    }
+
+    #[unconfined]
+    pub fn put(&self, id: &str, key: &str, content: &[u8], content_type: &str) -> Result<(), Failure> {
+        let profile = self.profile(id)?;
+        let headers = [("content-type", content_type), ("x-amz-meta-original-filename", file_name(key))];
+        self.run(profile, Call { method: "PUT", key, query: &[], headers: &headers }, content)?;
+        Ok(())
+    }
+
+    /// Uploads a file from its start, in parts if it is long.
+    #[unconfined]
+    pub fn put_file(&self, id: &str, key: &str, path: &str, size: i64, content_type: &str) -> Result<(), Failure> {
+        let profile = self.profile(id)?;
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => return Err(Failure::Other(format!("Could not open {path}: {error}"))),
+        };
+        if size < MULTIPART_FROM {
+            let headers = [("content-type", content_type), ("x-amz-meta-original-filename", file_name(key))];
+            let call = Call { method: "PUT", key, query: &[], headers: &headers };
+            self.send(profile, call, size, |space: &mut [u8]| file.read(space).unwrap_or(0))?;
+            return Ok(());
+        }
+        let upload = self.start_upload(id, key, content_type, file_name(key))?;
+        let mut parts = Vec::new();
+        let mut left = size;
+        let mut number = 1i32;
+        let mut result = Ok(());
+        while left > 0 {
+            let part = part_size_of(size).min(left);
+            let sent = self.put_part(id, key, &upload, number, part, |space: &mut [u8]| file.read(space).unwrap_or(0));
+            match sent {
+                Ok(etag) => parts.push(Part { number, size: part, etag }),
+                Err(failure) => {
+                    result = Err(failure);
+                    break;
+                }
+            }
+            left = left.saturating_sub(part);
+            number = number.saturating_add(1);
+        }
+        if result.is_ok() {
+            result = self.complete_upload(id, key, &upload, &parts);
+        }
+        if result.is_err() {
+            let _ = self.abort_upload(id, key, &upload);
+        }
+        result
+    }
+
+    /// Starts to read an object, or a range of it that includes both ends.
+    #[unconfined]
+    pub fn get(&self, id: &str, key: &str, range: Option<(i64, i64)>) -> Result<Reply, Failure> {
+        let profile = self.profile(id)?;
+        let bytes = match range {
+            Some((start, end)) => format!("bytes={start}-{end}"),
+            None => String::new(),
+        };
+        let headers = [("range", bytes.as_str())];
+        let headers = if range.is_some() { headers.as_slice() } else { &[] };
+        let call = Call { method: "GET", key, query: &[], headers };
+        let (address, head) = profile.sign(call, None, &crypto::to_hex(&crypto::sha256(&[])))?;
+        let mut reply = self.pool.send(&address, &head, 0, |_: &mut [u8]| 0)?;
+        if !is_success(reply.status) {
+            let content = reply.read_all()?;
+            let status = reply.status;
+            self.pool.keep(reply);
+            return Err(refused(status, &content));
+        }
+        Ok(reply)
+    }
+
+    /// Takes back the response that `get` gave, once it was read.
+    #[unconfined]
+    pub fn finish(&self, reply: Reply) {
+        self.pool.keep(reply);
+    }
+
+    #[unconfined]
+    pub fn get_all(&self, id: &str, key: &str) -> Result<Vec<u8>, Failure> {
+        let mut reply = self.get(id, key, None)?;
+        let content = reply.read_all()?;
+        self.pool.keep(reply);
+        Ok(content)
+    }
+
+    #[unconfined]
+    pub fn delete(&self, id: &str, key: &str) -> Result<(), Failure> {
+        let profile = self.profile(id)?;
+        self.run(profile, Call { method: "DELETE", key, query: &[], headers: &[] }, &[])?;
+        Ok(())
+    }
+
+    /// An object's ETag and size, or `None` if there is no such object.
+    #[unconfined]
+    pub fn head(&self, id: &str, key: &str) -> Result<Option<(String, i64)>, Failure> {
+        let profile = self.profile(id)?;
+        let (reply, _) = self.exchange(profile, Call { method: "HEAD", key, query: &[], headers: &[] }, &[])?;
+        let status = reply.status;
+        let found = (reply.head.get("etag").unwrap_or("").to_string(), reply.head.length().unwrap_or(0));
+        self.pool.keep(reply);
+        if status == 404 {
+            return Ok(None);
+        }
+        if is_success(status) { Ok(Some(found)) } else { Err(refused(status, &[])) }
+    }
+
+    #[unconfined]
+    pub fn start_upload(&self, id: &str, key: &str, content_type: &str, name: &str) -> Result<String, Failure> {
+        let profile = self.profile(id)?;
+        let headers = [("content-type", content_type), ("x-amz-meta-original-filename", name)];
+        let is_printable = name.as_bytes().iter().all(|byte| matches!(*byte, b' '..=b'~'));
+        let headers = if is_printable { headers.as_slice() } else { headers.get(..1).unwrap_or(&[]) };
+        let xml = self.run(profile, Call { method: "POST", key, query: &[("uploads", "")], headers }, &[])?;
+        match element(&xml, "UploadId") {
+            Some(upload) => Ok(upload),
+            None => Err(Failure::Other("S3 gave no upload id.".to_string())),
+        }
+    }
+
+    #[unconfined]
+    pub fn put_part<F: FnMut(&mut [u8]) -> usize + Drop>(
+        &self,
+        id: &str,
+        key: &str,
+        upload: &str,
+        number: i32,
+        size: i64,
+        source: F,
+    ) -> Result<String, Failure> {
+        let profile = self.profile(id)?;
+        let number = number.to_string();
+        let query = [("partNumber", number.as_str()), ("uploadId", upload)];
+        self.send(profile, Call { method: "PUT", key, query: &query, headers: &[] }, size, source)
+    }
+
+    #[unconfined]
+    pub fn list_parts(&self, id: &str, key: &str, upload: &str) -> Result<Vec<Part>, Failure> {
+        let profile = self.profile(id)?;
+        let mut parts = Vec::new();
+        let mut marker = String::new();
+        loop {
+            let query = [("part-number-marker", marker.as_str()), ("uploadId", upload)];
+            let query = if marker.is_empty() { query.get(1..).unwrap_or(&[]) } else { query.as_slice() };
+            let xml = self.run(profile, Call { method: "GET", key, query, headers: &[] }, &[])?;
+            for part in elements(&xml, "Part") {
+                parts.push(Part {
+                    number: i32::try_from(number(&part, "PartNumber")).unwrap_or(0),
+                    size: number(&part, "Size"),
+                    etag: element(&part, "ETag").unwrap_or(String::new()),
+                });
+            }
+            match next_page(&xml, "NextPartNumberMarker") {
+                Some(next) => marker = next,
+                None => break,
+            }
+        }
+        parts.sort_by_key(|part| part.number);
+        Ok(parts)
+    }
+
+    #[unconfined]
+    pub fn complete_upload(&self, id: &str, key: &str, upload: &str, parts: &[Part]) -> Result<(), Failure> {
+        let profile = self.profile(id)?;
+        let mut xml = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">".to_string();
+        for part in parts {
+            let etag = part.etag.replace("&", "&amp;").replace("\"", "&quot;");
+            xml.push_str(&format!("<Part><ETag>{etag}</ETag><PartNumber>{}</PartNumber></Part>", part.number));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let headers = [("content-type", "application/xml")];
+        let call = Call { method: "POST", key, query: &[("uploadId", upload)], headers: &headers };
+        let answer = self.run(profile, call, xml.as_bytes())?;
+        // This operation may report an error after it has already sent a status of 200.
+        if answer.contains("<Error>") { Err(refused(500, answer.as_bytes())) } else { Ok(()) }
+    }
+
+    #[unconfined]
+    pub fn abort_upload(&self, id: &str, key: &str, upload: &str) -> Result<(), Failure> {
+        let profile = self.profile(id)?;
+        self.run(profile, Call { method: "DELETE", key, query: &[("uploadId", upload)], headers: &[] }, &[])?;
+        Ok(())
+    }
+
+    /// Makes the bucket of a profile unless it is there.
+    #[unconfined]
+    pub fn ensure_bucket(&self, profile: &Profile) -> Result<(), Failure> {
+        let listing = [("list-type", "2"), ("max-keys", "1")];
+        let location = [("location", "")];
+        let query = if profile.is_r2 { listing.as_slice() } else { location.as_slice() };
+        let mut result = self.run(profile, Call { method: "GET", key: "", query, headers: &[] }, &[]);
+        if matches!(&result, Err(Failure::Storage(404, _))) && !profile.is_r2 {
+            if !profile.is_active {
+                let (id, bucket) = (profile.id.as_str(), profile.bucket.as_str());
+                let message = format!("Inactive S3 profile '{id}' points to missing bucket '{bucket}'.");
+                return Err(Failure::Other(message));
+            }
+            result = self.run(profile, Call { method: "PUT", key: "", query: &[], headers: &[] }, &[]);
+        }
+        match result {
+            Ok(_) => Ok(()),
+            // Someone else has just made it.
+            Err(Failure::Storage(409, _)) => Ok(()),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// How many bytes the objects of a bucket have.
+    #[unconfined]
+    pub fn bucket_size(&self, profile: &Profile) -> Result<i64, Failure> {
+        let mut total = 0i64;
+        let mut token = String::new();
+        loop {
+            let query = [("continuation-token", token.as_str()), ("list-type", "2")];
+            let query = if token.is_empty() { query.get(1..).unwrap_or(&[]) } else { query.as_slice() };
+            let xml = self.run(profile, Call { method: "GET", key: "", query, headers: &[] }, &[])?;
+            for object in elements(&xml, "Contents") {
+                total = total.saturating_add(number(&object, "Size"));
+            }
+            match next_page(&xml, "NextContinuationToken") {
+                Some(next) => token = next,
+                None => return Ok(total),
+            }
+        }
+    }
+}
+
+/// `Path.GetFileName`.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
