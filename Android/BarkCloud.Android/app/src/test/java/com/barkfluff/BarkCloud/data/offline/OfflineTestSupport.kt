@@ -47,7 +47,7 @@ internal class OfflineHarness(
     var syncRequests = 0
     val remote = FakeRemote()
     val loader = FakeLoader()
-    val files = store(directory, dao.files, loader, dispatcher) { scope ?: CacheScope("server", CacheScope.UNKNOWN_ACCOUNT) }
+    val files = store(directory, dao.files, loader, dispatcher, now = { now }) { scope ?: CacheScope("server", CacheScope.UNKNOWN_ACCOUNT) }
     val library = OfflineLibrary(dao, files, { scope }, { syncRequests++ }, sharingScope, { now }, dispatcher)
     val synchronizer = OfflineSynchronizer(library, remote, { scope }, { usableSpace }, { now })
 
@@ -71,6 +71,7 @@ internal fun store(
     loader: FileCacheLoader,
     dispatcher: CoroutineDispatcher,
     offline: FileCacheService? = null,
+    now: () -> Long = System::currentTimeMillis,
     scope: () -> CacheScope,
 ) = FileCacheService(
     baseDirectory = directory,
@@ -82,6 +83,7 @@ internal fun store(
         override var lastSweepAtMillis = 0L
     },
     currentScope = scope,
+    nowMillis = now,
     ioDispatcher = dispatcher,
     offline = offline,
 )

@@ -101,6 +101,20 @@ class OfflineLibraryTest {
     }
 
     @Test
+    fun `reading a saved file does not write to the database`() = runTest {
+        val h = harness()
+        h.library.saveFile(asset("a"))
+        h.sync()
+        val saved = h.dao.files.entries.value
+
+        // Дольше любого порога, после которого обычный кеш отмечает использование.
+        h.now += 24 * 60 * 60 * 1000L
+        assertEquals("a", cacheOver(h).withLoadedPinnedOriginal("a", "a.jpg") { it.readText() })
+
+        assertTrue("Лишняя запись перезапустила бы потоки Room", saved === h.dao.files.entries.value)
+    }
+
+    @Test
     fun `another account or server removes the data`() = runTest {
         for (next in listOf(ACCOUNT_B, CacheScope("other", "a"))) {
             val h = harness()

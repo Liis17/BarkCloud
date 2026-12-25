@@ -19,6 +19,8 @@ class OfflineFileIndex(private val stored: FileCacheIndex) : FileCacheIndex {
 
     override suspend fun upsert(entry: FileCacheEntry) {
         val loaded = entries()
+        // Лимита и срока у хранилища нет: время чтения не нужно, а его запись перезапускала бы потоки Room.
+        if (loaded[entry.key.storageKey]?.copy(lastUsedAt = entry.lastUsedAt) == entry) return
         stored.upsert(entry)
         loaded[entry.key.storageKey] = entry
     }
