@@ -42,6 +42,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** Сервер ответил на скачивание ошибкой HTTP. */
+class DownloadHttpException(val code: Int) : IOException("Download failed: HTTP $code")
+
 /**
  * Передача байтов файлов: gRPC `FilesApi` (ссылки/квота/upload-сессии) + HTTP
  * для resumable-частей и скачиваний. Аватар использует отдельную foreground-сессию
@@ -168,7 +171,7 @@ class FileTransferService(
                         try {
                             response.use { resp ->
                                 if (!continuation.isActive) return
-                                if (!resp.isSuccessful) throw IOException("Download failed: HTTP ${resp.code}")
+                                if (!resp.isSuccessful) throw DownloadHttpException(resp.code)
                                 val name = suggestedName.ifEmpty { UUID.randomUUID().toString() }
                                 destination = File(appContext.cacheDir, name).apply { delete() }
                                 val source = resp.body ?: throw IOException("Download: empty body")

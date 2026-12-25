@@ -2,6 +2,7 @@ package com.barkfluff.BarkCloud.data.offline
 
 import com.barkfluff.BarkCloud.data.cache.CacheScope
 import com.barkfluff.BarkCloud.data.cache.FileCacheKey
+import com.barkfluff.BarkCloud.net.DownloadHttpException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -354,6 +355,52 @@ class OfflineSynchronizerTest {
         assertFalse(h.sync(manualOnly = true, lastAttempt = true))
         assertEquals(OfflineRootState.INCOMPLETE, h.root("album").state)
         assertFalse(h.root("album").manual)
+    }
+
+    @Test
+    fun `failed picture is retried like the original`() = runTest {
+        for (picture in listOf("large-p", "jpeg-p")) {
+            val h = harness()
+            h.library.saveFile(asset("p", pictures = true))
+            h.loader.before = { if (it.sourceUrl == picture) throw IOException("обрыв") }
+
+            assertTrue(picture, h.sync(manualOnly = true))
+            assertEquals(picture, OfflineRootState.INCOMPLETE, h.root("p").state)
+            assertTrue(picture, h.root("p").manual)
+
+            h.loader.before = {}
+            assertFalse(picture, h.sync(manualOnly = true))
+            assertEquals(picture, OfflineRootState.READY, h.root("p").state)
+            assertEquals(picture, setOf("p", "large-p", "jpeg-p"), h.loader.loaded.toSet())
+            assertEquals(picture, 3, h.loader.loaded.size)
+        }
+    }
+
+    @Test
+    fun `picture missing on the server does not keep the file from being ready`() = runTest {
+        for (code in listOf(404, 410)) {
+            val h = harness()
+            h.library.saveFile(asset("p", pictures = true))
+            h.loader.before = { if (it.sourceUrl != null) throw DownloadHttpException(code) }
+
+            assertFalse(h.sync(manualOnly = true))
+
+            assertEquals(OfflineRootState.READY, h.root("p").state)
+            assertFalse(h.root("p").manual)
+        }
+    }
+
+    @Test
+    fun `picture is not taken from the reserve silently`() = runTest {
+        val h = harness()
+        h.library.saveFile(asset("p", pictures = true))
+        h.usableSpace = OfflineSynchronizer.RESERVED_BYTES + 3
+        h.loader.before = { h.usableSpace -= 4 }
+
+        assertFalse(h.sync())
+
+        assertEquals(setOf("p"), h.loader.loaded.toSet())
+        assertEquals(OfflineRootState.NO_SPACE, h.root("p").state)
     }
 
     @Test

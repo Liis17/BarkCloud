@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.data.offline
 import com.barkfluff.BarkCloud.data.cache.CacheScope
 import com.barkfluff.BarkCloud.data.cache.FileCacheKey
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectoryPage
+import com.barkfluff.BarkCloud.net.DownloadHttpException
 import com.google.protobuf.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -101,57 +102,48 @@ class OfflineSynchronizer(
         var pendingMarked = false
         files.forEachIndexed { index, file ->
             library.setProgress(root.id, OfflineProgress(index, files.size))
-            val original = FileCacheKey.original(root.scope, file.fileId)
-            if (!isSaved(original)) {
+            for (part in parts(root, file)) {
+                if (isSaved(part.key)) continue
                 if (!library.isCurrent(root)) return PassResult.STALE
-                if (!pendingMarked) {
+                if (part.isOriginal && !pendingMarked) {
                     library.setState(root, OfflineRootState.PENDING)
                     pendingMarked = true
                 }
-                if (usableSpaceBytes() - file.fileSize < RESERVED_BYTES) {
+                if (usableSpaceBytes() - part.sizeBytes < RESERVED_BYTES) {
                     val finished = library.finish(root, OfflineRootState.NO_SPACE, manual = false, synced = false)
                     return if (finished) PassResult.DONE else PassResult.STALE
                 }
-                onDownload()
+                if (part.isOriginal) onDownload()
                 try {
-                    library.files.load(original, file.fileName)
+                    library.files.load(part.key, part.fileName, sourceUrl = part.url)
                     failuresInRow = 0
                 } catch (error: CancellationException) {
                     throw error
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    // Картинки нет на сервере: файл открывается и без неё.
+                    if (!part.isOriginal && error is DownloadHttpException && error.code in MISSING_CODES) continue
                     failures++
                     // Подряд не скачивается ничего: связи нет, остальные файлы ждут следующей попытки.
                     if (++failuresInRow >= MAX_FAILURES_IN_ROW) return failed(root, OfflineRootState.INCOMPLETE, lastAttempt)
-                    return@forEachIndexed
+                    if (part.isOriginal) return@forEachIndexed
                 }
             }
-            savePictures(root, file)
         }
         if (failures > 0) return failed(root, OfflineRootState.INCOMPLETE, lastAttempt)
         val finished = library.finish(root, OfflineRootState.READY, manual = false, synced = true)
         return if (finished) PassResult.DONE else PassResult.STALE
     }
 
-    /** Превью и JPEG-вид: без них файл всё равно открывается, поэтому неудача остаётся до следующего обновления. */
-    private suspend fun savePictures(root: OfflineRoot, file: OfflineFile) {
-        file.previewUrl?.let { url ->
-            savePicture(FileCacheKey.preview(root.scope, file.fileId, file.previewFileId, url), "preview.jpg", url)
-        }
-        file.jpegViewUrl?.let { url ->
-            savePicture(FileCacheKey.jpegView(root.scope, file.fileId, file.jpegViewFileId), "jpeg-view.jpg", url)
-        }
+    /** Что скачивается для файла; [url] пуст у оригинала: ссылку на него выдаёт сервер. */
+    private class Part(val key: FileCacheKey, val fileName: String, val url: String? = null, val sizeBytes: Long = 0) {
+        val isOriginal get() = url == null
     }
 
-    private suspend fun savePicture(key: FileCacheKey, fileName: String, url: String) {
-        if (isSaved(key) || usableSpaceBytes() < RESERVED_BYTES) return
-        try {
-            library.files.load(key, fileName, sourceUrl = url)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            // Повторится при следующем обновлении.
-        }
-    }
+    private fun parts(root: OfflineRoot, file: OfflineFile): List<Part> = listOfNotNull(
+        Part(FileCacheKey.original(root.scope, file.fileId), file.fileName, sizeBytes = file.fileSize),
+        file.previewUrl?.let { Part(FileCacheKey.preview(root.scope, file.fileId, file.previewFileId, it), "preview.jpg", it) },
+        file.jpegViewUrl?.let { Part(FileCacheKey.jpegView(root.scope, file.fileId, file.jpegViewFileId), "jpeg-view.jpg", it) },
+    )
 
     private suspend fun isSaved(key: FileCacheKey): Boolean = try {
         library.files.get(key) != null
@@ -289,5 +281,6 @@ class OfflineSynchronizer(
         const val RESERVED_BYTES = 500L * 1024 * 1024
         private const val CHECK_INTERVAL_MILLIS = 24L * 60 * 60 * 1000
         private const val MAX_FAILURES_IN_ROW = 3
+        private val MISSING_CODES = setOf(404, 410)
     }
 }
