@@ -403,6 +403,21 @@ fn look_at_sound(app: &App, path: &str) -> Result<Look, Failure> {
     Ok(look)
 }
 
+/// Backfill metadata without generating cover images or video frames.
+#[unconfined]
+pub fn inspect(app: &App, path: &str, mime: &str, interest: Interest) -> Result<Option<Metadata>, Failure> {
+    match interest {
+        Interest::Video => {
+            let info = probe(app, path)?;
+            Ok(info.video.as_ref().map(|stream| describe_video(&info, stream)))
+        }
+        Interest::Sound => Ok(Some(describe_sound(&probe(app, path)?))),
+        Interest::Picture | Interest::Heic => Ok(exif::find_in(&read_file(path)?).and_then(|data| exif::read(data))),
+        Interest::Svg => Ok(None),
+        Interest::Pdf | Interest::Office => Ok(look(app, path, "", mime, interest, true)?.metadata),
+    }
+}
+
 /// `UploadFileCommandHandler`'s part for pictures.
 #[unconfined]
 fn look_at_picture(app: &App, path: &str, name: &str, interest: Interest, is_cloud: bool) -> Result<Look, Failure> {

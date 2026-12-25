@@ -1,0 +1,134 @@
+//! Fill in missing derivatives and metadata for files uploaded by older servers.
+use crate::app::App;
+use crate::failure::{self, Failure};
+use crate::files;
+use crate::http::COPY_SIZE;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::log;
+use crate::media::{self, Interest};
+use crate::metadata;
+use crate::pg::Parameter;
+use crate::previews;
+use crate::temporary::Temporary;
+use crate::workers;
+use std::io::Write;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job { Previews, Metadata, View, Hdr, Colors }
+
+#[unconfined]
+pub fn start(app: &Arc<App>) {
+    workers::once(app, |app| run(app, Job::Previews, 15));
+    workers::once(app, |app| run(app, Job::Metadata, 30));
+    workers::once(app, |app| run(app, Job::View, 45));
+    workers::once(app, |app| run(app, Job::Hdr, 60));
+    workers::once(app, |app| run(app, Job::Colors, 60));
+}
+
+#[unconfined]
+fn run(app: &App, job: Job, delay: u64) {
+    workers::sleep(delay);
+    loop {
+        if let Err(error) = pass(app, job) {
+            log::error("Backfill", &error.message());
+        }
+        if job != Job::Colors { break; }
+        workers::sleep(300);
+    }
+}
+
+#[unconfined]
+fn pass(app: &App, job: Job) -> Result<(), Failure> {
+    let filter = match job {
+        Job::Metadata => r#"f."Type" = 2 AND NOT EXISTS (SELECT 1 FROM "FileMetadata" m WHERE m."FileId" = f."Id")"#,
+        Job::Hdr => r#"f."MediaKind" = 2 AND EXISTS (SELECT 1 FROM "FileMetadata" m WHERE m."FileId" = f."Id" AND m."IsHdr" IS NULL)"#,
+        Job::Colors => r#"f."Type" = 2 AND f."MediaKind" IN (1, 2) AND NOT EXISTS (SELECT 1 FROM "FilePlaceholders" c WHERE c."FileId" = f."Id")"#,
+        Job::Previews => r#"f."Type" = 2 AND f."MediaKind" = 1 AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."OriginalFileId" = f."Id")"#,
+        Job::View => r#"f."Type" = 2 AND f."MediaKind" = 1 AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."OriginalFileId" = f."Id" AND p."TargetWidth" = 0)"#,
+    };
+    let originals = if matches!(job, Job::Metadata | Job::Hdr) { "" } else {
+        r#"AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."PreviewFileId" = f."Id")"#
+    };
+    let ready = files::IS_READY;
+    let sql = format!(r#"SELECT f."Id" FROM "UploadedFiles" f WHERE {ready} AND {filter} {originals}
+        AND ($1 IS NULL OR f."Id" > $1) ORDER BY f."Id" LIMIT 200"#);
+    let mut cursor = None;
+    loop {
+        let ids = app.open()?.pg().query(&sql, &[Parameter::OptionalId(cursor)])?.all_ids();
+        if ids.is_empty() { return Ok(()); }
+        for id in ids {
+            cursor = Some(id);
+            if let Err(error) = fill(app, job, id) {
+                log::warning("Backfill", &format!("{}: {}", id::show(id), error.message()));
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn fill(app: &App, job: Job, id: Id) -> Result<(), Failure> {
+    let Some(file) = files::get(app.open()?.pg(), id)? else { return Ok(()) };
+    if !file.is_ready() { return Ok(()); }
+    if job == Job::Colors {
+        previews::keep_colors(app, &file, None, false)?;
+        return Ok(());
+    }
+    let name = file.name();
+    let mime = kinds::content_type(name);
+    let svg = media::is_svg(name, mime);
+    let interest = match job {
+        Job::Hdr => Interest::Video,
+        Job::Metadata if file.media == kinds::AUDIO => Interest::Sound,
+        Job::Metadata => {
+            let Some(kind) = media::interest_of(mime, svg, true) else { return Ok(()) };
+            kind
+        }
+        _ if svg && file.size > 2 * 1024 * 1024 => return Ok(()),
+        _ if svg => Interest::Svg,
+        _ => media::interest_of(mime, false, false).unwrap_or(Interest::Picture),
+    };
+    let temp = Temporary::new(app, "backfill", "tmp")?;
+    let profile = app.storage.read_profile(Some(&file.profile), file.kind, file.media)?;
+    {
+        let mut output = temp.create()?;
+        let mut reply = app.storage.get(&profile, &id::show(id), None)?;
+        let mut buffer = vec![0u8; COPY_SIZE];
+        loop {
+            let count = reply.read(&mut buffer)?;
+            if count == 0 { break; }
+            if let Err(error) = output.write_all(buffer.get(..count).unwrap_or(&[])) {
+                return failure::other(&format!("Could not write temporary file: {error}"));
+            }
+        }
+        app.storage.finish(reply);
+    }
+    if matches!(job, Job::Hdr | Job::Metadata) {
+        if let Some(data) = media::inspect(app, temp.path(), mime, interest)? {
+            if job == Job::Hdr {
+                app.open()?.pg().execute(r#"UPDATE "FileMetadata" SET "IsHdr" = $2 WHERE "FileId" = $1 AND "IsHdr" IS NULL"#,
+                    &[Parameter::Id(id), Parameter::OptionalBool(data.is_hdr)])?;
+            } else if !data.is_empty() {
+                metadata::add_if_missing(app.open()?.pg(), id, &data)?;
+            }
+        }
+        return Ok(());
+    }
+    let look = media::look(app, temp.path(), name, mime, interest, true)?;
+    let target = app.storage.write_profile(file.kind, file.media, true)?;
+    if job == Job::Previews {
+        if let (Some(width), Some(height)) = (look.width, look.height) {
+            app.open()?.pg().execute(r#"UPDATE "UploadedFiles" SET "ImageWidth" = $2, "ImageHeight" = $3
+                WHERE "Id" = $1 AND COALESCE("ImageWidth", 0) = 0"#,
+                &[Parameter::Id(id), Parameter::Int(width), Parameter::Int(height)])?;
+        }
+        previews::keep_all(app, &file, &look.shots, &target)?;
+    } else if let Some(view) = &look.view {
+        let (key, _) = previews::keep_view(app, &file, view, &target)?;
+        app.open()?.pg().execute(r#"UPDATE "UploadedFiles" SET "JpegViewFileId" = $2 WHERE "Id" = $1"#,
+            &[Parameter::Id(id), Parameter::Id(key)])?;
+        previews::refresh_colors(app, &file, None);
+    }
+    Ok(())
+}
