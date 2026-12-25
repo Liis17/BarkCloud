@@ -1,0 +1,240 @@
+//! Pictures made of files: their previews, their view of full size and the colors that stand in for them.
+
+use crate::app::App;
+use crate::clock;
+use crate::crypto;
+use crate::failure::Failure;
+use crate::files::{self, File};
+use crate::gate;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::log;
+use crate::pg::{Connection, Parameter};
+use crate::picture;
+
+const SOURCE: &str = "PreviewPersistenceService";
+const JPEG: &str = "image/jpeg";
+
+/// A picture for a certain width, or for the full size if that is zero.
+#[derive(Drop)]
+pub struct Shot {
+    pub target_width: i32,
+    pub width: i32,
+    pub height: i32,
+    pub jpeg: Vec<u8>,
+}
+
+/// A stored picture, and what is in it.
+type Made<'a> = (Id, &'a [u8]);
+
+#[unconfined]
+fn push_link(pg: &mut Connection, original: Id, preview: Id, shot: &Shot) {
+    pg.push(
+        r#"INSERT INTO "FilePreviews"
+            ("Id", "OriginalFileId", "PreviewFileId", "TargetWidth", "ActualWidth", "ActualHeight", "CreatedAt")
+        VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+        &[
+            Parameter::Id(id::new()),
+            Parameter::Id(original),
+            Parameter::Id(preview),
+            Parameter::Int(shot.target_width),
+            Parameter::Int(shot.width),
+            Parameter::Int(shot.height),
+            Parameter::Time(clock::now()),
+        ],
+    );
+}
+
+/// Uses a stored picture with the same content, if it still has an owner.
+#[unconfined]
+fn reuse(pg: &mut Connection, original: &File, shot: &Shot, hash: &str, profile: &str) -> Result<Option<Id>, Failure> {
+    let found = pg
+        .query(
+            r#"SELECT h."FileId" FROM "FileHashes" h JOIN "UploadedFiles" f ON f."Id" = h."FileId"
+            WHERE h."Hash" = $1 AND f."StorageProfileId" = $2 LIMIT 1"#,
+            &[Parameter::Text(hash), Parameter::Text(profile)],
+        )?
+        .all_ids();
+    let Some(preview) = found.first().copied() else { return Ok(None) };
+    pg.begin();
+    if files::lock_live(pg, &[preview])?.is_empty() {
+        pg.rollback();
+        return Ok(None);
+    }
+    for owner in &original.uploaders {
+        files::add_owner(pg, preview, *owner)?;
+    }
+    push_link(pg, original.id, preview, shot);
+    pg.finish().map_err(|failure| failure.while_saving())?;
+    pg.commit()?;
+    Ok(Some(preview))
+}
+
+/// Stores a picture, and links it to its original.
+#[unconfined]
+fn keep(app: &App, original: &File, shot: &Shot, profile: &str) -> Result<Id, Failure> {
+    let hash = crypto::to_hex(&crypto::sha256(&shot.jpeg));
+    if let Some(preview) = reuse(app.open()?.pg(), original, shot, &hash, profile)? {
+        return Ok(preview);
+    }
+    let preview = id::new();
+    let etag = {
+        let _lease = gate::enter(app, profile, false)?;
+        app.storage.put(profile, &id::show(preview), &shot.jpeg, JPEG)?
+    };
+    let now = clock::now();
+    let is_view = shot.target_width == 0;
+    let side = |side: i32| if is_view && side <= 0 { None } else { Some(side) };
+    let file = File {
+        id: preview,
+        uploaders: original.uploaders.clone(),
+        created_at: now,
+        uploaded_at: Some(now),
+        etag: Some(etag),
+        kind: kinds::CLOUD_FILE,
+        name: Some(if is_view { "view.jpg".to_string() } else { format!("preview_{}.jpg", shot.target_width) }),
+        size: i64::try_from(shot.jpeg.len()).unwrap_or(0),
+        width: side(shot.width),
+        height: side(shot.height),
+        media: kinds::PHOTO,
+        device: None,
+        jpeg_view: None,
+        profile: profile.to_string(),
+    };
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    files::push_insert(pg, &file);
+    files::push_hash(pg, preview, &hash);
+    push_link(pg, original.id, preview, shot);
+    pg.finish().map_err(|failure| failure.while_saving())?;
+    Ok(preview)
+}
+
+/// The pictures that a file already has, by their widths.
+#[unconfined]
+fn list(app: &App, original: Id) -> Result<Vec<(i32, Id)>, Failure> {
+    let mut lease = app.open()?;
+    let rows = lease.pg().query(
+        r#"SELECT "TargetWidth", "PreviewFileId" FROM "FilePreviews" WHERE "OriginalFileId" = $1"#,
+        &[Parameter::Id(original)],
+    )?;
+    let mut found = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        found.push((row.int(), row.id()));
+    }
+    Ok(found)
+}
+
+/// Stores previews of the widths that a file doesn't have yet, and its colors.
+#[unconfined]
+pub fn keep_all(app: &App, original: &File, shots: &[Shot], profile: &str) -> Result<(), Failure> {
+    let existing = list(app, original.id)?;
+    let mut made: Vec<Made<'_>> = Vec::new();
+    for shot in shots {
+        if existing.iter().any(|(width, _)| *width == shot.target_width) {
+            continue;
+        }
+        made.push((keep(app, original, shot, profile)?, shot.jpeg.as_slice()));
+    }
+    refresh_colors(app, original, Some(&made));
+    Ok(())
+}
+
+/// Stores the view of full size unless there is one. Gives its file, and whether it is this one.
+#[unconfined]
+pub fn keep_view(app: &App, original: &File, view: &Shot, profile: &str) -> Result<(Id, bool), Failure> {
+    for (width, preview) in list(app, original.id)? {
+        if width == 0 {
+            return Ok((preview, false));
+        }
+    }
+    Ok((keep(app, original, view, profile)?, true))
+}
+
+/// Takes the colors again, where a failure is only logged.
+#[unconfined]
+pub fn refresh_colors(app: &App, original: &File, made: Option<&[Made<'_>]>) {
+    if let Err(failure) = keep_colors(app, original, made, true) {
+        let (id, why) = (id::show(original.id), failure.message());
+        log::warning(SOURCE, &format!("Не удалось сохранить цвета превью файла {id}. {why}"));
+    }
+}
+
+/// `FilePlaceholderService`: takes the colors of a file from its smallest preview, which is among those `made`
+/// or else in S3. Gives whether they were stored.
+#[unconfined]
+pub fn keep_colors(
+    app: &App,
+    file: &File,
+    made: Option<&[Made<'_>]>,
+    may_replace: bool,
+) -> Result<bool, Failure> {
+    if file.kind != kinds::CLOUD_FILE || !matches!(file.media, kinds::PHOTO | kinds::VIDEO) {
+        return Ok(false);
+    }
+    let is_photo = file.media == kinds::PHOTO;
+    let (source, preview, profile) = {
+        let mut lease = app.open()?;
+        let rows = lease.pg().query(
+            r#"SELECT p."Id", p."PreviewFileId", f."StorageProfileId",
+                (SELECT c."SourceFilePreviewId" FROM "FilePlaceholders" c WHERE c."FileId" = $1)
+            FROM "FilePreviews" p JOIN "UploadedFiles" f ON f."Id" = p."PreviewFileId"
+            WHERE p."OriginalFileId" = $1 AND (p."TargetWidth" > 0 OR ($2 AND p."TargetWidth" = 0))
+                AND f."UploadedAt" IS NOT NULL AND f."Etag" IS NOT NULL AND f."Etag" <> ''
+            ORDER BY (p."TargetWidth" = 0), p."TargetWidth" LIMIT 1"#,
+            &[Parameter::Id(file.id), Parameter::Bool(is_photo)],
+        )?;
+        let Some(mut row) = rows.first() else { return Ok(false) };
+        let source = row.id();
+        let preview = row.id();
+        let profile = row.text();
+        if let Some(existing) = row.optional_id() && (!may_replace || existing == source) {
+            return Ok(false);
+        }
+        (source, preview, profile)
+    };
+    let colors = match made {
+        Some(made) => match made.iter().find(|(file, _)| *file == preview) {
+            Some((_, jpeg)) => picture::sample_colors(app, jpeg, is_photo)?,
+            None => return Ok(false),
+        },
+        None => {
+            let profile = app.storage.read_profile(Some(&profile), kinds::CLOUD_FILE, kinds::PHOTO)?;
+            picture::sample_colors(app, &app.storage.get_all(&profile, &id::show(preview))?, is_photo)?
+        }
+    };
+    let names: Vec<&str> = colors.names.iter().map(|name| name.as_str()).collect();
+    let replace = if may_replace {
+        r#"DO UPDATE SET "SourceFilePreviewId" = EXCLUDED."SourceFilePreviewId", "Colors" = EXCLUDED."Colors",
+            "AspectRatio" = EXCLUDED."AspectRatio""#
+    } else {
+        "DO NOTHING"
+    };
+    // The cover may have changed while the picture was read, so its source is checked again.
+    let sql = format!(
+        r#"INSERT INTO "FilePlaceholders" ("FileId", "SourceFilePreviewId", "Colors", "AspectRatio")
+        SELECT $1, $2, $3, $4::float8::real WHERE EXISTS (SELECT 1 FROM "UploadedFiles" WHERE "Id" = $1) AND $2 = (
+            SELECT p."Id" FROM "FilePreviews" p JOIN "UploadedFiles" f ON f."Id" = p."PreviewFileId"
+            WHERE p."OriginalFileId" = $1 AND (p."TargetWidth" > 0 OR ($5 AND p."TargetWidth" = 0))
+                AND f."UploadedAt" IS NOT NULL AND f."Etag" IS NOT NULL AND f."Etag" <> ''
+            ORDER BY (p."TargetWidth" = 0), p."TargetWidth" LIMIT 1)
+        ON CONFLICT ("FileId") {replace}"#
+    );
+    let saved = app.open()?.pg().execute(
+        &sql,
+        &[
+            Parameter::Id(file.id),
+            Parameter::Id(source),
+            Parameter::Texts(&names),
+            Parameter::OptionalDouble(Some(colors.aspect_ratio)),
+            Parameter::Bool(is_photo),
+        ],
+    );
+    match saved {
+        Ok(count) => Ok(count > 0),
+        // The file or its preview has just been deleted.
+        Err(Failure::Database(code, _, _)) if code.as_str() == "23503" => Ok(false),
+        Err(failure) => Err(failure),
+    }
+}

@@ -1,0 +1,290 @@
+//! What is done with a file once it has been received: it is checked, looked into, and gets its previews.
+
+use crate::activity::{self, Details};
+use crate::app::App;
+use crate::clock;
+use crate::crypto::{self, Sha256};
+use crate::failure::{self, Failure};
+use crate::files::{self, File};
+use crate::http::COPY_SIZE;
+use crate::id;
+use crate::kinds;
+use crate::log;
+use crate::media::{self, Look};
+use crate::metadata;
+use crate::pg::{Connection, Parameter};
+use crate::previews;
+use crate::temporary::Temporary;
+use crate::text;
+use crate::uploads::{self, Session};
+use std::io::Write;
+use std::sync::Arc;
+
+const SOURCE: &str = "UploadSessionProcessor";
+const MAX_ATTEMPTS: i32 = 5;
+const MAX_MESSAGE: usize = 1024;
+
+fn broken<T>(message: &str) -> Result<T, Failure> {
+    Err(Failure::Damaged(message.to_string()))
+}
+
+/// The type that a client named, or else that of the file's name.
+fn content_type_of(session: &Session) -> String {
+    let given = text::to_lower(session.content_type.trim());
+    if given.is_empty() || given.as_str() == kinds::OCTET_STREAM {
+        kinds::content_type(&session.name).to_string()
+    } else {
+        given
+    }
+}
+
+/// Reads the object of a session, checks it, and leaves a copy in a file if somebody has to look into it.
+#[unconfined]
+fn receive(app: &App, session: &Session, has_copy: bool) -> Result<Option<Temporary>, Failure> {
+    let copy = if has_copy { Some(Temporary::new(app, "upload", "tmp")?) } else { None };
+    let mut output = match &copy {
+        Some(copy) => Some(copy.create()?),
+        None => None,
+    };
+    let mut hash = Sha256::new();
+    let mut size = 0i64;
+    let mut space = vec![0u8; COPY_SIZE];
+    let mut reply = app.storage.get(&session.profile, &session.key(), None)?;
+    loop {
+        let count = reply.read(&mut space)?;
+        if count == 0 {
+            break;
+        }
+        let bytes = space.get(..count).unwrap_or(&[]);
+        hash.update(bytes);
+        size = size.saturating_add(i64::try_from(count).unwrap_or(0));
+        if let Some(output) = &mut output && let Err(error) = output.write_all(bytes) {
+            return failure::other(&format!("Could not write a temporary file: {error}"));
+        }
+    }
+    app.storage.finish(reply);
+    if size != session.size {
+        return broken("Фактический размер загруженного объекта не совпадает с заявленным.");
+    }
+    if !text::is_blank(&session.sha256) && crypto::to_hex(&hash.finish()) != session.sha256 {
+        return broken("SHA-256 загруженного объекта не совпадает с заявленным.");
+    }
+    Ok(copy)
+}
+
+const UPDATE: &str = r#"UPDATE "UploadedFiles" SET "Filename" = $2, "MediaKind" = $3, "StorageProfileId" = $4, "Etag" = $5,
+    "Size" = $6, "ImageWidth" = $7, "ImageHeight" = $8, "JpegViewFileId" = $9, "UploadedAt" = NULL WHERE "Id" = $1"#;
+
+/// Writes the file and its hash. Gives whether the hash is new.
+#[unconfined]
+fn save(pg: &mut Connection, file: &File, hash: &str) -> Result<bool, Failure> {
+    pg.push(
+        UPDATE,
+        &[
+            Parameter::Id(file.id),
+            Parameter::Text(file.name()),
+            Parameter::Int(file.media),
+            Parameter::Text(&file.profile),
+            Parameter::Text(file.etag()),
+            Parameter::Long(file.size),
+            Parameter::OptionalInt(file.width),
+            Parameter::OptionalInt(file.height),
+            Parameter::OptionalId(file.jpeg_view),
+        ],
+    );
+    pg.push(r#"SELECT "Hash" FROM "FileHashes" WHERE "FileId" = $1"#, &[Parameter::Id(file.id)]);
+    let answers = pg.finish().map_err(|failure| failure.while_saving())?;
+    let existing = answers.last().and_then(|rows| rows.first()).map(|mut row| row.text());
+    match existing {
+        None => {
+            files::push_hash(pg, file.id, hash);
+            pg.finish().map_err(|failure| failure.while_saving())?;
+            Ok(true)
+        }
+        Some(existing) if text::equals_ignoring_case(&existing, hash) => Ok(false),
+        Some(_) => broken("Сохранённый SHA-256 файла не совпадает с пересчитанным."),
+    }
+}
+
+/// The names of `MediaKind`.
+fn media_name(media: i32) -> &'static str {
+    match media {
+        kinds::PHOTO => "Photo",
+        kinds::VIDEO => "Video",
+        kinds::DOCUMENT => "Document",
+        kinds::AUDIO => "Audio",
+        _ => "Other",
+    }
+}
+
+#[unconfined]
+fn warn(what: &str, file: &File, failure: &Failure) {
+    log::warning("UploadFile", &format!("{what} {}. {}", id::show(file.id), failure.message()));
+}
+
+/// `UploadFileCommandHandler` for an object that is already stored.
+#[unconfined]
+fn enrich(app: &App, session: &Session) -> Result<(), Failure> {
+    let Some(mut file) = files::get(app.open()?.pg(), session.file)? else {
+        return failure::refuse(failure::FILE_NOT_FOUND);
+    };
+    let content_type = content_type_of(session);
+    let is_cloud = file.kind == kinds::CLOUD_FILE;
+    let is_svg = is_cloud && media::is_svg(&session.name, &content_type);
+    file.name = Some(session.name.clone());
+    file.media = if is_svg { kinds::PHOTO } else { kinds::media_kind(&session.name) };
+    file.profile = session.profile.clone();
+    let preview_profile = app.storage.write_profile(file.kind, file.media, true)?;
+
+    let interest = media::interest_of(&content_type, is_svg, is_cloud);
+    let copy = receive(app, session, interest.is_some())?;
+    let mut look = match (interest, &copy) {
+        (Some(interest), Some(copy)) => media::look(app, copy.path(), &session.name, &content_type, interest, is_cloud)?,
+        _ => Look::none(),
+    };
+    drop(copy);
+
+    let Some(etag) = &session.etag else { return broken("Для сохранённого объекта отсутствует ETag.") };
+    file.etag = Some(etag.clone());
+    file.size = session.size;
+    file.width = look.width.or(file.width);
+    file.height = look.height.or(file.height);
+
+    let mut is_view_new = false;
+    if let Some(view) = &look.view {
+        match previews::keep_view(app, &file, view, &preview_profile) {
+            Ok((id, is_new)) => {
+                file.jpeg_view = Some(id);
+                is_view_new = is_new;
+            }
+            Err(failure) => warn("Не удалось сохранить JpegView-блоб для", &file, &failure),
+        }
+    }
+    let is_new = save(app.open()?.pg(), &file, &session.sha256)?;
+    if !look.shots.is_empty() {
+        if let Err(failure) = previews::keep_all(app, &file, &look.shots, &preview_profile) {
+            warn("Не удалось сохранить одно или несколько превью файла", &file, &failure);
+        }
+    } else if let (Some(id), Some(view)) = (file.jpeg_view, &look.view) {
+        // Small pictures have no previews, but their view will do.
+        let made = [(id, view.jpeg.as_slice())];
+        previews::refresh_colors(app, &file, if is_view_new { Some(made.as_slice()) } else { None });
+    }
+
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    if let Some(metadata) = look.metadata.take() && is_cloud
+        && let Err(failure) = metadata::add_if_missing(pg, file.id, &metadata)
+    {
+        warn("Не удалось сохранить FileMetadata для", &file, &failure);
+    }
+    let owner = file.uploaders.first().copied().unwrap_or(0);
+    if is_new && owner > 0 && is_cloud {
+        let details = Details::new()
+            .text("fileName", file.name())
+            .long("size", file.size)
+            .text("mediaKind", media_name(file.media));
+        activity::record_one(pg, owner, "uploaded", "Файл загружен", file.id, None, details);
+    }
+    Ok(())
+}
+
+/// Checks what `enrich` has left.
+#[unconfined]
+fn check(app: &App, session: &Session) -> Result<(), Failure> {
+    match files::get(app.open()?.pg(), session.file)? {
+        None => broken(&format!("Placeholder файла {} не найден.", session.key())),
+        Some(file) if text::is_blank(file.etag()) || file.size != session.size => {
+            broken("Обработанный оригинал не соответствует upload-сессии.")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Ends a session whose file is of no use.
+#[unconfined]
+fn fail(app: &App, session: &mut Session, code: &str, message: &str) -> Result<(), Failure> {
+    session.close(kinds::FAILED);
+    session.error_code = Some(code.to_string());
+    session.error_message = Some(message.chars().take(MAX_MESSAGE).collect::<String>());
+    session.needs_cleanup = true;
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    session.save(pg)?;
+    let id = id::show(session.id);
+    if let Err(failure) = uploads::clean_artifacts(app, pg, session) {
+        let why = failure.message();
+        log::warning(SOURCE, &format!("Cleanup failed upload-сессии {id} будет повторён maintenance. {why}"));
+    }
+    log::error(SOURCE, &format!("Upload-сессия {id}, файл {} завершена с ошибкой {code}", session.key()));
+    Ok(())
+}
+
+/// `UploadSessionProcessor`: processes the file of a session, and gives the metric of what came of it.
+#[unconfined]
+pub fn process_next(app: &Arc<App>, id: id::Id) -> Result<&'static str, Failure> {
+    const NOTHING: &str = "upload_processing_noop_total";
+    const FAILED: &str = "upload_processing_failed_total";
+    let found = uploads::find(app.open()?.pg(), id)?;
+    let Some(mut session) = found else {
+        log::warning(SOURCE, &format!("Задача обработки ссылается на отсутствующую upload-сессию {}", id::show(id)));
+        return Ok(NOTHING);
+    };
+    if matches!(session.status, kinds::READY | kinds::FAILED | kinds::CANCELLED | kinds::EXPIRED) {
+        return Ok(NOTHING);
+    }
+    if session.status != kinds::PROCESSING {
+        return failure::other(&format!("Upload-сессия {} не готова к обработке.", id::show(id)));
+    }
+    session.attempts = session.attempts.saturating_add(1);
+    let result = match enrich(app, &session) {
+        Ok(()) => check(app, &session),
+        Err(failure) => Err(failure),
+    };
+    match result {
+        Ok(()) => {}
+        Err(failure) if failure.is(failure::STORAGE_MIGRATION_PAUSED) => return Err(failure),
+        Err(Failure::Damaged(message)) => {
+            fail(app, &mut session, "integrity_mismatch", &message)?;
+            return Ok(FAILED);
+        }
+        Err(failure) if session.attempts >= MAX_ATTEMPTS => {
+            let (id, why) = (id::show(id), failure.message());
+            log::error(SOURCE, &format!("Обработка upload-сессии {id} исчерпала {MAX_ATTEMPTS} попыток. {why}"));
+            let message = "Не удалось обработать файл после нескольких попыток.";
+            fail(app, &mut session, "processing_retries_exhausted", message)?;
+            return Ok(FAILED);
+        }
+        Err(failure) => {
+            session.error_code = Some("processing_retry".to_string());
+            session.error_message =
+                Some("Временная ошибка обработки файла; выполняется повторная попытка.".to_string());
+            session.save(app.open()?.pg())?;
+            let (id, why, attempt) = (id::show(id), failure.message(), session.attempts);
+            log::warning(
+                SOURCE,
+                &format!("Обработка upload-сессии {id} не удалась, попытка {attempt}/{MAX_ATTEMPTS}. {why}"),
+            );
+            return Err(failure);
+        }
+    }
+
+    session.status = kinds::READY;
+    session.reserved = 0;
+    session.error_code = None;
+    session.error_message = None;
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    pg.push(
+        r#"UPDATE "UploadedFiles" SET "UploadedAt" = $2 WHERE "Id" = $1"#,
+        &[Parameter::Id(session.file), Parameter::Time(clock::now())],
+    );
+    session.save(pg)?;
+    pg.commit()?;
+    log::info(
+        SOURCE,
+        &format!("Upload-сессия {}, файл {} готова после {} попыток", id::show(id), session.key(), session.attempts),
+    );
+    Ok("upload_processing_ready_total")
+}

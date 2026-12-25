@@ -403,17 +403,22 @@ impl Storage {
         if is_success(status) { Ok(etag) } else { Err(refused(status, &content)) }
     }
 
+    /// Uploads an object, and gives its ETag.
     #[unconfined]
-    pub fn put(&self, id: &str, key: &str, content: &[u8], content_type: &str) -> Result<(), Failure> {
+    pub fn put(&self, id: &str, key: &str, content: &[u8], content_type: &str) -> Result<String, Failure> {
         let profile = self.profile(id)?;
         let headers = [("content-type", content_type), ("x-amz-meta-original-filename", file_name(key))];
-        self.run(profile, Call { method: "PUT", key, query: &[], headers: &headers }, content)?;
-        Ok(())
+        let call = Call { method: "PUT", key, query: &[], headers: &headers };
+        let (reply, answer) = self.exchange(profile, call, content)?;
+        let status = reply.status;
+        let etag = reply.head.get("etag").unwrap_or("").to_string();
+        self.pool.keep(reply);
+        if is_success(status) { Ok(etag) } else { Err(refused(status, &answer)) }
     }
 
-    /// Uploads a file from its start, in parts if it is long.
+    /// Uploads a file from its start, in parts if it is long, and gives its ETag.
     #[unconfined]
-    pub fn put_file(&self, id: &str, key: &str, path: &str, size: i64, content_type: &str) -> Result<(), Failure> {
+    pub fn put_file(&self, id: &str, key: &str, path: &str, size: i64, content_type: &str) -> Result<String, Failure> {
         let profile = self.profile(id)?;
         let mut file = match File::open(path) {
             Ok(file) => file,
@@ -422,14 +427,13 @@ impl Storage {
         if size < MULTIPART_FROM {
             let headers = [("content-type", content_type), ("x-amz-meta-original-filename", file_name(key))];
             let call = Call { method: "PUT", key, query: &[], headers: &headers };
-            self.send(profile, call, size, |space: &mut [u8]| file.read(space).unwrap_or(0))?;
-            return Ok(());
+            return self.send(profile, call, size, |space: &mut [u8]| file.read(space).unwrap_or(0));
         }
         let upload = self.start_upload(id, key, content_type, file_name(key))?;
         let mut parts = Vec::new();
         let mut left = size;
         let mut number = 1i32;
-        let mut result = Ok(());
+        let mut result = Ok(String::new());
         while left > 0 {
             let part = part_size_of(size).min(left);
             let sent = self.put_part(id, key, &upload, number, part, |space: &mut [u8]| file.read(space).unwrap_or(0));
@@ -563,8 +567,9 @@ impl Storage {
         Ok(parts)
     }
 
+    /// Makes an object of the parts, and gives its ETag.
     #[unconfined]
-    pub fn complete_upload(&self, id: &str, key: &str, upload: &str, parts: &[Part]) -> Result<(), Failure> {
+    pub fn complete_upload(&self, id: &str, key: &str, upload: &str, parts: &[Part]) -> Result<String, Failure> {
         let profile = self.profile(id)?;
         let mut xml = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">".to_string();
         for part in parts {
@@ -576,7 +581,10 @@ impl Storage {
         let call = Call { method: "POST", key, query: &[("uploadId", upload)], headers: &headers };
         let answer = self.run(profile, call, xml.as_bytes())?;
         // This operation may report an error after it has already sent a status of 200.
-        if answer.contains("<Error>") { Err(refused(500, answer.as_bytes())) } else { Ok(()) }
+        if answer.contains("<Error>") {
+            return Err(refused(500, answer.as_bytes()));
+        }
+        Ok(element(&answer, "ETag").unwrap_or(String::new()))
     }
 
     #[unconfined]

@@ -5,8 +5,10 @@
 mod access;
 mod activity;
 mod albums;
+mod amqp;
 mod api;
 mod app;
+mod bus;
 mod bytes;
 mod clock;
 mod cloud;
@@ -26,24 +28,32 @@ mod json;
 mod jwt;
 mod kinds;
 mod log;
+mod media;
 mod metadata;
 mod metrics;
 mod music;
 mod pg;
+mod picture;
+mod pipeline;
+mod previews;
 mod proto;
 mod purge;
 mod rpc;
 mod s3;
-mod service;
 mod search;
+mod service;
 mod shares;
+mod temporary;
 mod text;
 mod tree;
+mod uploads;
 mod uri;
+mod web;
 mod workers;
 
 use access::Access;
 use app::App;
+use bus::Bus;
 use config::{Config, variable};
 use db::Database;
 use jwt::Verifier;
@@ -157,6 +167,7 @@ fn run() -> Result<(), String> {
         verifier,
         access,
         queue: Queue::new(),
+        bus: Bus::new(&config),
         config,
     });
 
@@ -170,7 +181,10 @@ fn run() -> Result<(), String> {
 
     let port = app.config.text("RunSettings:Port");
     let listener = listen(&port)?;
+    let web_port = app.config.text("RunSettings:Http1Port");
+    web::listen(listen(&web_port)?, &app);
     workers::start(&app);
+    bus::start(&app);
     service::start_workers(&app);
     log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
     http2::listen(&listener, &app);

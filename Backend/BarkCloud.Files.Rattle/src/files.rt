@@ -569,3 +569,37 @@ pub fn release_derived(pg: &mut Connection, originals: &[Id], owner: i64) -> Res
     )?;
     Ok(())
 }
+
+/// Asks for a row of a new file.
+#[unconfined]
+pub fn push_insert(pg: &mut Connection, file: &File) {
+    pg.push(
+        r#"INSERT INTO "UploadedFiles" ("Id", "Uploaders", "CreatedAt", "UploadedAt", "Etag", "Type", "Filename", "Size",
+            "ImageWidth", "ImageHeight", "MediaKind", "UploadDeviceName", "JpegViewFileId", "StorageProfileId")
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
+        &[
+            Parameter::Id(file.id),
+            Parameter::Longs(&file.uploaders),
+            Parameter::Time(file.created_at),
+            Parameter::OptionalTime(file.uploaded_at),
+            Parameter::OptionalText(file.etag.as_deref()),
+            Parameter::Int(file.kind),
+            Parameter::OptionalText(file.name.as_deref()),
+            Parameter::Long(file.size),
+            Parameter::OptionalInt(file.width),
+            Parameter::OptionalInt(file.height),
+            Parameter::Int(file.media),
+            Parameter::OptionalText(file.device.as_deref()),
+            Parameter::OptionalId(file.jpeg_view),
+            Parameter::Text(&file.profile),
+        ],
+    );
+}
+
+#[unconfined]
+pub fn push_hash(pg: &mut Connection, file: Id, hash: &str) {
+    pg.push(
+        r#"INSERT INTO "FileHashes" ("FileId", "Hash") VALUES ($1, $2)"#,
+        &[Parameter::Id(file), Parameter::Text(hash)],
+    );
+}

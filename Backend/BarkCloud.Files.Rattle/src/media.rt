@@ -1,0 +1,81 @@
+//! Looks into pictures, videos, sounds and documents.
+
+use crate::app::App;
+use crate::failure::Failure;
+use crate::kinds;
+use crate::metadata::Metadata;
+use crate::previews::Shot;
+use crate::text;
+
+/// What a file turned out to be.
+#[derive(Drop)]
+pub struct Look {
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub shots: Vec<Shot>,
+    /// The picture in its full size.
+    pub view: Option<Shot>,
+    pub metadata: Option<Metadata>,
+}
+
+impl Look {
+    pub fn none() -> Look {
+        Look { width: None, height: None, shots: Vec::new(), view: None, metadata: None }
+    }
+}
+
+/// What kind of look a file needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Interest {
+    Picture,
+    Heic,
+    Svg,
+    Video,
+    Sound,
+    Pdf,
+    Office,
+}
+
+pub fn is_svg(name: &str, content_type: &str) -> bool {
+    text::equals_ignoring_case(kinds::extension(name), ".svg")
+        || content_type.split(';').next().unwrap_or("").trim() == "image/svg+xml"
+}
+
+pub fn interest_of(content_type: &str, is_svg: bool, is_cloud: bool) -> Option<Interest> {
+    if is_svg {
+        return Some(Interest::Svg);
+    }
+    if matches!(content_type, "image/heic" | "image/heif") {
+        return Some(Interest::Heic);
+    }
+    if content_type.starts_with("image/") {
+        return Some(Interest::Picture);
+    }
+    if !is_cloud {
+        return None;
+    }
+    if content_type.starts_with("video/") {
+        Some(Interest::Video)
+    } else if content_type.starts_with("audio/") {
+        Some(Interest::Sound)
+    } else if content_type == "application/pdf" {
+        Some(Interest::Pdf)
+    } else if content_type.starts_with("application/vnd.openxmlformats-officedocument.") {
+        Some(Interest::Office)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+pub fn look(
+    app: &App,
+    path: &str,
+    name: &str,
+    content_type: &str,
+    interest: Interest,
+    is_cloud: bool,
+) -> Result<Look, Failure> {
+    let _ = (app, path, name, content_type, interest, is_cloud);
+    Ok(Look::none())
+}

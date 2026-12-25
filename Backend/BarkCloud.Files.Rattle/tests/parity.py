@@ -21,7 +21,7 @@ from google.protobuf.json_format import MessageToDict
 
 import common
 
-CASES = ["cloud", "sharing", "folders", "music", "search"]
+CASES = ["cloud", "sharing", "folders", "music", "search", "uploads"]
 ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)$")
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{22}$")
@@ -118,6 +118,10 @@ class Parity:
             token = self.signer.service() if who == "service" else self.signer.user(who)
             self.clients[who, side] = common.Client(self.contracts, self.sides[side]["grpc"], token)
         return self.clients[who, side]
+
+    @staticmethod
+    def of(value, side):
+        return side_of(value, side)
 
     def check(self, title, values, is_unknown=False):
         self.steps += 1

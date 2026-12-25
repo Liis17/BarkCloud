@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, cloud, dynamic, gallery, gate, music, search, shares};
+use crate::{albums, cloud, dynamic, gallery, gate, music, search, shares, uploads};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -42,6 +42,17 @@ pub fn has_service(path: &str) -> bool {
             | "DynamicFolderApi"
             | "DirectorySizeApi"
     )
+}
+
+fn find_files(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateUploadSession" => uploads::create,
+        "GetUploadSession" => uploads::get,
+        "ResumeUploadSession" => uploads::resume,
+        "CompleteUploadSession" => uploads::complete,
+        "CancelUploadSession" => uploads::cancel,
+        _ => return None,
+    })
 }
 
 fn find_cloud(name: &str) -> Option<Handler> {
@@ -183,6 +194,7 @@ fn find_server(name: &str) -> Option<Method> {
 pub fn find(path: &str) -> Option<Method> {
     let (service, name) = split(path)?;
     let run = match (service, name) {
+        ("FilesApi", _) => find_files(name)?,
         ("CloudApi", _) => find_cloud(name)?,
         ("FilesServerApi", _) => return find_server(name),
         ("AlbumApi", _) => find_album(name)?,

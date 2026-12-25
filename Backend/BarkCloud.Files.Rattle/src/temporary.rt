@@ -1,0 +1,55 @@
+//! Files that are gone once they aren't needed any more.
+
+use crate::app::App;
+use crate::failure::{self, Failure};
+use crate::id;
+use crate::text;
+use std::fs::{self, File};
+
+#[derive(Drop)]
+struct Path {
+    path: String,
+}
+
+pub struct Temporary {
+    path: Path,
+}
+
+impl Drop for Temporary {
+    #[unconfined]
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path.path.as_str());
+    }
+}
+
+/// The folder for them.
+#[unconfined]
+pub fn folder(app: &App) -> String {
+    let configured = app.config.text("Uploads:TempDirectory");
+    if text::is_blank(&configured) { "/tmp".to_string() } else { configured }
+}
+
+impl Temporary {
+    /// Only makes up a name for it.
+    #[unconfined]
+    pub fn new(app: &App, purpose: &str, extension: &str) -> Result<Temporary, Failure> {
+        let folder = folder(app);
+        if let Err(error) = fs::create_dir_all(folder.as_str()) {
+            return failure::other(&format!("Could not create {folder}: {error}"));
+        }
+        let name = id::show_plain(id::new());
+        Ok(Temporary { path: Path { path: format!("{folder}/barkcloud-{purpose}-{name}.{extension}") } })
+    }
+
+    pub fn path(&self) -> &str {
+        self.path.path.as_str()
+    }
+
+    #[unconfined]
+    pub fn create(&self) -> Result<File, Failure> {
+        match File::create(self.path()) {
+            Ok(file) => Ok(file),
+            Err(error) => failure::other(&format!("Could not create {}: {error}", self.path())),
+        }
+    }
+}

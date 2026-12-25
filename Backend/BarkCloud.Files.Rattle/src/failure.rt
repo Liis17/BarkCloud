@@ -14,6 +14,8 @@ pub enum Failure {
     Detailed(&'static str, String, Vec<(&'static str, String)>),
     /// Any other exception that carries only a message.
     Other(String),
+    /// `FileIntegrityException`: a file isn't what it was said to be.
+    Damaged(String),
     /// An `RpcException`: the status of a gRPC call and its detail.
     Status(u8, String),
     /// An error that PostgreSQL reported: its SQLSTATE, its message and the constraint.
@@ -72,6 +74,7 @@ impl Failure {
             Failure::Refused(refusal) => refusal.message.to_string(),
             Failure::Detailed(_, message, _) => message.clone(),
             Failure::Other(message) => message.clone(),
+            Failure::Damaged(message) => message.clone(),
             Failure::Status(status, message) => {
                 format!("Status(StatusCode=\"{}\", Detail=\"{message}\")", status_name(*status))
             }

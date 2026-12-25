@@ -171,6 +171,42 @@ impl<'a> Parser<'a> {
 }
 
 impl Json {
+    /// Writes it without spaces.
+    pub fn show(&self) -> String {
+        let mut out = String::new();
+        self.push(&mut out);
+        out
+    }
+
+    fn push(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Json::Number(number) => out.push_str(number),
+            Json::Text(text) => text::push_json(out, text),
+            Json::List(items) => {
+                let mut mark = '[';
+                for item in items {
+                    out.push(mark);
+                    item.push(out);
+                    mark = ',';
+                }
+                out.push_str(if mark == ',' { "]" } else { "[]" });
+            }
+            Json::Object(fields) => {
+                let mut mark = '{';
+                for (name, value) in fields {
+                    out.push(mark);
+                    text::push_json(out, name);
+                    out.push(':');
+                    value.push(out);
+                    mark = ',';
+                }
+                out.push_str(if mark == ',' { "}" } else { "{}" });
+            }
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Json> {
         let mut parser = Parser { text, place: 0 };
         let value = parser.value(0)?;

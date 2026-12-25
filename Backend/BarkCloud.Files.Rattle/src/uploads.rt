@@ -1,0 +1,910 @@
+//! Upload sessions: a file comes in parts, each of which goes to S3 on its own, and is processed once it is whole.
+
+use crate::api::Reply;
+use crate::app::App;
+use crate::bus;
+use crate::clock;
+use crate::crypto;
+use crate::failure::{self, Failure};
+use crate::files;
+use crate::gate;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::log;
+use crate::pg::{self, Connection, Parameter, Row, Rows};
+use crate::proto::{Arguments, Message};
+use crate::purge;
+use crate::s3::{self, Part};
+use crate::service::Call;
+use crate::text;
+use std::sync::Arc;
+
+const SOURCE: &str = "UploadSessionCoordinator";
+const MEBIBYTE: i64 = 1024 * 1024;
+const PART_SIZE: i64 = 16 * MEBIBYTE;
+const MAX_PARTS: i64 = 10_000;
+const MAX_SIZE: i64 = 5 * MEBIBYTE * MEBIBYTE;
+const MAX_AVATAR: i64 = 20 * MEBIBYTE;
+const GIGABYTE: i64 = 1024 * MEBIBYTE;
+const TERMINAL_RETENTION: i64 = 7 * clock::DAY;
+
+const COLUMNS: &str = r#""Id", "FileId", "OwnerId", "FileName", "DeclaredSize", "ContentType", "Sha256", "FileType", "Status", "StorageProfileId", "MultipartUploadId", "PartSize", "UploadTokenHash", "ReservedBytes", "ExpiresAt", "CompletedEtag", "ErrorCode", "ErrorMessage", "ProcessingAttempts", "CleanupPending", "ConcurrencyToken""#;
+
+#[derive(Drop, Clone)]
+pub struct Session {
+    pub id: Id,
+    pub file: Id,
+    pub owner: i64,
+    pub name: String,
+    pub size: i64,
+    pub content_type: String,
+    pub sha256: String,
+    pub kind: i32,
+    pub status: i32,
+    pub profile: String,
+    pub upload: String,
+    pub part_size: i64,
+    pub token_hash: String,
+    pub reserved: i64,
+    pub expires_at: i64,
+    pub etag: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub attempts: i32,
+    pub needs_cleanup: bool,
+    /// What tells whether somebody else has changed the session since we read it.
+    version: Id,
+}
+
+impl Session {
+    fn read(row: &mut Row<'_>) -> Session {
+        Session {
+            id: row.id(),
+            file: row.id(),
+            owner: row.long(),
+            name: row.text(),
+            size: row.long(),
+            content_type: row.text(),
+            sha256: row.text(),
+            kind: row.int(),
+            status: row.int(),
+            profile: row.text(),
+            upload: row.text(),
+            part_size: row.long(),
+            token_hash: row.text(),
+            reserved: row.long(),
+            expires_at: row.long(),
+            etag: row.optional_text(),
+            error_code: row.optional_text(),
+            error_message: row.optional_text(),
+            attempts: row.int(),
+            needs_cleanup: row.bool(),
+            version: row.id(),
+        }
+    }
+
+    fn read_all(rows: &Rows) -> Vec<Session> {
+        let mut sessions = Vec::new();
+        for index in 0..rows.len() {
+            sessions.push(Session::read(&mut rows.row(index)));
+        }
+        sessions
+    }
+
+    /// The name of its object.
+    pub fn key(&self) -> String {
+        id::show(self.file)
+    }
+
+    fn part_count(&self) -> i64 {
+        divide_up(self.size, self.part_size)
+    }
+
+    /// Writes what may have changed, unless somebody else has changed the session.
+    #[unconfined]
+    pub fn try_save(&mut self, pg: &mut Connection) -> Result<bool, Failure> {
+        let version = id::new();
+        let saved = pg
+            .execute(
+                r#"UPDATE "UploadSessions" SET "Status" = $3, "UploadTokenHash" = $4, "ReservedBytes" = $5, "ExpiresAt" = $6,
+                    "CompletedEtag" = $7, "ErrorCode" = $8, "ErrorMessage" = $9, "ProcessingAttempts" = $10,
+                    "CleanupPending" = $11, "ConcurrencyToken" = $12, "UpdatedAt" = $13
+                WHERE "Id" = $1 AND "ConcurrencyToken" = $2"#,
+                &[
+                    Parameter::Id(self.id),
+                    Parameter::Id(self.version),
+                    Parameter::Int(self.status),
+                    Parameter::Text(&self.token_hash),
+                    Parameter::Long(self.reserved),
+                    Parameter::Time(self.expires_at),
+                    Parameter::OptionalText(self.etag.as_deref()),
+                    Parameter::OptionalText(self.error_code.as_deref()),
+                    Parameter::OptionalText(self.error_message.as_deref()),
+                    Parameter::Int(self.attempts),
+                    Parameter::Bool(self.needs_cleanup),
+                    Parameter::Id(version),
+                    Parameter::Time(clock::now()),
+                ],
+            )
+            .map_err(|failure| failure.while_saving())?;
+        if saved == 1 {
+            self.version = version;
+        }
+        Ok(saved == 1)
+    }
+
+    #[unconfined]
+    pub fn save(&mut self, pg: &mut Connection) -> Result<(), Failure> {
+        if self.try_save(pg)? {
+            return Ok(());
+        }
+        failure::other(
+            "The database operation was expected to affect 1 row(s), but actually affected 0 row(s); data may have been \
+             modified or deleted since entities were loaded. See https://go.microsoft.com/fwlink/?LinkId=527962 for \
+             information on understanding and handling optimistic concurrency exceptions.",
+        )
+    }
+
+    /// Ends the session without a file.
+    pub fn close(&mut self, status: i32) {
+        self.status = status;
+        self.reserved = 0;
+        self.token_hash = String::new();
+    }
+}
+
+fn divide_up(value: i64, divisor: i64) -> i64 {
+    if divisor <= 0 {
+        return 0;
+    }
+    (value / divisor).saturating_add(if value % divisor == 0 { 0 } else { 1 })
+}
+
+fn part_size_of(size: i64) -> i64 {
+    PART_SIZE.max(divide_up(divide_up(size, MAX_PARTS), MEBIBYTE).saturating_mul(MEBIBYTE))
+}
+
+/// A new token, and the hash that is kept of it.
+#[unconfined]
+fn new_token() -> (String, String) {
+    let token = crypto::to_hex(&pg::random_bytes(32));
+    let hash = hash_of(&token);
+    (token, hash)
+}
+
+fn hash_of(token: &str) -> String {
+    crypto::to_hex(&crypto::sha256(token.as_bytes()))
+}
+
+fn show(session: &Session, token: Option<&str>, parts: &[Part]) -> Message {
+    let mut message = Message::new();
+    message.id(1, session.id);
+    message.id(2, session.file);
+    message.int(3, session.status);
+    message.long(4, session.size);
+    message.long(5, session.part_size);
+    message.time(6, session.expires_at);
+    message.text(7, token.unwrap_or(""));
+    for part in parts {
+        let mut shown = Message::new();
+        shown.int(1, part.number);
+        shown.long(2, part.size);
+        shown.bool(3, !text::is_blank(&part.etag));
+        message.message(8, &shown);
+    }
+    message.text(9, session.error_code.as_deref().unwrap_or(""));
+    message.text(10, session.error_message.as_deref().unwrap_or(""));
+    message
+}
+
+/// What a client wants to upload.
+#[derive(Drop)]
+struct Wish {
+    key: String,
+    name: String,
+    size: i64,
+    content_type: String,
+    sha256: String,
+    kind: i32,
+}
+
+impl Wish {
+    fn read(request: &Arguments<'_>) -> Option<Wish> {
+        let content_type = request.text(4);
+        let wish = Wish {
+            key: request.text(1).trim().to_string(),
+            name: s3::file_name(request.text(2).trim()).to_string(),
+            size: request.long(3),
+            content_type: if text::is_blank(content_type) {
+                kinds::OCTET_STREAM.to_string()
+            } else {
+                text::to_lower(content_type.trim())
+            },
+            sha256: text::to_lower(request.text(5).trim()),
+            kind: request.optional_int(6).unwrap_or(kinds::CLOUD_FILE),
+        };
+        let is_kind = matches!(wish.kind, kinds::USER_AVATAR | kinds::CLOUD_FILE);
+        let most = if wish.kind == kinds::USER_AVATAR { MAX_AVATAR } else { MAX_SIZE };
+        let is_valid = is_kind
+            && matches!(text::utf16_length(&wish.key), 1..=128)
+            && matches!(text::utf16_length(&wish.name), 1..=512)
+            && matches!(wish.size, 1..)
+            && wish.size <= most
+            && text::utf16_length(&wish.content_type) <= 255
+            && wish.sha256.len() == 64
+            && wish.sha256.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit());
+        if is_valid { Some(wish) } else { None }
+    }
+
+    fn is_for(&self, session: &Session) -> bool {
+        session.name == self.name
+            && session.size == self.size
+            && session.content_type == self.content_type
+            && session.sha256 == self.sha256
+            && session.kind == self.kind
+    }
+}
+
+/// How much an owner may store, and how much of it is taken.
+#[derive(Clone, Copy)]
+pub struct Quota {
+    pub limit: Option<i64>,
+    pub used: i64,
+    pub reserved: i64,
+}
+
+#[unconfined]
+pub fn ask_limit(app: &App, owner: i64) -> Result<Option<i64>, Failure> {
+    let mut request = Message::new();
+    request.long(1, owner);
+    let answer = app.access.ask_users("GetById", request)?;
+    let gigabytes = match Arguments::read(&answer) {
+        Some(answer) => answer.nested(1).map_or(0, |user| user.int(8)),
+        None => 0,
+    };
+    Ok(if gigabytes > 0 { Some(i64::from(gigabytes).saturating_mul(GIGABYTE)) } else { None })
+}
+
+/// Asks for the two sums of a quota, whose answers `read_quota` takes.
+#[unconfined]
+pub fn push_quota(pg: &mut Connection, owner: i64) {
+    let owner = [Parameter::Long(owner)];
+    pg.push(
+        r#"SELECT coalesce(sum("Size"), 0)::bigint FROM "UploadedFiles"
+        WHERE "Uploaders" @> ARRAY[$1]::bigint[] AND "UploadedAt" IS NOT NULL AND "Etag" IS NOT NULL AND "Etag" <> ''"#,
+        &owner,
+    );
+    pg.push(
+        r#"SELECT coalesce(sum("ReservedBytes"), 0)::bigint FROM "UploadSessions" WHERE "OwnerId" = $1 AND "Status" IN (1, 2)"#,
+        &owner,
+    );
+}
+
+pub fn read_quota(limit: Option<i64>, answers: &[Rows]) -> Quota {
+    let sum = |index: usize| answers.get(index).map_or(0, |rows| rows.scalar_long());
+    Quota { limit, used: sum(0), reserved: sum(1) }
+}
+
+#[unconfined]
+pub fn create(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let result = start(call, request);
+    match &result {
+        Ok(_) => call.app.metrics.increment("upload_sessions_created_total"),
+        Err(failure) if failure.is(failure::UPLOAD_QUOTA_EXCEEDED) => {
+            call.app.metrics.increment("upload_quota_rejections_total");
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+#[unconfined]
+fn start(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let Some(wish) = Wish::read(request) else { return failure::refuse(failure::INVALID_UPLOAD_SESSION_REQUEST) };
+    let (app, owner) = (call.app, call.user);
+    let limit = ask_limit(app, owner)?;
+    let pg = &mut *call.pg;
+    pg.begin();
+    pg.push("SELECT pg_advisory_xact_lock($1)", &[Parameter::Long(owner)]);
+    push_quota(pg, owner);
+    let sql = format!(r#"SELECT {COLUMNS} FROM "UploadSessions" WHERE "OwnerId" = $1 AND "IdempotencyKey" = $2"#);
+    pg.push(&sql, &[Parameter::Long(owner), Parameter::Text(&wish.key)]);
+    let answers = pg.finish()?;
+    // The lock and the transaction's start come first.
+    let sums = answers.len().saturating_sub(3);
+    let quota = read_quota(limit, answers.get(sums..).unwrap_or(&[]));
+
+    if let Some(rows) = answers.last() && let Some(mut row) = rows.first() {
+        let mut session = Session::read(&mut row);
+        if !wish.is_for(&session) {
+            return failure::refuse(failure::UPLOAD_IDEMPOTENCY_CONFLICT);
+        }
+        let mut token = None;
+        if session.status == kinds::UPLOADING {
+            let (fresh, hash) = new_token();
+            session.token_hash = hash;
+            session.save(pg)?;
+            token = Some(fresh);
+        }
+        pg.commit()?;
+        return Ok(show(&session, token.as_deref(), &[]));
+    }
+
+    if let Some(limit) = quota.limit
+        && quota.used.saturating_add(quota.reserved).saturating_add(wish.size) > limit
+    {
+        let refusal = failure::UPLOAD_QUOTA_EXCEEDED;
+        let trailers = vec![
+            ("x-quota-limit", limit.to_string()),
+            ("x-quota-used", quota.used.to_string()),
+            ("x-quota-reserved", quota.reserved.to_string()),
+            ("x-quota-requested", wish.size.to_string()),
+        ];
+        return Err(Failure::Detailed(refusal.code, refusal.message.to_string(), trailers));
+    }
+
+    let now = clock::now();
+    let (token, token_hash) = new_token();
+    let profile = app.storage.write_profile(wish.kind, kinds::media_kind(&wish.name), false)?;
+    let session = Session {
+        id: id::new(),
+        file: id::new(),
+        owner,
+        name: wish.name.clone(),
+        size: wish.size,
+        content_type: wish.content_type.clone(),
+        sha256: wish.sha256.clone(),
+        kind: wish.kind,
+        status: kinds::UPLOADING,
+        profile,
+        upload: String::new(),
+        part_size: part_size_of(wish.size),
+        token_hash,
+        reserved: wish.size,
+        expires_at: now.saturating_add(clock::DAY),
+        etag: None,
+        error_code: None,
+        error_message: None,
+        attempts: 0,
+        needs_cleanup: false,
+        version: id::new(),
+    };
+    let buckets = gate::upload_profiles(app, session.kind, &session.profile, &session.name, &session.content_type)?;
+    let _admission = gate::enter_all(app, &buckets, true)?;
+    let content_type = if session.content_type.as_str() == kinds::OCTET_STREAM {
+        kinds::content_type(&session.name)
+    } else {
+        session.content_type.as_str()
+    };
+    let upload = app.storage.start_upload(&session.profile, &session.key(), content_type, &session.name)?;
+    let result = insert(pg, &session, &wish.key, &upload, call.device.as_deref(), now);
+    if let Err(failure) = result {
+        if let Err(failure) = app.storage.abort_upload(&session.profile, &session.key(), &upload) {
+            let why = failure.message();
+            log::warning(SOURCE, &format!("Не удалось отменить незарегистрированный multipart {upload}. {why}"));
+        }
+        return Err(failure);
+    }
+    log::info(
+        SOURCE,
+        &format!(
+            "Создана upload-сессия {} для файла {}, пользователь {owner}, профиль {}, размер {}",
+            id::show(session.id),
+            session.key(),
+            session.profile,
+            session.size
+        ),
+    );
+    Ok(show(&session, Some(&token), &[]))
+}
+
+#[unconfined]
+fn insert(
+    pg: &mut Connection,
+    session: &Session,
+    key: &str,
+    upload: &str,
+    device: Option<&str>,
+    now: i64,
+) -> Result<(), Failure> {
+    pg.push(
+        r#"INSERT INTO "UploadSessions" ("Id", "FileId", "OwnerId", "IdempotencyKey", "FileName", "DeclaredSize",
+            "ContentType", "Sha256", "FileType", "Status", "StorageProfileId", "MultipartUploadId", "PartSize",
+            "UploadTokenHash", "ReservedBytes", "CreatedAt", "UpdatedAt", "LastActivityAt", "ExpiresAt",
+            "ProcessingAttempts", "CleanupPending", "ConcurrencyToken")
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $6, $15, $15, $15, $16, 0, false, $17)"#,
+        &[
+            Parameter::Id(session.id),
+            Parameter::Id(session.file),
+            Parameter::Long(session.owner),
+            Parameter::Text(key),
+            Parameter::Text(&session.name),
+            Parameter::Long(session.size),
+            Parameter::Text(&session.content_type),
+            Parameter::Text(&session.sha256),
+            Parameter::Int(session.kind),
+            Parameter::Int(session.status),
+            Parameter::Text(&session.profile),
+            Parameter::Text(upload),
+            Parameter::Long(session.part_size),
+            Parameter::Text(&session.token_hash),
+            Parameter::Time(now),
+            Parameter::Time(session.expires_at),
+            Parameter::Id(session.version),
+        ],
+    );
+    let file = files::File {
+        id: session.file,
+        uploaders: vec![session.owner],
+        created_at: now,
+        uploaded_at: None,
+        etag: None,
+        kind: session.kind,
+        name: Some(session.name.clone()),
+        size: 0,
+        width: None,
+        height: None,
+        media: kinds::OTHER,
+        device: match device {
+            Some(device) => Some(device.to_string()),
+            None => None,
+        },
+        jpeg_view: None,
+        profile: session.profile.clone(),
+    };
+    files::push_insert(pg, &file);
+    pg.finish().map_err(|failure| failure.while_saving())?;
+    pg.commit()
+}
+
+#[unconfined]
+fn find_owned(pg: &mut Connection, owner: i64, session: Id) -> Result<Session, Failure> {
+    let sql = format!(r#"SELECT {COLUMNS} FROM "UploadSessions" WHERE "Id" = $1 AND "OwnerId" = $2"#);
+    match pg.query(&sql, &[Parameter::Id(session), Parameter::Long(owner)])?.first() {
+        Some(mut row) => Ok(Session::read(&mut row)),
+        None => failure::refuse(failure::UPLOAD_SESSION_NOT_FOUND),
+    }
+}
+
+/// The session of a request.
+#[unconfined]
+fn requested(call: &mut Call<'_>, request: &Arguments<'_>) -> Result<Session, Failure> {
+    match id::parse(request.text(1)) {
+        Some(session) => find_owned(call.pg, call.user, session),
+        None => failure::refuse(failure::INVALID_UPLOAD_SESSION_REQUEST),
+    }
+}
+
+#[unconfined]
+pub fn find(pg: &mut Connection, session: Id) -> Result<Option<Session>, Failure> {
+    let sql = format!(r#"SELECT {COLUMNS} FROM "UploadSessions" WHERE "Id" = $1"#);
+    Ok(pg.query(&sql, &[Parameter::Id(session)])?.first().map(|mut row| Session::read(&mut row)))
+}
+
+#[unconfined]
+pub fn get(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    Ok(show(&requested(call, request)?, None, &[]))
+}
+
+/// The parts that S3 lists, with what we know better: some gateways list nothing, or no ETags,
+/// right after they took a part.
+#[unconfined]
+fn reconcile(pg: &mut Connection, session: &Session, mut listed: Vec<Part>) -> Result<Vec<Part>, Failure> {
+    let rows = pg.query(
+        r#"SELECT "PartNumber", "Size", "Etag" FROM "UploadSessionParts" WHERE "SessionId" = $1 ORDER BY "PartNumber""#,
+        &[Parameter::Id(session.id)],
+    )?;
+    let mut recorded = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        recorded.push(Part { number: row.int(), size: row.long(), etag: row.text() });
+    }
+    if listed.is_empty() {
+        if !recorded.is_empty() {
+            let (id, count) = (id::show(session.id), recorded.len());
+            log::warning(
+                SOURCE,
+                &format!("ListParts вернул 0 частей для upload-сессии {id}; используется {count} подтверждённых Files частей"),
+            );
+        }
+        return Ok(recorded);
+    }
+    for part in &mut listed {
+        if !text::is_blank(&part.etag) {
+            continue;
+        }
+        for known in &recorded {
+            if known.number == part.number && known.size == part.size && !text::is_blank(&known.etag) {
+                part.etag = known.etag.clone();
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// The ETag of the object if it is already whole.
+#[unconfined]
+fn find_whole(app: &App, session: &Session) -> Result<Option<String>, Failure> {
+    match app.storage.head(&session.profile, &session.key())? {
+        Some((etag, size)) if size == session.size => Ok(Some(etag)),
+        _ => Ok(None),
+    }
+}
+
+#[unconfined]
+pub fn resume(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut session = requested(call, request)?;
+    let app = call.app;
+    let answer = if session.status != kinds::UPLOADING {
+        show(&session, None, &[])
+    } else {
+        match app.storage.list_parts(&session.profile, &session.key(), &session.upload) {
+            Ok(parts) => {
+                let (token, hash) = new_token();
+                session.token_hash = hash;
+                session.save(call.pg)?;
+                let parts = reconcile(call.pg, &session, parts)?;
+                show(&session, Some(&token), &parts)
+            }
+            Err(failure) => match find_whole(app, &session)? {
+                Some(etag) => {
+                    warn_restored(&session, &failure);
+                    process(app, call.pg, session, etag)?
+                }
+                None => return Err(failure),
+            },
+        }
+    };
+    app.metrics.increment("upload_resumes_total");
+    Ok(answer)
+}
+
+#[unconfined]
+fn warn_restored(session: &Session, failure: &Failure) {
+    let (id, why) = (id::show(session.id), failure.message());
+    log::warning(
+        SOURCE,
+        &format!("Multipart upload-сессии {id} уже завершён; состояние восстановлено через HeadObject. {why}"),
+    );
+}
+
+fn are_whole(session: &Session, parts: &[Part]) -> bool {
+    if i64::try_from(parts.len()).ok() != Some(session.part_count()) {
+        return false;
+    }
+    let mut total = 0i64;
+    let mut number = 1i32;
+    for part in parts {
+        let expected = session.part_size.min(session.size.saturating_sub(total));
+        if part.number != number || part.size != expected || text::is_blank(&part.etag) {
+            return false;
+        }
+        total = total.saturating_add(part.size);
+        number = number.saturating_add(1);
+    }
+    total == session.size
+}
+
+/// Makes the object of its parts, and gives its ETag.
+#[unconfined]
+fn assemble(app: &App, pg: &mut Connection, session: &Session) -> Result<String, Failure> {
+    let key = session.key();
+    let listed = app.storage.list_parts(&session.profile, &key, &session.upload)?;
+    let parts = reconcile(pg, session, listed)?;
+    if !are_whole(session, &parts) {
+        if let Ok(Some(etag)) = find_whole(app, session) && !text::is_blank(&etag) {
+            return Ok(etag);
+        }
+        let (count, expected) = (parts.len(), session.part_count());
+        log::warning(
+            SOURCE,
+            &format!("Multipart upload-сессии {} не готов к Complete: частей {count}/{expected}", id::show(session.id)),
+        );
+        return failure::refuse(failure::UPLOAD_PARTS_INCOMPLETE);
+    }
+    let _lease = gate::enter(app, &session.profile, false)?;
+    app.storage.complete_upload(&session.profile, &key, &session.upload, &parts)
+}
+
+#[unconfined]
+pub fn complete(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let session = requested(call, request)?;
+    let app = call.app;
+    let answer = if session.status != kinds::UPLOADING {
+        show(&session, None, &[])
+    } else {
+        let etag = match assemble(app, call.pg, &session) {
+            Ok(etag) => etag,
+            Err(failure) if failure.is(failure::UPLOAD_PARTS_INCOMPLETE) => return Err(failure),
+            Err(failure) => match find_whole(app, &session)? {
+                Some(etag) => {
+                    warn_restored(&session, &failure);
+                    etag
+                }
+                None => return Err(failure),
+            },
+        };
+        process(app, call.pg, session, etag)?
+    };
+    app.metrics.increment("upload_sessions_completed_total");
+    Ok(answer)
+}
+
+/// Hands a whole object over to those who process it.
+#[unconfined]
+fn process(app: &App, pg: &mut Connection, mut session: Session, etag: String) -> Reply {
+    if text::is_blank(&etag) {
+        return failure::refuse(failure::UPLOAD_PARTS_INCOMPLETE);
+    }
+    session.etag = Some(etag);
+    session.status = kinds::PROCESSING;
+    session.token_hash = String::new();
+    pg.begin();
+    if !session.try_save(pg)? {
+        pg.rollback();
+        let current = find_owned(pg, session.owner, session.id)?;
+        if current.status != kinds::UPLOADING {
+            return Ok(show(&current, None, &[]));
+        }
+        session.save(pg)?;
+    }
+    bus::enqueue_upload(app, pg, session.id)?;
+    pg.commit()?;
+    app.bus.deliver();
+    Ok(show(&session, None, &[]))
+}
+
+#[unconfined]
+fn abort(app: &App, session: &Session) -> Result<(), Failure> {
+    let _lease = gate::enter(app, &session.profile, false)?;
+    app.storage.abort_upload(&session.profile, &session.key(), &session.upload)
+}
+
+/// Removes the row of a file that never came.
+#[unconfined]
+fn remove_placeholder(pg: &mut Connection, session: &Session) -> Result<(), Failure> {
+    let sql = r#"DELETE FROM "UploadedFiles" WHERE "Id" = $1 AND "UploadedAt" IS NULL"#;
+    pg.execute(sql, &[Parameter::Id(session.file)])?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn cancel(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut session = requested(call, request)?;
+    let app = call.app;
+    if !matches!(session.status, kinds::CANCELLED | kinds::EXPIRED) {
+        if session.status != kinds::UPLOADING {
+            return failure::refuse(failure::UPLOAD_SESSION_STATE);
+        }
+        if let Err(failure) = abort(app, &session) {
+            session.needs_cleanup = true;
+            let (id, why) = (id::show(session.id), failure.message());
+            log::warning(SOURCE, &format!("Отмена multipart upload-сессии {id} будет повторена. {why}"));
+        }
+        session.close(kinds::CANCELLED);
+        call.pg.begin();
+        session.save(call.pg)?;
+        if !session.needs_cleanup {
+            remove_placeholder(call.pg, &session)?;
+        }
+        call.pg.commit()?;
+    }
+    app.metrics.increment("upload_sessions_cancelled_total");
+    Ok(show(&session, None, &[]))
+}
+
+/// What a client says about a part that it sends.
+#[derive(Drop)]
+pub struct Coming {
+    pub session: Id,
+    pub token: String,
+    pub number: i32,
+    pub start: i64,
+    pub end: i64,
+    pub total: i64,
+    pub length: i64,
+}
+
+/// Takes a part, whose bytes come from `source`, and gives its size.
+#[unconfined]
+pub fn take_part<F: FnMut(&mut [u8]) -> usize + Drop>(app: &App, coming: &Coming, source: F) -> Result<i64, Failure> {
+    let session = find(app.open()?.pg(), coming.session)?;
+    let Some(session) = session else { return failure::refuse(failure::UPLOAD_SESSION_NOT_FOUND) };
+    if session.status != kinds::UPLOADING {
+        return failure::refuse(failure::UPLOAD_SESSION_STATE);
+    }
+    if !crypto::are_equal(session.token_hash.as_bytes(), hash_of(&coming.token).as_bytes()) {
+        return failure::refuse(failure::UPLOAD_TOKEN_INVALID);
+    }
+    let number = i64::from(coming.number);
+    let start = number.saturating_sub(1).saturating_mul(session.part_size);
+    let size = if number >= 1 && number <= session.part_count() {
+        session.part_size.min(session.size.saturating_sub(start))
+    } else {
+        0
+    };
+    let is_valid = size > 0
+        && coming.total == session.size
+        && coming.start == start
+        && coming.end == start.saturating_add(size).saturating_sub(1)
+        && coming.length == size;
+    if !is_valid {
+        return failure::refuse(failure::UPLOAD_PART_INVALID);
+    }
+    let etag = {
+        let _lease = gate::enter(app, &session.profile, false)?;
+        app.storage.put_part(&session.profile, &session.key(), &session.upload, coming.number, size, source)?
+    };
+
+    let now = clock::now();
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    pg.push(
+        r#"INSERT INTO "UploadSessionParts" ("SessionId", "PartNumber", "Size", "Etag", "UpdatedAt") VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT ("SessionId", "PartNumber") DO UPDATE SET "Size" = $3, "Etag" = $4, "UpdatedAt" = $5"#,
+        &[
+            Parameter::Id(session.id),
+            Parameter::Int(coming.number),
+            Parameter::Long(size),
+            Parameter::Text(&etag),
+            Parameter::Time(now),
+        ],
+    );
+    // Other parts may come at the same time, so only the state matters.
+    pg.push(
+        r#"UPDATE "UploadSessions" SET "LastActivityAt" = $2, "UpdatedAt" = $2, "ExpiresAt" = $3, "ConcurrencyToken" = $4
+        WHERE "Id" = $1 AND "Status" = 1"#,
+        &[
+            Parameter::Id(session.id),
+            Parameter::Time(now),
+            Parameter::Time(now.saturating_add(clock::DAY)),
+            Parameter::Id(id::new()),
+        ],
+    );
+    let answers = pg.finish()?;
+    if answers.last().is_none_or(|rows| rows.affected() != 1) {
+        return failure::refuse(failure::UPLOAD_SESSION_STATE);
+    }
+    pg.commit()?;
+    log::info(
+        SOURCE,
+        &format!("Принята часть upload-сессии {}: часть {number}, размер {size}", id::show(session.id)),
+    );
+    Ok(size)
+}
+
+// What goes on in the background
+
+/// Removes what a failed upload has left: the original, its previews and its variants.
+#[unconfined]
+pub fn clean_artifacts(app: &App, pg: &mut Connection, session: &mut Session) -> Result<(), Failure> {
+    pg.begin();
+    files::remove_owner(pg, session.file, session.owner)?;
+    files::release_derived(pg, &[session.file], session.owner)?;
+    pg.commit()?;
+    let result = match purge::purge_orphans(app, pg, &[session.file]) {
+        Ok(_) => files::get(pg, session.file),
+        Err(failure) => Err(failure),
+    };
+    session.needs_cleanup = match result {
+        Ok(file) => file.is_some(),
+        Err(failure) => {
+            let (id, why) = (id::show(session.id), failure.message());
+            log::warning(
+                "UploadArtifactCleaner",
+                &format!("Артефакты неуспешной upload-сессии {id} будут удалены повторно. {why}"),
+            );
+            true
+        }
+    };
+    session.save(pg)
+}
+
+const MAINTENANCE: &str = "UploadSessionMaintenance";
+
+#[unconfined]
+fn list(pg: &mut Connection, condition: &str, order: &str) -> Result<Vec<Session>, Failure> {
+    let sql = format!(
+        r#"SELECT {COLUMNS} FROM "UploadSessions" WHERE {condition} ORDER BY "{order}" LIMIT 100"#
+    );
+    Ok(Session::read_all(&pg.query(&sql, &[Parameter::Time(clock::now())])?))
+}
+
+/// `UploadSessionCleanupService`.
+#[unconfined]
+pub fn maintain(app: &Arc<App>) -> Result<(), Failure> {
+    let result = maintain_once(app);
+    let name = if result.is_ok() { "upload_cleanup_runs_total" } else { "upload_cleanup_failures_total" };
+    app.metrics.increment(name);
+    result
+}
+
+#[unconfined]
+fn maintain_once(app: &App) -> Result<(), Failure> {
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+
+    for mut session in list(pg, r#""Status" = 1 AND "ExpiresAt" <= $1"#, "ExpiresAt")? {
+        session.needs_cleanup = match abort(app, &session) {
+            Ok(()) => false,
+            Err(failure) => {
+                let (id, why) = (id::show(session.id), failure.message());
+                log::warning(
+                    MAINTENANCE,
+                    &format!("Отмена multipart просроченной upload-сессии {id} будет повторена. {why}"),
+                );
+                true
+            }
+        };
+        session.close(kinds::EXPIRED);
+        pg.begin();
+        session.save(pg)?;
+        if !session.needs_cleanup {
+            remove_placeholder(pg, &session)?;
+        }
+        pg.commit()?;
+    }
+
+    // Uploads through the old address reserved their space here too, and a restart may have cut them off.
+    for mut session in list(pg, r#""Status" = 2 AND "MultipartUploadId" = '' AND "ExpiresAt" <= $1"#, "ExpiresAt")? {
+        pg.begin();
+        let is_done = pg
+            .query(
+                r#"UPDATE "UploadedFiles" f SET "UploadedAt" = coalesce(f."UploadedAt", $3) FROM "UploadSessions" s
+                WHERE s."Id" = $1 AND f."Id" = s."FileId" AND s."LegacyProcessingCompletedAt" IS NOT NULL
+                    AND f."Etag" <> '' AND f."Size" = $2
+                RETURNING f."Id""#,
+                &[Parameter::Id(session.id), Parameter::Long(session.size), Parameter::Time(clock::now())],
+            )?
+            .len()
+            == 1;
+        session.close(if is_done { kinds::READY } else { kinds::FAILED });
+        session.needs_cleanup = !is_done;
+        session.error_code = None;
+        session.error_message = None;
+        if !is_done {
+            session.error_code = Some("legacy_upload_expired".to_string());
+            session.error_message = Some("Legacy upload не завершился до перезапуска Files".to_string());
+        }
+        session.save(pg)?;
+        pg.commit()?;
+    }
+
+    for mut session in list(pg, r#""CleanupPending" AND "Status" IN (4, 5, 6) AND "UpdatedAt" <= $1"#, "UpdatedAt")? {
+        if session.status == kinds::FAILED {
+            clean_artifacts(app, pg, &mut session)?;
+            continue;
+        }
+        let result = if session.upload.is_empty() { Ok(()) } else { abort(app, &session) };
+        match result {
+            Ok(()) => {
+                session.needs_cleanup = false;
+                pg.begin();
+                session.save(pg)?;
+                remove_placeholder(pg, &session)?;
+                pg.commit()?;
+            }
+            Err(failure) => {
+                let (id, why) = (id::show(session.id), failure.message());
+                match app.storage.head(&session.profile, &session.key()) {
+                    Ok(Some(_)) => {
+                        log::warning(
+                            MAINTENANCE,
+                            &format!("Multipart upload-сессии {id} уже завершён; удаляем готовый объект и артефакты. {why}"),
+                        );
+                        clean_artifacts(app, pg, &mut session)?;
+                    }
+                    _ => log::warning(MAINTENANCE, &format!("Cleanup upload-сессии {id} снова не выполнен. {why}")),
+                }
+            }
+        }
+    }
+
+    pg.execute(
+        r#"DELETE FROM "UploadSessions" WHERE "Id" IN (SELECT "Id" FROM "UploadSessions"
+            WHERE NOT "CleanupPending" AND "UpdatedAt" < $1 AND "Status" IN (3, 4, 5, 6) LIMIT 500)"#,
+        &[Parameter::Time(clock::now().saturating_sub(TERMINAL_RETENTION))],
+    )?;
+    Ok(())
+}

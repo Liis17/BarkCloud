@@ -1,5 +1,6 @@
 //! What was read out of files: `FileMetadata`.
 
+use crate::clock;
 use crate::failure::Failure;
 use crate::id::Id;
 use crate::pg::{Connection, Parameter, Row};
@@ -172,4 +173,50 @@ pub fn load(pg: &mut Connection, ids: &[Id]) -> Result<HashMap<Id, Metadata>, Fa
         all.insert(file, Metadata::read(&mut row));
     }
     Ok(all)
+}
+
+/// Stores what was read out of a file, unless something already is.
+#[unconfined]
+pub fn add_if_missing(pg: &mut Connection, file: Id, metadata: &Metadata) -> Result<(), Failure> {
+    let sql = format!(
+        r#"INSERT INTO "FileMetadata" ("FileId", "CreatedAt", {COLUMNS})
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+            $24, $25, $26, $27, $28, $29, $30) ON CONFLICT DO NOTHING"#
+    );
+    pg.execute(
+        &sql,
+        &[
+            Parameter::Id(file),
+            Parameter::Time(clock::now()),
+            Parameter::OptionalTime(metadata.taken_at),
+            Parameter::OptionalText(metadata.creator_tool.as_deref()),
+            Parameter::OptionalDouble(metadata.latitude),
+            Parameter::OptionalDouble(metadata.longitude),
+            Parameter::OptionalDouble(metadata.altitude),
+            Parameter::OptionalText(metadata.camera_make.as_deref()),
+            Parameter::OptionalText(metadata.camera_model.as_deref()),
+            Parameter::OptionalText(metadata.lens_model.as_deref()),
+            Parameter::OptionalDouble(metadata.focal_length),
+            Parameter::OptionalDouble(metadata.f_number),
+            Parameter::OptionalDouble(metadata.exposure_time),
+            Parameter::OptionalInt(metadata.iso),
+            Parameter::OptionalInt(metadata.orientation),
+            Parameter::OptionalBool(metadata.flash),
+            Parameter::OptionalDouble(metadata.duration),
+            Parameter::OptionalText(metadata.video_codec.as_deref()),
+            Parameter::OptionalText(metadata.audio_codec.as_deref()),
+            Parameter::OptionalLong(metadata.bitrate),
+            Parameter::OptionalDouble(metadata.frame_rate),
+            Parameter::OptionalText(metadata.author.as_deref()),
+            Parameter::OptionalText(metadata.title.as_deref()),
+            Parameter::OptionalText(metadata.subject.as_deref()),
+            Parameter::OptionalInt(metadata.page_count),
+            Parameter::OptionalBool(metadata.is_hdr),
+            Parameter::OptionalText(metadata.audio_album.as_deref()),
+            Parameter::OptionalText(metadata.audio_artist.as_deref()),
+            Parameter::OptionalText(metadata.audio_title.as_deref()),
+            Parameter::OptionalInt(metadata.audio_track),
+        ],
+    )?;
+    Ok(())
 }

@@ -1,0 +1,16 @@
+//! Pictures in memory.
+
+use crate::app::App;
+use crate::failure::{self, Failure};
+
+#[derive(Drop)]
+pub struct Colors {
+    pub names: Vec<String>,
+    pub aspect_ratio: f64,
+}
+
+#[unconfined]
+pub fn sample_colors(app: &App, jpeg: &[u8], is_square: bool) -> Result<Colors, Failure> {
+    let _ = (app, jpeg, is_square);
+    failure::other("todo")
+}
