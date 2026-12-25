@@ -14,6 +14,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -149,5 +150,32 @@ class TokenRefresherTest {
 
         assertTrue(runCatching { refresher.validAccessToken() }.isFailure)
         verify(exactly = 0) { session.clearSession() }
+    }
+
+    @Test
+    fun `token refreshed for a finished session is not saved into the next one`() = runTest {
+        val session = mockk<GlobalParam>()
+        var refreshToken: String? = "old"
+        var access: String? = "expired"
+        var expiresAt = 0L
+        every { session.accessToken } answers { access }
+        every { session.accessTokenExpiresAt } answers { expiresAt }
+        every { session.refreshToken } answers { refreshToken }
+        every { session.saveRefreshedAccessToken(any(), any()) } just runs
+        var duringRefresh = {}
+        val refresher = TokenRefresher(session) {
+            duringRefresh()
+            TokenRefresher.RefreshedAccessToken("of the old session", Long.MAX_VALUE)
+        }
+
+        duringRefresh = { refreshToken = null; access = null }
+        assertNull(refresher.validAccessToken())
+
+        refreshToken = "old"
+        access = "expired"
+        duringRefresh = { refreshToken = "new"; access = "of the new session"; expiresAt = Long.MAX_VALUE }
+        assertEquals("of the new session", refresher.validAccessToken())
+
+        verify(exactly = 0) { session.saveRefreshedAccessToken(any(), any()) }
     }
 }
