@@ -609,7 +609,7 @@ pub fn resolve_album_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Repl
 // Access for other users
 
 /// Whether the owner of a grant `g` hasn't put the file into the trash.
-const NOT_TRASHED: &str = r#"(EXISTS (SELECT 1 FROM "CloudFileEntries" e
+pub const NOT_TRASHED: &str = r#"(EXISTS (SELECT 1 FROM "CloudFileEntries" e
         WHERE e."OwnerId" = g."OwnerId" AND e."FileId" = g."FileId" AND NOT e."IsDeleted")
     OR NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
         WHERE e."OwnerId" = g."OwnerId" AND e."FileId" = g."FileId" AND e."IsDeleted"))"#;

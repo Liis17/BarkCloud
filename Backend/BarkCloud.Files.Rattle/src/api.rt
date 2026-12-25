@@ -3,7 +3,7 @@
 use crate::failure::Failure;
 use crate::proto::{Arguments, Message};
 use crate::service::Call;
-use crate::{albums, cloud, dynamic, gallery, gate, music, shares};
+use crate::{albums, cloud, dynamic, gallery, gate, music, search, shares};
 
 const PREFIX: &str = "/barkcloud.files.";
 const READ: &str = "files-server.read";
@@ -150,6 +150,20 @@ fn find_music(name: &str) -> Option<Handler> {
     })
 }
 
+fn find_search(name: &str) -> Option<Handler> {
+    Some(match name {
+        "Search" => search::search,
+        "ResolveHit" => search::resolve_hit,
+        "GetFileSearchMetadata" => search::get_file_search_metadata,
+        "ReplaceFileSearchMetadata" => search::replace_file_search_metadata,
+        "ListUserTags" => search::list_user_tags,
+        "GetSearchFilterOptions" => search::get_search_filter_options,
+        "SaveUserTag" => search::save_user_tag,
+        "DeleteUserTag" => search::delete_user_tag,
+        _ => return None,
+    })
+}
+
 fn find_server(name: &str) -> Option<Method> {
     let (permission, run): (&'static str, Handler) = match name {
         "BeginStorageCutover" => (STORAGE_ADMIN, gate::begin),
@@ -173,6 +187,7 @@ pub fn find(path: &str) -> Option<Method> {
         ("FilesServerApi", _) => return find_server(name),
         ("AlbumApi", _) => find_album(name)?,
         ("MusicApi", _) => find_music(name)?,
+        ("SearchApi", _) => find_search(name)?,
         ("DynamicFolderApi", _) => find_dynamic(name)?,
         ("DirectorySizeApi", "GetSubdirectorySizes") => cloud::get_subdirectory_sizes,
         _ => return None,
