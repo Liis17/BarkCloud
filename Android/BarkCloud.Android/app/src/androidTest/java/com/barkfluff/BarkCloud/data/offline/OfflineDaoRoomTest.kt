@@ -119,33 +119,35 @@ class OfflineDaoRoomTest {
 
         dao.setChecked("file", "stale", 7)
         assertEquals(1L, dao.root("file")?.checkedAtMillis)
-        dao.requireFileChecks()
+        dao.requireFileCheck("target-file")
         assertEquals(0L, dao.root("file")?.checkedAtMillis)
+        assertEquals(1L, dao.root("one")?.checkedAtMillis)
     }
 
     @Test
-    fun deletedFolderTakesItsSubtreeAndFilesEverywhere() = runBlocking {
-        fun directory(id: String, parentId: String) = OfflineDirectory("tree", id, parentId, id, "", "")
+    fun deletionRemovesOnlyWhatIsProven() = runBlocking {
         dao.insert(
             root("tree", kind = OfflineRootKind.DIRECTORY),
-            OfflineContent(
-                listOf(directory("sub", "target-tree"), directory("deep", "sub")),
-                listOf(
-                    file("tree", "top").copy(directoryId = "target-tree"),
-                    file("tree", "nested").copy(entryId = "entry", directoryId = "deep"),
-                ),
-            ),
+            content("tree", "a", "b").let { it.copy(files = it.files.map { file -> file.copy(entryId = "entry-${file.fileId}") }) },
         )
-        dao.insert(root("album"), content("album", "nested", "other"))
-        dao.insert(root("nested", kind = OfflineRootKind.FILE).copy(targetId = "nested"), content("nested", "nested"))
-        assertEquals(listOf("nested"), dao.fileIdsOfEntry("entry"))
+        dao.insert(root("sub", kind = OfflineRootKind.DIRECTORY), content("sub"))
+        dao.insert(root("album"), content("album", "a", "b"))
+        dao.insert(root("a", kind = OfflineRootKind.FILE).copy(targetId = "a"), content("a", "a"))
+        assertEquals(listOf("a"), dao.fileIdsOfEntry("entry-a"))
 
-        dao.removeDeletedDirectory("sub", "next")
+        dao.removeDeletedEntry("entry-a", "a", "entry")
+        assertEquals(listOf("b"), dao.files("tree").map { it.fileId })
+        assertEquals(setOf("album", "a"), dao.copies("a").map { it.rootId }.toSet())
+        assertEquals(listOf("a"), dao.roots("server", "a").filter { it.checkRequired }.map { it.id })
 
+        dao.removeDeletedFile("a", "file")
+        assertEquals(setOf("tree", "sub", "album"), dao.roots("server", "a").map { it.id }.toSet())
+        assertTrue(dao.copies("a").isEmpty())
+
+        dao.removeDeletedDirectory("target-sub", "directory")
         assertEquals(setOf("tree", "album"), dao.roots("server", "a").map { it.id }.toSet())
-        assertEquals(setOf("next"), dao.roots("server", "a").map { it.revision }.toSet())
-        assertTrue(dao.allDirectories().isEmpty())
-        assertEquals(listOf("top"), dao.files("tree").map { it.fileId })
-        assertEquals(listOf("other"), dao.files("album").map { it.fileId })
+        assertEquals(setOf("directory"), dao.roots("server", "a").map { it.revision }.toSet())
+        assertEquals(listOf("tree"), dao.roots("server", "a").filter { it.checkRequired }.map { it.id })
+        assertEquals(listOf("b"), dao.files("tree").map { it.fileId })
     }
 }

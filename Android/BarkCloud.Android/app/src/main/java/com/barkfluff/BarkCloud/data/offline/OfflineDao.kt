@@ -81,21 +81,23 @@ interface OfflineDao {
     @Query("UPDATE offline_roots SET checkedAtMillis = :checkedAtMillis WHERE id = :rootId AND revision = :revision")
     suspend fun setChecked(rootId: String, revision: String, checkedAtMillis: Long)
 
-    @Query("UPDATE offline_roots SET checkedAtMillis = 0 WHERE kind = 'FILE'")
-    suspend fun requireFileChecks()
+    /** Ноль — сверку нужно провести при первой возможности. */
+    @Query("UPDATE offline_roots SET checkedAtMillis = 0 WHERE kind = 'FILE' AND targetId = :fileId")
+    suspend fun requireFileCheck(fileId: String)
+
+    @Query("UPDATE offline_roots SET checkedAtMillis = 0 WHERE kind IN ('FILE', 'DIRECTORY')")
+    suspend fun requireChecks()
 
     /** Обходы, скачивания и сверки, начатые раньше, свой результат не запишут. */
     @Query("UPDATE offline_roots SET revision = :revision")
     suspend fun changeRevisions(revision: String)
 
-    @Query("SELECT * FROM offline_directories")
-    suspend fun allDirectories(): List<OfflineDirectory>
-
     @Query("SELECT DISTINCT fileId FROM offline_files WHERE entryId = :entryId")
     suspend fun fileIdsOfEntry(entryId: String): List<String>
 
-    @Query("SELECT DISTINCT fileId FROM offline_files WHERE directoryId = :directoryId")
-    suspend fun fileIdsInDirectory(directoryId: String): List<String>
+    /** Файл во всех сохранённых объектах, где он есть. */
+    @Query("SELECT * FROM offline_files WHERE fileId = :fileId")
+    suspend fun copies(fileId: String): List<OfflineFile>
 
     @Query("DELETE FROM offline_roots WHERE kind = :kind AND targetId = :targetId")
     suspend fun deleteTarget(kind: OfflineRootKind, targetId: String)
@@ -103,8 +105,8 @@ interface OfflineDao {
     @Query("DELETE FROM offline_files WHERE fileId = :fileId")
     suspend fun deleteFileEverywhere(fileId: String)
 
-    @Query("DELETE FROM offline_directories WHERE directoryId = :directoryId")
-    suspend fun deleteDirectoryEverywhere(directoryId: String)
+    @Query("DELETE FROM offline_files WHERE entryId = :entryId")
+    suspend fun deleteEntry(entryId: String)
 
     @Query("UPDATE offline_roots SET state = 'PAUSED' WHERE state = 'PENDING' AND serverKey = :serverKey AND accountId = :accountId")
     suspend fun pausePending(serverKey: String, accountId: String)
@@ -137,30 +139,28 @@ interface OfflineDao {
         insertFiles(content.files.mapIndexed { index, file -> file.copy(position = index) })
     }
 
-    /** Убирает удалённые из облака файлы отовсюду: отдельно сохранённые — вместе с записью, остальные — из состава. */
+    /** У файла не осталось живых записей: он уходит отовсюду, сохранённый отдельно — вместе с объектом. */
     @Transaction
-    suspend fun removeDeletedFiles(fileIds: Collection<String>, revision: String) {
+    suspend fun removeDeletedFile(fileId: String, revision: String) {
         changeRevisions(revision)
-        fileIds.forEach { fileId ->
-            deleteTarget(OfflineRootKind.FILE, fileId)
-            deleteFileEverywhere(fileId)
-        }
+        deleteTarget(OfflineRootKind.FILE, fileId)
+        deleteFileEverywhere(fileId)
     }
 
-    /** Убирает удалённую из облака папку со всеми известными вложенными и их файлами. */
+    /** Удалена одна запись. Есть ли у файла другие, покажет сверка. */
+    @Transaction
+    suspend fun removeDeletedEntry(entryId: String, fileId: String?, revision: String) {
+        changeRevisions(revision)
+        deleteEntry(entryId)
+        fileId?.let { requireFileCheck(it) }
+    }
+
+    /** Удалена папка. Что ещё ушло вместе с ней, сохранённый состав не доказывает: это покажет сверка. */
     @Transaction
     suspend fun removeDeletedDirectory(directoryId: String, revision: String) {
-        val children = allDirectories().groupBy({ it.parentId }, { it.directoryId })
-        val subtree = linkedSetOf(directoryId)
-        val queue = ArrayDeque(subtree)
-        while (queue.isNotEmpty()) children[queue.removeFirst()]?.forEach { if (subtree.add(it)) queue.addLast(it) }
-        removeDeletedFiles(subtree.flatMap { fileIdsInDirectory(it) }.distinct(), revision)
-        subtree.forEach { id ->
-            deleteTarget(OfflineRootKind.DIRECTORY, id)
-            deleteDirectoryEverywhere(id)
-        }
-        // Отдельно сохранённый файл мог лежать в папке, которой нет на устройстве: его сверит ближайшее обновление.
-        requireFileChecks()
+        changeRevisions(revision)
+        deleteTarget(OfflineRootKind.DIRECTORY, directoryId)
+        requireChecks()
     }
 
     /** Заменяет состав целиком; false, если сохранённый объект удалён или его ревизия сменилась. */

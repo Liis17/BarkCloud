@@ -54,10 +54,11 @@ data class OfflineRoot(
     val savedAtMillis: Long,
     /** Последнее обновление, при котором сохранён весь состав. */
     val syncedAtMillis: Long? = null,
-    /** Последняя сверка отдельного файла с облаком. */
+    /** Последняя сверка с облаком; ноль — нужна сверка после удаления в приложении. */
     val checkedAtMillis: Long = savedAtMillis,
 ) {
     val scope: CacheScope get() = CacheScope(serverKey, accountId)
+    val checkRequired: Boolean get() = checkedAtMillis == 0L
 }
 
 @Entity(

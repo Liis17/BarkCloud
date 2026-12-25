@@ -13,6 +13,7 @@ import com.barkfluff.BarkCloud.data.cloud.AlbumItemsPage
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectoryPage
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
+import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChange
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.cloud.MediaPreview
@@ -53,6 +54,12 @@ internal class OfflineHarness(
 
     suspend fun sync(manualOnly: Boolean = false, lastAttempt: Boolean = false, onDownload: suspend () -> Unit = {}) =
         synchronizer.sync(manualOnly, lastAttempt, onDownload)
+
+    /** Как в приложении: сначала доказанное удаление, затем сверка остального. */
+    suspend fun cloudDeleted(change: CloudLibraryChange) {
+        library.cloudDeleted(change)
+        synchronizer.checkDeleted()
+    }
 
     fun roots() = dao.state.value.roots
     fun root(targetId: String) = roots().single { it.targetId == targetId }
@@ -258,25 +265,27 @@ internal class FakeOfflineDao(val files: MemoryFileIndex = MemoryFileIndex()) : 
         change({ it.id == rootId && it.revision == revision }) { it.copy(checkedAtMillis = checkedAtMillis) }
     }
 
-    override suspend fun requireFileChecks() {
-        change({ it.kind == OfflineRootKind.FILE }) { it.copy(checkedAtMillis = 0) }
+    override suspend fun requireFileCheck(fileId: String) {
+        change({ it.kind == OfflineRootKind.FILE && it.targetId == fileId }) { it.copy(checkedAtMillis = 0) }
+    }
+
+    override suspend fun requireChecks() {
+        change({ it.kind != OfflineRootKind.ALBUM }) { it.copy(checkedAtMillis = 0) }
     }
 
     override suspend fun changeRevisions(revision: String) {
         change({ true }) { it.copy(revision = revision) }
     }
 
-    override suspend fun allDirectories() = state.value.directories
     override suspend fun fileIdsOfEntry(entryId: String) =
         state.value.files.filter { it.entryId == entryId }.map { it.fileId }.distinct()
-    override suspend fun fileIdsInDirectory(directoryId: String) =
-        state.value.files.filter { it.directoryId == directoryId }.map { it.fileId }.distinct()
+    override suspend fun copies(fileId: String) = state.value.files.filter { it.fileId == fileId }
     override suspend fun deleteTarget(kind: OfflineRootKind, targetId: String) =
         deleteRoots { it.kind == kind && it.targetId == targetId }
     override suspend fun deleteFileEverywhere(fileId: String) =
         state.update { s -> s.copy(files = s.files.filterNot { it.fileId == fileId }) }
-    override suspend fun deleteDirectoryEverywhere(directoryId: String) =
-        state.update { s -> s.copy(directories = s.directories.filterNot { it.directoryId == directoryId }) }
+    override suspend fun deleteEntry(entryId: String) =
+        state.update { s -> s.copy(files = s.files.filterNot { it.entryId == entryId }) }
 
     override suspend fun pausePending(serverKey: String, accountId: String) {
         change({ it.of(serverKey, accountId) && it.state == OfflineRootState.PENDING }) { it.copy(state = OfflineRootState.PAUSED) }

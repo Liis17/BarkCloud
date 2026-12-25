@@ -36,7 +36,7 @@ class OfflineSynchronizer(
     suspend fun sync(manualOnly: Boolean, lastAttempt: Boolean, onDownload: suspend () -> Unit): Boolean {
         val scope = currentScope() ?: return false
         val handledRevisions = HashMap<String, String?>()
-        var retry = false
+        var retry = !checkDeleted() && !lastAttempt
         var queue = library.roots(scope).filter { !manualOnly || it.manual }
         while (queue.isNotEmpty()) {
             if (!checkFiles(queue) && !lastAttempt) retry = true
@@ -235,6 +235,37 @@ class OfflineSynchronizer(
         if (directoryId == root.targetId) throw error
         // Вложенную папку удалили во время обхода: обход неполный, сама сохранённая папка на месте.
         throw IOException("Папка изменилась во время обхода", error)
+    }
+
+    /**
+     * Сверяет то, что могло уйти вместе с удалённым в приложении; false, если на что-то сервер не ответил:
+     * оно остаётся до следующего обновления. Только метаданные: ничего не качает и не возобновляет.
+     */
+    suspend fun checkDeleted(): Boolean {
+        val scope = currentScope() ?: return true
+        var complete = true
+        library.uncheckedFiles(scope).forEach { fileId ->
+            val copies = library.copies(fileId)
+            val holders = copies.mapNotNull { library.root(it.rootId) }.distinct()
+            val live = if (copies.isEmpty()) false else orNull { remote.hasLiveEntry(fileId, copies.first().kind) }
+            if (live == null || !library.fileChecked(fileId, holders, live)) complete = false
+        }
+        library.roots(scope).filter { it.kind == OfflineRootKind.DIRECTORY && it.checkRequired }.forEach { root ->
+            val exists = orNull {
+                try {
+                    remote.directoryPage(root.targetId, null, "")
+                    true
+                } catch (_: OfflineSourceMissingException) {
+                    false
+                }
+            }
+            when (exists) {
+                true -> library.markChecked(root)
+                false -> library.removeMissing(root)
+                null -> complete = false
+            }
+        }
+        return complete
     }
 
     /** Сверяет отдельно сохранённые файлы с облаком; false, если сверка не удалась и её стоит повторить. */

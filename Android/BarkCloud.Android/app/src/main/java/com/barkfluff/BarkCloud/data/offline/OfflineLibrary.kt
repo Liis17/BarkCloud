@@ -52,6 +52,10 @@ class OfflineLibrary(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val commitMutex = Mutex()
+
+    /** Файлы, у которых удалили запись, а есть ли другие — ещё не известно. Меняется под [commitMutex]. */
+    private val uncheckedFileIds = mutableSetOf<String>()
+
     private val scopeVersion = MutableStateFlow(0L)
     private val scopes = scopeVersion.map { currentScope() }.distinctUntilChanged()
 
@@ -166,16 +170,45 @@ class OfflineLibrary(
         remove(roots(scope).filter { it.kind == kind && it.targetId in ids }.map { it.id })
     }
 
-    /** Сервер подтвердил удаление в этом приложении: удалённое исчезает с устройства сразу, без обращений к сети. */
+    /**
+     * Сервер подтвердил удаление в этом приложении: удалённое исчезает с устройства сразу. Остальное, что могло уйти
+     * вместе с ним, сверяет [OfflineSynchronizer.checkDeleted].
+     */
     internal suspend fun cloudDeleted(change: CloudLibraryChange) = commit {
         when (change) {
             CloudLibraryChange.Changed -> return@commit
-            is CloudLibraryChange.FileDeleted -> dao.removeDeletedFiles(listOf(change.fileId), newId())
-            is CloudLibraryChange.EntryDeleted ->
-                dao.removeDeletedFiles(change.fileId?.let(::listOf) ?: dao.fileIdsOfEntry(change.entryId), newId())
+            is CloudLibraryChange.FileDeleted -> dao.removeDeletedFile(change.fileId, newId())
+            is CloudLibraryChange.EntryDeleted -> {
+                val fileId = change.fileId ?: dao.fileIdsOfEntry(change.entryId).firstOrNull()
+                dao.removeDeletedEntry(change.entryId, fileId, newId())
+                fileId?.let(uncheckedFileIds::add)
+            }
             is CloudLibraryChange.DirectoryDeleted -> dao.removeDeletedDirectory(change.directoryId, newId())
         }
         collectGarbageLocked()
+    }
+
+    /** Файлы, которые нужно сверить после удаления в приложении. */
+    internal suspend fun uncheckedFiles(scope: CacheScope): Set<String> = commit {
+        uncheckedFileIds + roots(scope).filter { it.kind == OfflineRootKind.FILE && it.checkRequired }.map { it.targetId }
+    }
+
+    internal suspend fun copies(fileId: String): List<OfflineFile> = dao.copies(fileId)
+
+    /**
+     * Записывает ответ сервера о файле из [holders]; false, если за время запроса их изменил пользователь
+     * или новое удаление: ответ мог устареть.
+     */
+    internal suspend fun fileChecked(fileId: String, holders: List<OfflineRoot>, live: Boolean): Boolean = commit {
+        if (!holders.all { isCurrent(it) }) return@commit false
+        uncheckedFileIds -= fileId
+        if (live) {
+            holders.filter { it.kind == OfflineRootKind.FILE }.forEach { dao.setChecked(it.id, it.revision, nowMillis()) }
+        } else if (holders.isNotEmpty()) {
+            dao.removeDeletedFile(fileId, newId())
+            collectGarbageLocked()
+        }
+        true
     }
 
     /** Выход из аккаунта: удаляет всё. Начатая работа не найдёт своей записи и ничего не запишет. */
@@ -194,10 +227,10 @@ class OfflineLibrary(
         }
     }
 
-    /** null — ничего не сохранено. Остановленное пользователем само работу не запускает. */
+    /** null — ничего не сохранено. Остановленное пользователем запускает работу только ради сверки. */
     internal suspend fun dueWork(): OfflineDueWork? {
         val roots = roots(currentScope() ?: return null).ifEmpty { return null }
-        val refreshable = roots.filter { it.state != OfflineRootState.STOPPED }
+        val refreshable = roots.filter { it.state != OfflineRootState.STOPPED || it.checkRequired }
         val now = nowMillis()
         return OfflineDueWork(
             manual = roots.any { it.manual },

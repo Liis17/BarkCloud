@@ -12,8 +12,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
-/** Удалённое в этом приложении исчезает с устройства сразу, без обращений к серверу. */
+/** Удаление в этом приложении: доказанное ответом сервера исчезает сразу, остальное — после сверки с ним. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class OfflineCloudDeletionTest {
     private fun page(vararg files: String, subdirs: List<String> = emptyList()) = listOf(FakeRemote.Page(files.toList(), subdirs))
@@ -36,75 +37,148 @@ class OfflineCloudDeletionTest {
 
     @Test
     fun `deleted file leaves every place at once`() = runTest {
-        for (change in listOf(
-            CloudLibraryChange.FileDeleted("b"),
-            CloudLibraryChange.EntryDeleted("entry-b", "b"),
-            CloudLibraryChange.EntryDeleted("entry-b", null),
-        )) {
+        val h = harness()
+        h.saved()
+
+        h.cloudDeleted(CloudLibraryChange.FileDeleted("b"))
+
+        assertEquals(setOf("root", "deep", "album", "x"), h.targets())
+        assertEquals(setOf("a", "c"), h.content("root"))
+        assertEquals(setOf("a", "x"), h.content("album"))
+        assertEquals(setOf("a", "c", "x"), h.savedFileIds())
+        assertTrue(h.remote.calls.isEmpty())
+    }
+
+    @Test
+    fun `file leaves every place with its last live entry`() = runTest {
+        for (fileId in listOf("b", null)) {
             val h = harness()
             h.saved()
 
-            h.library.cloudDeleted(change)
+            h.cloudDeleted(CloudLibraryChange.EntryDeleted("entry-b", fileId))
 
             assertEquals(setOf("root", "deep", "album", "x"), h.targets())
             assertEquals(setOf("a", "c"), h.content("root"))
             assertEquals(setOf("a", "x"), h.content("album"))
             assertEquals(setOf("a", "c", "x"), h.savedFileIds())
-            assertTrue(h.remote.calls.isEmpty())
+            assertEquals(listOf("live:b"), h.remote.calls)
         }
     }
 
     @Test
-    fun `deleted folder goes with its subtree`() = runTest {
+    fun `file with another live entry loses only the deleted one`() = runTest {
         val h = harness()
         h.saved()
+        h.remote.live += "b"
 
-        h.library.cloudDeleted(CloudLibraryChange.DirectoryDeleted("sub"))
+        h.cloudDeleted(CloudLibraryChange.EntryDeleted("entry-b", "b"))
 
-        assertEquals(setOf("root", "album", "x"), h.targets())
-        assertEquals(setOf("a"), h.content("root"))
-        assertEquals(setOf("a", "x"), h.content("album"))
-        assertTrue(h.dao.state.value.directories.isEmpty())
-        assertEquals(setOf("a", "x"), h.savedFileIds())
+        assertEquals(setOf("root", "deep", "album", "b", "x"), h.targets())
+        assertEquals(setOf("a", "c"), h.content("root"))
+        assertEquals(setOf("a", "b", "x"), h.content("album"))
+        assertEquals(setOf("a", "b", "c", "x"), h.savedFileIds())
     }
 
     @Test
-    fun `saved folder itself is removed and unrelated data stays`() = runTest {
+    fun `live entry in a stopped folder stays without downloads`() = runTest {
+        val h = harness()
+        h.remote.directories["p"] = page("f")
+        h.library.saveDirectories(listOf("p" to "p"))
+        h.sync()
+        h.library.refresh(listOf(h.root("p").id))
+        h.library.interrupted(ACCOUNT_A, byUser = true)
+        h.remote.live += "f"
+        val loaded = h.loader.loaded.size
+
+        h.cloudDeleted(CloudLibraryChange.EntryDeleted("entry-other", "f"))
+        h.sync()
+
+        assertEquals(setOf("f"), h.content("p"))
+        assertEquals(setOf("f"), h.savedFileIds())
+        assertEquals(OfflineRootState.STOPPED, h.root("p").state)
+        assertEquals(loaded, h.loader.loaded.size)
+    }
+
+    @Test
+    fun `saved folder is removed at once and its contents after the pass of the parent`() = runTest {
         val h = harness()
         h.saved()
+        h.remote.live += listOf("b", "x")
+        h.remote.directories["sub"] = page("b")
+        h.remote.directories.remove("deep")
 
-        h.library.cloudDeleted(CloudLibraryChange.DirectoryDeleted("deep"))
+        h.cloudDeleted(CloudLibraryChange.DirectoryDeleted("deep"))
 
         assertEquals(setOf("root", "album", "b", "x"), h.targets())
+        assertEquals(setOf("a", "b", "c"), h.content("root"))
+        h.sync()
         assertEquals(setOf("a", "b"), h.content("root"))
         assertEquals(setOf("a", "b", "x"), h.savedFileIds())
     }
 
     @Test
-    fun `file saved separately is checked after its unknown folder was deleted`() = runTest {
+    fun `file and subfolder moved out of the deleted folder stay`() = runTest {
         val h = harness()
-        h.library.saveFile(asset("lonely"))
+        h.remote.directories["p"] = page("f", subdirs = listOf("moved", "nested"))
+        h.remote.directories["moved"] = page("m")
+        h.remote.directories["nested"] = page("n")
+        h.library.saveDirectories(listOf("p" to "p", "moved" to "moved", "nested" to "nested"))
+        h.library.saveFile(asset("f"))
+        h.library.saveFile(asset("n"))
         h.sync()
-        h.remote.trash = listOf(listOf(trashed("lonely", h.now)))
+        // f и moved перенесли, затем удалили p вместе с оставшейся nested.
+        h.remote.live += "f"
+        h.remote.directories.remove("p")
+        h.remote.directories.remove("nested")
 
-        h.library.cloudDeleted(CloudLibraryChange.DirectoryDeleted("elsewhere"))
-        assertEquals(setOf("lonely"), h.savedFileIds())
+        h.cloudDeleted(CloudLibraryChange.DirectoryDeleted("p"))
+
+        assertEquals(setOf("moved", "f"), h.targets())
+        assertEquals(setOf("f", "m"), h.savedFileIds())
         h.sync()
-
-        assertTrue(h.savedFileIds().isEmpty())
+        assertEquals(setOf("moved", "f"), h.targets())
+        assertEquals(setOf("f", "m"), h.savedFileIds())
     }
 
     @Test
-    fun `file with another live entry returns with the next update`() = runTest {
+    fun `failed check deletes nothing and is repeated by any next update`() = runTest {
+        for (stopped in listOf(false, true)) {
+            val h = harness()
+            h.remote.directories["sub"] = page("s")
+            h.library.saveDirectories(listOf("sub" to "sub"))
+            h.library.saveFile(asset("f"))
+            h.sync()
+            if (stopped) {
+                h.library.refresh(h.roots().map { it.id })
+                h.library.interrupted(ACCOUNT_A, byUser = true)
+            }
+            h.remote.directories.remove("sub")
+            h.remote.beforeCall = { throw IOException("нет сети") }
+
+            h.cloudDeleted(CloudLibraryChange.DirectoryDeleted("p"))
+
+            assertEquals(setOf("sub", "f"), h.targets())
+            assertEquals(setOf("s", "f"), h.savedFileIds())
+            assertEquals(true, h.library.dueWork()?.refreshable)
+
+            h.remote.beforeCall = {}
+            assertFalse(h.sync(manualOnly = true))
+            assertTrue(h.roots().isEmpty())
+            assertTrue(h.savedFileIds().isEmpty())
+        }
+    }
+
+    @Test
+    fun `late answer does not remove a file saved again`() = runTest {
         val h = harness()
-        h.saved()
-
-        h.library.cloudDeleted(CloudLibraryChange.EntryDeleted("entry-elsewhere", "a"))
-        assertFalse("a" in h.savedFileIds())
+        h.library.saveFile(asset("f"))
         h.sync()
+        h.remote.beforeCall = { if (it == "live:f") h.library.saveFile(asset("f")) }
 
-        assertTrue("a" in h.content("root"))
-        assertTrue("a" in h.savedFileIds())
+        h.cloudDeleted(CloudLibraryChange.EntryDeleted("entry-f", "f"))
+
+        assertEquals(setOf("f"), h.targets())
+        assertEquals(setOf("f"), h.savedFileIds())
     }
 
     @Test
@@ -155,7 +229,7 @@ class OfflineCloudDeletionTest {
     }
 
     @Test
-    fun `check started before the deletion does not postpone the next one`() = runTest {
+    fun `check started before the deletion does not replace the next one`() = runTest {
         val h = harness()
         h.library.saveFile(asset("a"))
         h.sync()
