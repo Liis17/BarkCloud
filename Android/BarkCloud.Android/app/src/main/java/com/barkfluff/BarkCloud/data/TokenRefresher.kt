@@ -3,6 +3,7 @@ package com.barkfluff.BarkCloud.data
 import com.barkfluff.BarkCloud.grpc.errorCode
 import com.barkfluff.BarkCloud.grpc.grpcFailureOrNull
 import io.grpc.Status
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -11,10 +12,11 @@ import kotlinx.coroutines.async
 
 class TokenRefresher(
     private val session: GlobalParam,
+    // Отдельное представление IO: ожидающие refresh вызовы блокируют потоки и не должны занять его поток.
+    refreshDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     private val refreshCall: suspend (String) -> RefreshedAccessToken,
 ) {
-    // Отдельное представление IO: ожидающие refresh вызовы блокируют потоки и не должны занять его поток.
-    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val refreshScope = CoroutineScope(SupervisorJob() + refreshDispatcher)
     private val refreshLock = Any()
     private var refreshJob: Deferred<String?>? = null
     @Volatile private var lastRefreshAtMillis = 0L
