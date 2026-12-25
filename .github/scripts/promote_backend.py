@@ -147,8 +147,8 @@ def promote(service, registry, user, password):
     source = outputs['source_image']
     source_repository, source_digest = source[len(REGISTRY) + 1:].split('@')
     tags = outputs['tags'].split(',')
-    target_repository = tags[0][len(REGISTRY) + 1:].rsplit(':', 1)[0]
-    if registry.digest(target_repository, 'latest') == source_digest:
+    targets = [tag[len(REGISTRY) + 1:-len(':latest')] for tag in tags if tag.endswith(':latest')]
+    if targets and all(registry.digest(repo, 'latest') == source_digest for repo in targets):
         return 'unchanged', outputs['version']
     revision = registry.labels(source_repository, source_digest).get(REVISION_LABEL, '')
     check_revision(revision, service['sources'])

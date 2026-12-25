@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '.github/scripts'))
@@ -27,7 +28,7 @@ class CiPlanTests(unittest.TestCase):
                     self.assertTrue((ROOT / service['node_dir'] / 'package-lock.json').is_file())
         self.assertEqual(len({s['image'] for s in SERVICES}), len(SERVICES))
         # Every backend service with a Dockerfile is published.
-        dockerized = sorted(p.parent.name.split('.', 1)[1].lower() for p in (ROOT / 'Backend').glob('*/Dockerfile'))
+        dockerized = sorted(p.parent.name.split('.', 1)[1].lower().replace('.', '-') for p in (ROOT / 'Backend').glob('*/Dockerfile'))
         self.assertEqual(sorted(s['name'] for s in SERVICES), dockerized)
 
     def test_service_change_builds_only_that_service(self):
@@ -36,11 +37,17 @@ class CiPlanTests(unittest.TestCase):
         self.assertEqual(built(['Backend/BarkCloud.Web/ClientApp/src/App.tsx']), ['web'])
         self.assertEqual(built(['FolderIcons/folder.svg']), ['web'])
 
+    def test_rattle_inputs(self):
+        self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/tools.sh']), ['files-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Configuration.Rattle/src/main.rt']), ['configuration-rattle'])
+        self.assertEqual(built(['.github/rattle/build.sh']), ['configuration-rattle', 'files-rattle'])
+
     def test_shared_inputs_rebuild_only_images_that_build_from_them(self):
         everything = sorted(s['name'] for s in SERVICES)
-        grpc_services = [name for name in everything if name != 'transcoder']
+        dotnet = sorted(s['name'] for s in SERVICES if not s.get('rattle'))
+        grpc_services = [name for name in dotnet if name != 'transcoder']
         self.assertEqual(built(['Backend/BarkCloud.GrpcServer/Interceptor.cs']), grpc_services)
-        self.assertEqual(built(['Directory.Build.props']), everything)
+        self.assertEqual(built(['Directory.Build.props']), dotnet)
         self.assertEqual(built(['Backend/rebuild.trigger']), everything)
         self.assertEqual(built(['.github/actions/docker-version/compute-version.sh']), everything)
         self.assertNotIn('transcoder', built(['Shared/BarkCloud.Shared.Queue/Event.cs']))
@@ -63,6 +70,20 @@ class CiPlanTests(unittest.TestCase):
 
 
 class PromotionGuardTests(unittest.TestCase):
+    def test_missing_master_alias_is_repaired_from_checked_digest(self):
+        service = next(s for s in SERVICES if s['name'] == 'files-rattle')
+        registry = Mock()
+        registry.digest.side_effect = ['sha256:abc', None]
+        registry.labels.return_value = {promote_backend.REVISION_LABEL: self.built}
+        source = 'docker.barkfluff.com/barkcloud-files-dev-rattle@sha256:abc'
+        tags = ['docker.barkfluff.com/barkcloud-files-rattle:latest',
+                'docker.barkfluff.com/barkcloud-files-master-rattle:latest']
+        outputs = dict(source_image=source, tags=','.join(tags), version='1.0.2')
+        with patch.object(promote_backend, 'compute_version', return_value=outputs), \
+                patch.object(promote_backend, 'copy_image') as copy:
+            self.assertEqual(promote_backend.promote(service, registry, '', ''), ('promoted', '1.0.2'))
+            copy.assert_called_once_with(source, tags)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

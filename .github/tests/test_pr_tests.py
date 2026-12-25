@@ -19,6 +19,10 @@ class PrTestSelectionTests(unittest.TestCase):
         selected = select_suites(paths)
         self.assertEqual({name for name, enabled in selected.items() if enabled}, set(expected))
 
+    def test_rattle_builds_in_script_suite(self):
+        for service in ('Configuration', 'Files'):
+            self.assert_suites([f'Backend/BarkCloud.{service}.Rattle/src/main.rt'], ['scripts'])
+
     def test_platform_sources_select_their_own_suite(self):
         for path, suites in [
             ('Android/BarkCloud.Android/app/src/main/res/drawable/ic.xml', ['android']),

@@ -1,6 +1,6 @@
 # Files на Rattle
 
-Отдельная экспериментальная реализация для Linux x86-64. Сервис написан на Rattle без вставок Rust. Контракты заданы в [files_api.proto](../../Shared/BarkCloud.Proto/files_api.proto) и [directory_sizes_api.proto](../../Shared/BarkCloud.Proto/directory_sizes_api.proto). Основной стек продолжает запускать .NET.
+Отдельная экспериментальная реализация для Linux x86-64. Сервис написан на Rattle без вставок Rust. Контракты заданы в [files_api.proto](../../Shared/BarkCloud.Proto/files_api.proto) и [directory_sizes_api.proto](../../Shared/BarkCloud.Proto/directory_sizes_api.proto). Основной стек продолжает запускать .NET. См. [переключение образов](../../Obsidian/BarkCloudVault/Platform/CI.md#образы-rattle). В Docker процесс tools.sh уже запускается вместе с сервисом.
 
 ## Сборка и запуск
 

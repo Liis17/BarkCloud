@@ -70,13 +70,13 @@ if '-D' in args:
             "body": "", "status": status, "exit": exit_code, "digest": digest,
         }
 
-    def run_version(self, branch, ref_type="branch"):
+    def run_version(self, branch, ref_type="branch", image=IMAGE):
         self.output.write_text("")
         self.requests.write_text("")
         env = dict(
             os.environ,
             PATH=f"{self.directory}{os.pathsep}{os.environ['PATH']}",
-            IMAGE=IMAGE,
+            IMAGE=image,
             REG_USER="test",
             REG_PASS="test",
             GITHUB_REF_NAME=branch,
@@ -90,6 +90,20 @@ if '-D' in args:
         )
         outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
         return result, outputs
+
+    def test_rattle_channels_share_only_rattle_digest(self):
+        repo = IMAGE + '-dev-rattle'
+        digest = 'sha256:' + 'a' * 64
+        self.respond(repo, {'name': repo, 'tags': ['1.0.2', 'latest']})
+        for tag in ('latest', '1.0.2'):
+            self.respond_manifest(repo, tag, digest)
+        for branch, names, version in [('dev', [repo], '1.0.3'),
+                                       ('master', [IMAGE + '-rattle', IMAGE + '-master-rattle'], '1.0.2')]:
+            result, outputs = self.run_version(branch, image=IMAGE + '-rattle')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(outputs['tags'].split(','),
+                             [f'docker.barkfluff.com/{name}:{tag}' for name in names for tag in (version, 'latest')])
+        self.assertEqual(outputs['source_image'], f'docker.barkfluff.com/{repo}@{digest}')
 
     def assert_version(self, branch, source_repository, target_repository, version):
         result, outputs = self.run_version(branch)
