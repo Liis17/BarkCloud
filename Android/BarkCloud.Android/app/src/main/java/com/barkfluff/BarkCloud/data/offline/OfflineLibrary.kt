@@ -74,7 +74,7 @@ class OfflineLibrary(
 
     private val _progress = MutableStateFlow<Map<String, OfflineProgress>>(emptyMap())
 
-    /** Корни, которые обновляются прямо сейчас. */
+    /** Сохранённые объекты, которые обновляются прямо сейчас. */
     val progress: StateFlow<Map<String, OfflineProgress>> = _progress.asStateFlow()
 
     private val _cancelRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -178,7 +178,7 @@ class OfflineLibrary(
         collectGarbageLocked()
     }
 
-    /** Выход из аккаунта: удаляет всё. Начатая работа не найдёт свой корень и ничего не запишет. */
+    /** Выход из аккаунта: удаляет всё. Начатая работа не найдёт своей записи и ничего не запишет. */
     suspend fun clear() = commit {
         dao.deleteAllRoots()
         files.clearAll()
@@ -208,7 +208,7 @@ class OfflineLibrary(
         )
     }
 
-    /** Убирает файлы, которые не нужны ни одному корню. */
+    /** Убирает файлы, которые не нужны ни одному сохранённому объекту. */
     internal suspend fun collectGarbage() = commit { collectGarbageLocked() }
 
     internal suspend fun roots(scope: CacheScope): List<OfflineRoot> = dao.roots(scope.serverKey, scope.accountId)
@@ -220,7 +220,7 @@ class OfflineLibrary(
     internal suspend fun isCurrent(root: OfflineRoot): Boolean =
         currentScope() == root.scope && dao.root(root.id)?.revision == root.revision
 
-    /** Публикует состав; false, если с начала обхода сменились корень, его ревизия, сервер или аккаунт. */
+    /** Публикует состав; false, если с начала обхода сменились сам объект, его ревизия, сервер или аккаунт. */
     internal suspend fun publish(root: OfflineRoot, content: OfflineContent): Boolean = commit {
         if (currentScope() != root.scope || !dao.publish(root.id, root.revision, content)) return@commit false
         collectGarbageLocked()

@@ -67,13 +67,13 @@ class OfflineSynchronizer(
                     when (runPass(root, lastAttempt, onDownload)) {
                         PassResult.DONE -> return false
                         PassResult.RETRY -> return true
-                        // Корень запросили заново, удалили или сменился аккаунт: решает перечитанная запись.
+                        // Объект запросили заново, удалили или сменился аккаунт: решает перечитанная запись.
                         PassResult.STALE -> library.collectGarbage()
                     }
                 }
             } finally {
                 library.setProgress(rootId, null)
-                // Корень могли удалить, пока скачивался его файл: такой файл уже никому не нужен.
+                // Объект могли удалить, пока скачивался его файл: такой файл уже никому не нужен.
                 withContext(NonCancellable) { if (library.root(rootId) == null) library.collectGarbage() }
             }
         }
@@ -161,7 +161,7 @@ class OfflineSynchronizer(
     }
 
     /**
-     * Состав корня. Если чего-то из сохранённого не хватает, сразу идёт второй обход: файл могли переименовать
+     * Состав альбома или папки. Если чего-то из сохранённого не хватает, сразу идёт второй обход: файл могли переименовать
      * или переместить между страницами. Остаётся всё, что нашёл хотя бы один из двух.
      */
     private suspend fun collect(root: OfflineRoot): OfflineContent {
@@ -233,7 +233,7 @@ class OfflineSynchronizer(
         remote.directoryPage(directoryId, cursorName, cursorEntryId)
     } catch (error: OfflineSourceMissingException) {
         if (directoryId == root.targetId) throw error
-        // Вложенную папку удалили во время обхода: обход неполный, сам корень на месте.
+        // Вложенную папку удалили во время обхода: обход неполный, сама сохранённая папка на месте.
         throw IOException("Папка изменилась во время обхода", error)
     }
 

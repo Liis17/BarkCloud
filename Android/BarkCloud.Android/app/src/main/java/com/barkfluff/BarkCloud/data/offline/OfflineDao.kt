@@ -163,7 +163,7 @@ interface OfflineDao {
         requireFileChecks()
     }
 
-    /** Заменяет состав целиком; false, если корень удалён или его запросили заново. */
+    /** Заменяет состав целиком; false, если сохранённый объект удалён или его ревизия сменилась. */
     @Transaction
     suspend fun publish(rootId: String, revision: String, content: OfflineContent): Boolean {
         if (root(rootId)?.revision != revision) return false

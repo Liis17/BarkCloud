@@ -33,7 +33,7 @@ data class OfflineRootItem(
     val savedFiles: Int,
     val totalFiles: Int,
     val savedBytes: Long,
-    /** Не null, пока корень обновляется. */
+    /** Не null, пока объект обновляется. */
     val progress: OfflineProgress?,
 ) {
     @get:StringRes
@@ -82,7 +82,7 @@ class OfflineViewModel(private val library: OfflineLibrary) : ViewModel() {
         viewModelScope.launch { library.remove(state.value.items.map { it.root.id }) }
     }
 
-    /** Файл отдельно сохранённого корня. */
+    /** Сам файл, если он сохранён отдельно. */
     suspend fun file(rootId: String): CloudFileEntry? = library.observeFiles(rootId).first().firstOrNull()?.toCloudEntry()
 
     companion object {
@@ -113,7 +113,7 @@ class OfflineContentViewModel(private val library: OfflineLibrary) : ViewModel()
     val state: StateFlow<OfflineContentUiState> = target.filterNotNull().flatMapLatest(::content)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), OfflineContentUiState())
 
-    /** Пустой [directoryId] — сам корень. */
+    /** Пустой [directoryId] — сама сохранённая папка. */
     fun start(rootId: String, directoryId: String) {
         target.value = Target(rootId, directoryId)
     }

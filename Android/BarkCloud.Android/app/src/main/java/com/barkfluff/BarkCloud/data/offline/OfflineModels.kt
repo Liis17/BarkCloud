@@ -89,7 +89,7 @@ data class OfflineDirectory(
     }
 }
 
-/** Файл в составе корня. У альбома и отдельного файла [entryId] равен [fileId], а [directoryId] пуст. */
+/** Файл в составе сохранённого объекта. У альбома и отдельного файла [entryId] равен [fileId], а [directoryId] пуст. */
 @Entity(
     tableName = "offline_files",
     primaryKeys = ["rootId", "entryId"],
@@ -161,11 +161,11 @@ data class OfflineFile(
     }
 }
 
-/** Состав корня после полного обхода. */
+/** Состав альбома или папки после полного обхода. */
 data class OfflineContent(val directories: List<OfflineDirectory>, val files: List<OfflineFile>)
 
-/** Файл, который нужен хотя бы одному корню. */
+/** Файл, который нужен хотя бы одному сохранённому объекту. */
 data class OfflineFileReference(val serverKey: String, val accountId: String, val fileId: String)
 
-/** Сколько места и файлов корня уже на устройстве. */
+/** Сколько места и файлов сохранённого объекта уже на устройстве. */
 data class OfflineRootUsage(val rootId: String, val totalFiles: Int, val savedFiles: Int, val savedBytes: Long)
