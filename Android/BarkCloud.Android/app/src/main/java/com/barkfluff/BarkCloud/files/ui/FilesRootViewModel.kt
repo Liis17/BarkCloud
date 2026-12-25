@@ -35,6 +35,7 @@ data class FilesRootUiState(
     val smartFolders: List<DynamicFolderCard> = emptyList(),
     val isLoadingSmartFolders: Boolean = false,
     val smartFoldersErrorRes: Int? = null,
+    val smartFoldersSavedAtMillis: Long? = null,
     val snackbar: String? = null,
 )
 
@@ -68,7 +69,7 @@ class FilesRootViewModel(
         smartFoldersJob = viewModelScope.launch {
             try {
                 val page = dynamicFolderRepository.listFolders()
-                _state.update { it.copy(isLoadingSmartFolders = false, smartFolders = page.folders, smartFoldersErrorRes = null) }
+                _state.update { it.copy(isLoadingSmartFolders = false, smartFolders = page.folders, smartFoldersErrorRes = null, smartFoldersSavedAtMillis = page.savedAtMillis) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.files.ui
 
 import android.os.storage.StorageManager
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import android.os.storage.StorageVolume
 import android.content.ActivityNotFoundException
@@ -188,6 +189,9 @@ fun FilesRootScreen(
                             Text(stringResource(R.string.smart_folder_new), modifier = Modifier.padding(start = 6.dp))
                         }
                     }
+                }
+                state.smartFoldersSavedAtMillis?.let { savedAt ->
+                    item(key = "smart-folders-saved-at") { SavedAtLabel(savedAt) }
                 }
                 state.smartFoldersErrorRes?.let { errorRes ->
                     item(key = "smart-folders-error") {

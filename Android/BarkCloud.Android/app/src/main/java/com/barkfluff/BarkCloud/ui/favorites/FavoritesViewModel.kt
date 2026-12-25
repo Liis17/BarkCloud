@@ -12,6 +12,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
@@ -29,6 +30,8 @@ data class FavoritesUiState(
     val items: List<MediaAsset> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val isRefreshing: Boolean = false,
     val listErrorRes: Int? = null,
@@ -77,6 +80,7 @@ class FavoritesViewModel(
                         items = page.items.map { f -> f.asset },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = page.savedAtMillis,
                         listErrorRes = null,
                     )
                 }
@@ -87,7 +91,8 @@ class FavoritesViewModel(
                 if (denied) { cursorFavoritedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }
@@ -112,6 +117,7 @@ class FavoritesViewModel(
                         items = it.items + page.items.map { f -> f.asset },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                         appendFailed = false,
                         listErrorRes = null,
                     )
@@ -123,7 +129,8 @@ class FavoritesViewModel(
                 if (denied) { cursorFavoritedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoadingMore = false, appendFailed = !denied, listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }

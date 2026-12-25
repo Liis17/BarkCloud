@@ -2,6 +2,7 @@ package com.barkfluff.BarkCloud.data
 
 import android.content.Context
 import coil3.SingletonImageLoader
+import com.barkfluff.BarkCloud.data.cache.CloudListingCache
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
@@ -24,6 +25,7 @@ class SessionManager(
     private val globalParam: GlobalParam,
     private val grpcManager: GrpcManager,
     private val fileCache: FileCacheService,
+    private val cloudListings: CloudListingCache,
     private val uploadQueue: UploadQueueStore,
     private val vaultStore: VaultStore,
     private val searchHistoryStore: SearchHistoryStore,
@@ -46,6 +48,7 @@ class SessionManager(
                     grpcManager.shutdown()
                     vaultStore.removeAll()
                     fileCache.clearAll()
+                    cloudListings.clear()
                     uploadQueue.clear()
                     BarkCloudDatabase.get(appContext).mediaCloudStateDao().deleteAll()
                 },

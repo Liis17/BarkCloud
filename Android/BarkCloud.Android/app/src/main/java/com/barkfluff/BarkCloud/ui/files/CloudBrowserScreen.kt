@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
@@ -91,6 +92,7 @@ import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
 import com.barkfluff.BarkCloud.ui.components.FolderTile
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
 import com.barkfluff.BarkCloud.ui.components.TextInputDialog
 import com.barkfluff.BarkCloud.ui.components.ViewerPagination
 import com.barkfluff.BarkCloud.ui.components.loadAllAlbumsOrShowError
@@ -308,47 +310,50 @@ fun CloudBrowserScreen(
             RefreshableContentSurface(
                 onRefresh = viewModel::reloadAndWait,
                 header = {
-                    TopAppBar(
-                        title = {
-                            if (selecting) {
-                                Text(stringResource(R.string.cloud_selected_count, state.selected.size), maxLines = 1)
-                            } else {
-                                Text(title, maxLines = 1)
-                            }
-                        },
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                        navigationIcon = {
-                            if (selecting) {
-                                IconButton(onClick = { if (!state.isProcessing) viewModel.clearSelection() }) {
-                                    Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.files_action_clear_selection))
+                    Column {
+                        TopAppBar(
+                            title = {
+                                if (selecting) {
+                                    Text(stringResource(R.string.cloud_selected_count, state.selected.size), maxLines = 1)
+                                } else {
+                                    Text(title, maxLines = 1)
                                 }
-                            } else {
-                                IconButton(onClick = onNavigateUp) {
-                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
+                            },
+                            windowInsets = WindowInsets(0, 0, 0, 0),
+                            navigationIcon = {
+                                if (selecting) {
+                                    IconButton(onClick = { if (!state.isProcessing) viewModel.clearSelection() }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.files_action_clear_selection))
+                                    }
+                                } else {
+                                    IconButton(onClick = onNavigateUp) {
+                                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
+                                    }
                                 }
-                            }
-                        },
-                        actions = {
-                            if (selecting) {
-                                IconButton(
-                                    enabled = !state.isProcessing,
-                                    onClick = { viewModel.setSelection(orderedKeys.toSet()) },
-                                ) {
-                                    Icon(Icons.Outlined.SelectAll, contentDescription = stringResource(R.string.files_action_select_all))
+                            },
+                            actions = {
+                                if (selecting) {
+                                    IconButton(
+                                        enabled = !state.isProcessing,
+                                        onClick = { viewModel.setSelection(orderedKeys.toSet()) },
+                                    ) {
+                                        Icon(Icons.Outlined.SelectAll, contentDescription = stringResource(R.string.files_action_select_all))
+                                    }
+                                } else {
+                                    IconButton(onClick = {
+                                        gridView = !gridView
+                                        setCloudBrowserGridView(context, gridView)
+                                    }) {
+                                        Icon(
+                                            if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
+                                            contentDescription = stringResource(if (gridView) R.string.cloud_view_list else R.string.cloud_view_grid),
+                                        )
+                                    }
                                 }
-                            } else {
-                                IconButton(onClick = {
-                                    gridView = !gridView
-                                    setCloudBrowserGridView(context, gridView)
-                                }) {
-                                    Icon(
-                                        if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
-                                        contentDescription = stringResource(if (gridView) R.string.cloud_view_list else R.string.cloud_view_grid),
-                                    )
-                                }
-                            }
-                        },
-                    )
+                            },
+                        )
+                        SavedAtLabel(state.savedAtMillis)
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {

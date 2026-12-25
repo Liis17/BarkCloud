@@ -1,5 +1,6 @@
 package com.barkfluff.BarkCloud.ui.smartfolders
 
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
@@ -7,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -135,15 +137,18 @@ fun SmartFolderDetailScreen(
                 RefreshableContentSurface(
                     onRefresh = viewModel::reloadAndWait,
                     header = {
-                        TopAppBar(
-                            title = { Text(title, maxLines = 1) },
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                            navigationIcon = {
-                                IconButton(onClick = onNavigateUp) {
-                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
-                                }
-                            },
-                        )
+                        Column {
+                            TopAppBar(
+                                title = { Text(title, maxLines = 1) },
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                                navigationIcon = {
+                                    IconButton(onClick = onNavigateUp) {
+                                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null)
+                                    }
+                                },
+                            )
+                            SavedAtLabel(state.savedAtMillis)
+                        }
                     },
                     modifier = Modifier.fillMaxSize(),
                 ) {

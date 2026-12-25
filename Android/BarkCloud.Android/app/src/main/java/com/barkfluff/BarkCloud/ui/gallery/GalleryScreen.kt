@@ -1,5 +1,7 @@
 package com.barkfluff.BarkCloud.ui.gallery
 
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.components.rememberLocalCopyDeleter
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 
@@ -460,6 +462,7 @@ fun GalleryScreen(
     // Во время выделения нижние вкладки скрываются, их место занимает панель действий.
     LaunchedEffect(state.selecting) { onSelectingChange(state.selecting) }
 
+    val savedAtMillis = oldestSavedAt(cloudPhotos.savedAtMillis, cloudVideos.savedAtMillis)
     CloudMediaTransitionLayout(cloudViewer?.id) {
     Box(
         Modifier.fillMaxSize()
@@ -541,20 +544,24 @@ fun GalleryScreen(
                     }
                     dateSections.forEach { section ->
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(
-                                section.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.fillMaxWidth()
-                                    .onSizeChanged { dateHeadingHeightPx = it.height }
-                                    .clickable(enabled = !deletionState.isBusy) {
-                                        val keys = section.items.map { it.key }
-                                        viewModel.setSelection(
-                                            if (state.selected.containsAll(keys)) state.selected - keys.toSet()
-                                            else state.selected + keys,
-                                        )
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                            )
+                            Column {
+                                // Внутри первого заголовка, чтобы не сдвигать индексы сетки.
+                                if (section === dateSections.first()) SavedAtLabel(savedAtMillis)
+                                Text(
+                                    section.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .onSizeChanged { dateHeadingHeightPx = it.height }
+                                        .clickable(enabled = !deletionState.isBusy) {
+                                            val keys = section.items.map { it.key }
+                                            viewModel.setSelection(
+                                                if (state.selected.containsAll(keys)) state.selected - keys.toSet()
+                                                else state.selected + keys,
+                                            )
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                )
+                            }
                         }
                         items(section.items, key = { it.key }) { item ->
                             when (item) {
@@ -587,7 +594,10 @@ fun GalleryScreen(
                         cloudPhotos.listErrorRes == null && cloudVideos.listErrorRes == null
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
+                            Column {
+                                SavedAtLabel(savedAtMillis)
+                                Text(stringResource(R.string.photos_empty), modifier = Modifier.padding(24.dp))
+                            }
                         }
                     }
 

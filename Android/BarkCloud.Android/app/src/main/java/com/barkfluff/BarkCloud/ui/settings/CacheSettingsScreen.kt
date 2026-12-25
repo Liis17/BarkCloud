@@ -142,6 +142,12 @@ fun CacheSettingsScreen(
                         entryCount = state.originalEntryCount,
                         context = context,
                     )
+                    CacheCategorySummary(
+                        title = stringResource(R.string.cache_listings),
+                        sizeBytes = state.listingsSize,
+                        entryCount = null,
+                        context = context,
+                    )
                     if (state.legacyPreviewSize > 0 || state.legacyPreviewEntryCount > 0) {
                         CacheCategorySummary(
                             title = stringResource(R.string.cache_legacy_preview),

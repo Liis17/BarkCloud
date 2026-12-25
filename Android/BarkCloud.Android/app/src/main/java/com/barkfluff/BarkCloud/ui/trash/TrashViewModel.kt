@@ -9,6 +9,7 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.TrashItem
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.selection.BatchOutcome
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
@@ -27,6 +28,8 @@ data class TrashUiState(
     val items: List<TrashItem> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val isRefreshing: Boolean = false,
     val isProcessing: Boolean = false,
     val selected: Set<String> = emptySet(),
@@ -97,6 +100,7 @@ class TrashViewModel(
                         isLoadingMore = false,
                         items = page.items,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = page.savedAtMillis,
                     )
                 }
             } catch (e: CancellationException) {
@@ -116,6 +120,7 @@ class TrashViewModel(
                             listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                             items = if (denied) emptyList() else it.items,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -152,6 +157,7 @@ class TrashViewModel(
                         isLoadingMore = false,
                         items = it.items + page.items.filter { item -> existingIds.add(item.id) },
                         canLoadMore = page.hasMore,
+                        savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                         listErrorRes = null,
                     )
                 }
@@ -171,6 +177,7 @@ class TrashViewModel(
                             listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                             items = if (denied) emptyList() else it.items,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -227,6 +234,7 @@ class TrashViewModel(
                         items = emptyList(),
                         selected = emptySet(),
                         canLoadMore = false,
+                        savedAtMillis = null,
                     )
                 }
             } catch (e: CancellationException) {

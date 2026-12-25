@@ -23,6 +23,7 @@ class CacheSettingsMappingTest {
                 legacyPreviewSizeBytes = 35,
                 legacyPreviewEntryCount = 4,
             ),
+            listingsSizeBytes = 64,
             maxCacheBytes = 500,
             staleMaxAgeMillis = 7_000,
         )
@@ -35,6 +36,7 @@ class CacheSettingsMappingTest {
         assertEquals(2, state.originalEntryCount)
         assertEquals(35, state.legacyPreviewSize)
         assertEquals(4, state.legacyPreviewEntryCount)
+        assertEquals(64, state.listingsSize)
         assertTrue(state.isOverLimit)
         assertEquals(500, state.maxCacheBytes)
         assertEquals(7_000, state.staleMaxAgeMillis)

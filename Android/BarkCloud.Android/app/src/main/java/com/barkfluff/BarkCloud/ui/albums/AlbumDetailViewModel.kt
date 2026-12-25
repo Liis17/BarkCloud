@@ -14,6 +14,7 @@ import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
@@ -35,6 +36,8 @@ data class AlbumDetailUiState(
     val items: List<MediaAsset> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val isRefreshing: Boolean = false,
     val listErrorRes: Int? = null,
@@ -82,7 +85,7 @@ class AlbumDetailViewModel(
                 cursorAddedAt = page.nextCursorAddedAtMillis
                 cursorFileId = page.nextCursorFileId
                 _state.update {
-                    it.copy(isLoading = false, isRefreshing = false, items = page.items, canLoadMore = page.hasMore, pagesCompleted = it.pagesCompleted + 1, listErrorRes = null)
+                    it.copy(isLoading = false, isRefreshing = false, items = page.items, canLoadMore = page.hasMore, savedAtMillis = page.savedAtMillis, pagesCompleted = it.pagesCompleted + 1, listErrorRes = null)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -91,7 +94,8 @@ class AlbumDetailViewModel(
                 if (denied) { cursorAddedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }
@@ -115,7 +119,7 @@ class AlbumDetailViewModel(
                 cursorAddedAt = page.nextCursorAddedAtMillis
                 cursorFileId = page.nextCursorFileId
                 _state.update {
-                    it.copy(isLoadingMore = false, items = it.items + page.items, canLoadMore = page.hasMore, pagesCompleted = it.pagesCompleted + 1, appendFailed = false, listErrorRes = null)
+                    it.copy(isLoadingMore = false, items = it.items + page.items, canLoadMore = page.hasMore, savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis), pagesCompleted = it.pagesCompleted + 1, appendFailed = false, listErrorRes = null)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -124,7 +128,8 @@ class AlbumDetailViewModel(
                 if (denied) { cursorAddedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoadingMore = false, appendFailed = !denied, listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }

@@ -13,6 +13,7 @@ import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
 import com.barkfluff.BarkCloud.data.cloud.DynamicFolderRepository
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
@@ -30,6 +31,8 @@ data class SmartFolderDetailUiState(
     val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val items: List<MediaAsset> = emptyList(),
     val listErrorRes: Int? = null,
@@ -74,7 +77,7 @@ class SmartFolderDetailViewModel(
                 cursorFileId = page.nextCursorFileId
                 _state.update {
                     it.copy(isLoading = false, isRefreshing = false, items = page.items,
-                        pagesCompleted = it.pagesCompleted + 1, canLoadMore = page.hasMore, listErrorRes = null)
+                        pagesCompleted = it.pagesCompleted + 1, canLoadMore = page.hasMore, savedAtMillis = page.savedAtMillis, listErrorRes = null)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -83,7 +86,8 @@ class SmartFolderDetailViewModel(
                 if (denied) { cursorCreatedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(error, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }
@@ -157,6 +161,7 @@ class SmartFolderDetailViewModel(
                             items = it.items + page.items,
                             pagesCompleted = it.pagesCompleted + 1,
                             canLoadMore = page.hasMore,
+                            savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                             appendFailed = false,
                             listErrorRes = null,
                         )
@@ -169,7 +174,8 @@ class SmartFolderDetailViewModel(
                 if (denied) { cursorCreatedAt = null; cursorFileId = "" }
                 _state.update {
                     it.copy(isLoadingMore = false, appendFailed = !denied, listErrorRes = cloudErrorMessageRes(error, hasNetwork()),
-                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore)
+                        items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis)
                 }
             }
         }

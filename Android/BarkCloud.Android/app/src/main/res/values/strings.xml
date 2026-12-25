@@ -1,6 +1,7 @@
 <resources>
     <string name="offline_badge">Нет сети</string>
     <string name="server_unavailable_badge">Сервер недоступен</string>
+    <string name="listing_saved_at">Сохранено %1$s</string>
     <string name="device_folder_sync">Загружать в облако</string>
     <string name="device_folder_sync_enabled">Синхронизация включена</string>
     <string name="app_name">BarkCloud</string>
@@ -302,6 +303,7 @@
     <string name="cache_contents">Состав кеша</string>
     <string name="cache_preview">Превью</string>
     <string name="cache_original">Оригиналы</string>
+    <string name="cache_listings">Списки</string>
     <string name="cache_legacy_preview">Старые превью Coil</string>
     <string name="cache_category_summary">%1$s · записей: %2$d</string>
     <string name="cache_size_only_summary">%1$s</string>
@@ -314,7 +316,7 @@
     <string name="cache_clear_stale">Очистить устаревшее</string>
     <string name="cache_clear_all">Очистить весь кеш</string>
     <string name="cache_clear_confirm_title">Очистить кеш?</string>
-    <string name="cache_clear_confirm_message">Файлы и превью будут скачаны заново при следующем открытии.</string>
+    <string name="cache_clear_confirm_message">Файлы, превью и списки будут загружены заново при следующем открытии.</string>
     <string name="cache_removed_count">Удалено файлов: %1$d</string>
     <string name="cache_cleared">Кеш очищен</string>
 

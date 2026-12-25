@@ -22,6 +22,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.files.data.MimeIcon
 import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
 import com.barkfluff.BarkCloud.ui.components.cloudFileStoreTarget
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.components.saveToMediaStore
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import kotlinx.coroutines.Job
@@ -37,6 +38,8 @@ data class CloudBrowserUiState(
     val isLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val crumbs: List<PathCrumb> = emptyList(),
     val subdirs: List<CloudDirectory> = emptyList(),
@@ -136,6 +139,7 @@ class CloudBrowserViewModel(
                         isLoadingMore = false,
                         pagesCompleted = 1,
                         canLoadMore = listing.hasMore,
+                        savedAtMillis = listing.savedAtMillis,
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
@@ -163,6 +167,7 @@ class CloudBrowserViewModel(
                             files = if (denied) emptyList() else it.files,
                             crumbs = if (denied) emptyList() else it.crumbs,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -214,6 +219,7 @@ class CloudBrowserViewModel(
                         files = it.files + page.files.filter { file -> existingIds.add(file.id) },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                         listErrorRes = null,
                     )
                 }
@@ -235,6 +241,7 @@ class CloudBrowserViewModel(
                             files = if (denied) emptyList() else it.files,
                             crumbs = if (denied) emptyList() else it.crumbs,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }

@@ -195,6 +195,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             currentScope = { globalParam.refreshToken?.let { CacheScope(ServerSettings.serverKey, it) } },
             hasNetwork = { networkStatus.hasNetwork },
         )
+        globalParam.onSignedIn = { appScope.launch { cloudListings.clear() } }
         cloudRepository = CloudRepository(grpcManager, fileTransfer, cloudListings)
         albumRepository = AlbumRepository(grpcManager, cloudListings)
         musicRepository = MusicRepository(grpcManager)
@@ -249,6 +250,7 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
             globalParam,
             grpcManager,
             fileCache,
+            cloudListings,
             uploadQueue,
             vaultStore,
             searchHistoryStore,
