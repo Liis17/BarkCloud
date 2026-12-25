@@ -111,6 +111,10 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
     lateinit var fileTransfer: FileTransferService
         private set
 
+    /** Один экземпляр на процесс: им пользуется и [com.barkfluff.BarkCloud.data.upload.UploadWorker]. */
+    lateinit var cloudListings: CloudListingCache
+        private set
+
     lateinit var cloudRepository: CloudRepository
         private set
 
@@ -182,18 +186,19 @@ class BarkCloudApplication : Application(), SingletonImageLoader.Factory {
         authFlowRepository = AuthFlowRepository(grpcManager, globalParam, PendingRegistrationStore(this))
         localFileRepository = LocalFileRepository()
         fileTransfer = FileTransferService(this, grpcManager, InsecureHttp.client)
-        val listings = CloudListingCache(
+        cloudListings = CloudListingCache(
             disk = DiskCache.Builder()
                 .directory(File(cacheDir, "cloud-listings").toOkioPath())
                 .maxSizeBytes(32L * 1024 * 1024)
                 .build(),
+            journalFile = File(cacheDir, "cloud-listings-journal.json"),
             currentScope = { globalParam.refreshToken?.let { CacheScope(ServerSettings.serverKey, it) } },
             hasNetwork = { networkStatus.hasNetwork },
         )
-        cloudRepository = CloudRepository(grpcManager, fileTransfer, listings)
-        albumRepository = AlbumRepository(grpcManager, listings)
+        cloudRepository = CloudRepository(grpcManager, fileTransfer, cloudListings)
+        albumRepository = AlbumRepository(grpcManager, cloudListings)
         musicRepository = MusicRepository(grpcManager)
-        dynamicFolderRepository = DynamicFolderRepository(grpcManager, listings)
+        dynamicFolderRepository = DynamicFolderRepository(grpcManager, cloudListings)
         sharedRepository = SharedRepository(grpcManager)
         userRepository = UserRepository(grpcManager, fileTransfer, globalParam = globalParam)
         fileCacheSettings = FileCacheSettings(this)

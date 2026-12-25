@@ -3,6 +3,9 @@ package com.barkfluff.BarkCloud.data.cloud
 import barkcloud.files.FilesApiOuterClass.ListAlbumsResponse
 import barkcloud.files.FilesApiOuterClass.ListAlbumItemsResponse
 import com.barkfluff.BarkCloud.data.cache.CloudListingCache
+import com.barkfluff.BarkCloud.data.cache.ListingChange
+import com.barkfluff.BarkCloud.data.cache.ListingGroup
+import com.barkfluff.BarkCloud.data.cache.applying
 import com.barkfluff.BarkCloud.data.cache.readPage
 import java.util.concurrent.TimeUnit
 
@@ -21,6 +24,8 @@ data class AlbumItemsPage(
     val items: List<MediaAsset>,
     val nextCursorAddedAtMillis: Long?,
     val nextCursorFileId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorAddedAtMillis != null
 }
@@ -83,13 +88,14 @@ class AlbumRepository(
         val req = ListAlbumsRequest.newBuilder().setLimit(limit).setCursorAlbumId(cursorAlbumId)
         if (cursorUpdatedAtMillis != null) req.setCursorUpdatedAt(cursorUpdatedAtMillis.toTimestamp())
         val request = req.build()
-        val resp = listings.readPage(request, ListAlbumsResponse::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.ALBUMS, null, request, ListAlbumsResponse::parseFrom) {
             grpc.albumStub().withDeadlineAfter(10, TimeUnit.SECONDS).listAlbums(request)
         }
         return AlbumPage(
             albums = resp.albumsList.map { AlbumCard.from(it) },
             nextCursorUpdatedAtMillis = if (resp.hasNextCursorUpdatedAt()) resp.nextCursorUpdatedAt.toEpochMillis() else null,
             nextCursorAlbumId = resp.nextCursorAlbumId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
@@ -111,21 +117,23 @@ class AlbumRepository(
             else -> Unit
         }
         val request = req.build()
-        val resp = listings.readPage(request, ListAlbumItemsResponse::parseFrom) {
+        val (resp, savedAtMillis) = listings.readPage(ListingGroup.ALBUM, albumId, request, ListAlbumItemsResponse::parseFrom, ListAlbumItemsResponse::without) {
             grpc.albumStub().withDeadlineAfter(10, TimeUnit.SECONDS).listAlbumItems(request)
         }
         return AlbumItemsPage(
             items = resp.itemsList.map { MediaAsset.from(it.file) },
             nextCursorAddedAtMillis = if (resp.hasNextCursorAddedAt()) resp.nextCursorAddedAt.toEpochMillis() else null,
             nextCursorFileId = resp.nextCursorFileId,
+            savedAtMillis = savedAtMillis,
         )
     }
 
     suspend fun createAlbum(name: String, description: String = ""): AlbumCard {
-        val resp = grpc.albumStub().createAlbum(
-            CreateAlbumRequest.newBuilder().setName(name).setDescription(description).build()
-        )
-        listings?.invalidate()
+        val resp = listings.applying(ListingChange.album()) {
+            grpc.albumStub().createAlbum(
+                CreateAlbumRequest.newBuilder().setName(name).setDescription(description).build()
+            )
+        }
         return AlbumCard.from(resp)
     }
 
@@ -139,27 +147,35 @@ class AlbumRepository(
         if (name != null) req.setName(name)
         if (description != null) req.setDescription(description)
         if (coverFileId != null) req.setCoverFileId(coverFileId)
-        val album = AlbumCard.from(grpc.albumStub().updateAlbum(req.build()))
-        listings?.invalidate()
-        return album
+        val album = listings.applying(ListingChange.album(albumId)) {
+            grpc.albumStub().updateAlbum(req.build())
+        }
+        return AlbumCard.from(album)
     }
 
     suspend fun deleteAlbum(albumId: String) {
-        grpc.albumStub().deleteAlbum(DeleteAlbumRequest.newBuilder().setAlbumId(albumId).build())
-        listings?.invalidate()
+        listings.applying(ListingChange.album(albumId)) {
+            grpc.albumStub().deleteAlbum(DeleteAlbumRequest.newBuilder().setAlbumId(albumId).build())
+        }
     }
 
     suspend fun addItems(albumId: String, fileIds: List<String>) {
-        grpc.albumStub().addItemsToAlbum(
-            AddItemsToAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.album(albumId)) {
+            grpc.albumStub().addItemsToAlbum(
+                AddItemsToAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
+            )
+        }
     }
 
     suspend fun removeItems(albumId: String, fileIds: List<String>) {
-        grpc.albumStub().removeItemsFromAlbum(
-            RemoveItemsFromAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
-        )
-        listings?.invalidate()
+        listings.applying(ListingChange.album(albumId)) {
+            grpc.albumStub().removeItemsFromAlbum(
+                RemoveItemsFromAlbumRequest.newBuilder().setAlbumId(albumId).addAllFileIds(fileIds).build()
+            )
+        }
     }
 }
+
+private fun ListAlbumItemsResponse.without(hidden: Set<String>): ListAlbumItemsResponse =
+    if (hidden.isEmpty()) this
+    else toBuilder().clearItems().addAllItems(itemsList.filterNot { it.file.id in hidden }).build()

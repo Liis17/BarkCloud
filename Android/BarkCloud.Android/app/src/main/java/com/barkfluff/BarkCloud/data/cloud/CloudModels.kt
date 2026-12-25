@@ -114,6 +114,8 @@ data class MediaPage(
     val items: List<MediaAsset>,
     val nextCursorCreatedAtMillis: Long?,
     val nextCursorFileId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorCreatedAtMillis != null
 }
@@ -161,6 +163,8 @@ data class CloudDirectoryPage(
     val files: List<CloudFileEntry>,
     val nextCursorName: String?,
     val nextCursorEntryId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorName != null && nextCursorEntryId.isNotEmpty()
 }
@@ -194,6 +198,8 @@ data class TrashPage(
     val items: List<TrashItem>,
     val nextCursorDeletedAtMillis: Long?,
     val nextCursorEntryId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorDeletedAtMillis != null
 }
@@ -232,6 +238,8 @@ data class AlbumPage(
     val albums: List<AlbumCard>,
     val nextCursorUpdatedAtMillis: Long?,
     val nextCursorAlbumId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorUpdatedAtMillis != null
 }
@@ -251,6 +259,8 @@ data class FavoritesPage(
     val items: List<FavoriteItem>,
     val nextCursorFavoritedAtMillis: Long?,
     val nextCursorFileId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorFavoritedAtMillis != null
 }

@@ -10,87 +10,139 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okio.ByteString.Companion.toByteString
+import java.io.File
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicLong
 
-/** Last successful pages of personal cloud listings, isolated by server and sign-in session. */
-class CloudListingCache(
+/** Страница списка; [savedAtMillis] — время сохранения, если показана копия с устройства. */
+internal data class ListingPage<T>(val value: T, val savedAtMillis: Long? = null)
+
+/**
+ * Last successful pages of personal cloud listings, isolated by server and sign-in session.
+ * Изменения в облаке сбрасывают только затронутые страницы, см. [ListingChange].
+ */
+class CloudListingCache internal constructor(
     private val disk: DiskCache,
+    journalFile: File,
     private val currentScope: () -> CacheScope?,
     private val hasNetwork: () -> Boolean,
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val cacheLock = Mutex()
-    private val generation = AtomicLong()
+    private val journal = ListingJournal(journalFile, now)
+    private var journalLoaded = false
 
+    /** [hide] убирает из страницы удалённые записи и файлы с указанными ID. */
     internal suspend fun <T : MessageLite> read(
+        group: ListingGroup,
+        objectId: String?,
         request: MessageLite,
         parse: (ByteArray) -> T,
+        hide: (T, Set<String>) -> T,
         fetch: suspend () -> T,
-    ): T {
-        val operationGeneration = generation.get()
+    ): ListingPage<T> {
         val scope = withContext(Dispatchers.IO) { currentScope() }
-            ?: return withContext(Dispatchers.IO) { fetch() }
+            ?: return ListingPage(withContext(Dispatchers.IO) { fetch() })
+        val tags = listOfNotNull(group.name, objectId?.let(group::tag))
         val key = FileCacheKey(
             scope, request.javaClass.simpleName, request.toByteArray().toByteString().sha256().hex(),
             CacheCategory.PREVIEW,
         ).storageKey
+        val (operation, canSave) = locked { journal.operation to journal.canSave(tags) }
         try {
             if (!hasNetwork()) throw Status.UNAVAILABLE.asRuntimeException()
             val response = withContext(Dispatchers.IO) { fetch() }
-            cacheLock.withLock {
-                withContext(Dispatchers.IO) {
-                    if (generation.get() == operationGeneration && currentScope() == scope) {
-                        try {
-                            disk.openEditor(key)?.let { editor ->
-                                try {
-                                    disk.fileSystem.write(editor.metadata) {}
-                                    disk.fileSystem.write(editor.data) { write(response.toByteArray()) }
-                                    editor.commit()
-                                } catch (error: IOException) {
-                                    editor.abort()
-                                    throw error
-                                }
-                            }
-                        } catch (_: IOException) {
-                            // A cache write failure must not drop the live response.
-                        }
+            val hidden = locked {
+                if (canSave && journal.isCurrent(tags, operation) && currentScope() == scope) {
+                    try {
+                        save(key, "$operation ${now()}", response)
+                    } catch (_: IOException) {
+                        // A cache write failure must not drop the live response.
                     }
                 }
+                journal.hiddenSince(operation)
             }
-            return response
+            return ListingPage(hide(response, hidden))
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             if (Status.fromThrowable(error).code !in transientStatuses) throw error
-            val cached = cacheLock.withLock {
-                withContext(Dispatchers.IO) {
-                    if (generation.get() != operationGeneration || currentScope() != scope) {
-                        null
-                    } else {
-                        try {
-                            disk.openSnapshot(key)?.use { snapshot ->
-                                disk.fileSystem.read(snapshot.data) { parse(readByteArray()) }
-                            }?.takeIf {
-                                generation.get() == operationGeneration && currentScope() == scope
-                            }
-                        } catch (_: IOException) {
-                            null
-                        }
-                    }
-                }
-            }
-            return cached ?: throw error
+            return locked { if (currentScope() == scope) saved(key, tags, parse, hide) else null } ?: throw error
         }
     }
 
-    /** Removes listing pages after a confirmed cloud mutation and fences in-flight reads. */
-    suspend fun invalidate() {
-        generation.incrementAndGet()
-        withContext(NonCancellable) {
-            cacheLock.withLock {
-                withContext(Dispatchers.IO) { disk.clear() }
-            }
+    /**
+     * Выполняет изменение в облаке [call] и сбрасывает затронутые им страницы. Если исход неизвестен
+     * (истёк дедлайн или вызов отменён), изменение считается выполненным.
+     */
+    internal suspend fun <T> change(change: ListingChange, call: suspend () -> T): T {
+        val id = withContext(NonCancellable) { locked { journal.begin(change) } }
+        val result = try {
+            call()
+        } catch (error: Throwable) {
+            val unknown = error is CancellationException || Status.fromThrowable(error).code == Status.Code.DEADLINE_EXCEEDED
+            finish(id, if (unknown) ListingChangeOutcome.UNKNOWN else ListingChangeOutcome.NOT_APPLIED)
+            throw error
         }
+        finish(id, ListingChangeOutcome.CONFIRMED)
+        return result
+    }
+
+    suspend fun clear() = withContext(NonCancellable) {
+        locked {
+            journal.resetAll()
+            clearDisk()
+        }
+    }
+
+    suspend fun sizeBytes(): Long = locked { disk.size }
+
+    private suspend fun finish(id: Long, outcome: ListingChangeOutcome) =
+        withContext(NonCancellable) { locked { journal.finish(id, outcome) } }
+
+    private suspend fun <T> locked(block: () -> T): T = cacheLock.withLock {
+        withContext(Dispatchers.IO) {
+            if (!journalLoaded) {
+                if (!journal.load()) clearDisk()
+                journalLoaded = true
+            }
+            block()
+        }
+    }
+
+    private fun clearDisk() = try {
+        disk.clear()
+    } catch (_: IOException) {
+        // Журнал уже сделал оставшиеся страницы недействительными.
+    }
+
+    private fun save(key: String, metadata: String, response: MessageLite) {
+        val editor = disk.openEditor(key) ?: return
+        try {
+            disk.fileSystem.write(editor.metadata) { writeUtf8(metadata) }
+            disk.fileSystem.write(editor.data) { write(response.toByteArray()) }
+            editor.commit()
+        } catch (error: IOException) {
+            editor.abort()
+            throw error
+        }
+    }
+
+    private fun <T : MessageLite> saved(
+        key: String,
+        tags: List<String>,
+        parse: (ByteArray) -> T,
+        hide: (T, Set<String>) -> T,
+    ): ListingPage<T>? = try {
+        disk.openSnapshot(key)?.use { snapshot ->
+            val metadata = disk.fileSystem.read(snapshot.metadata) { readUtf8() }.split(' ').mapNotNull(String::toLongOrNull)
+            if (metadata.size != 2) return@use null
+            val (operation, savedAt) = metadata
+            if (!journal.isCurrent(tags, operation)) return@use null
+            val page = disk.fileSystem.read(snapshot.data) { parse(readByteArray()) }
+            ListingPage(hide(page, journal.hiddenSince(operation)), savedAt)
+        }
+    } catch (_: IOException) {
+        null
     }
 
     private companion object {
@@ -99,7 +151,13 @@ class CloudListingCache(
 }
 
 internal suspend fun <T : MessageLite> CloudListingCache?.readPage(
+    group: ListingGroup,
+    objectId: String?,
     request: MessageLite,
     parse: (ByteArray) -> T,
+    hide: (T, Set<String>) -> T = { page, _ -> page },
     fetch: suspend () -> T,
-): T = if (this == null) fetch() else read(request, parse, fetch)
+): ListingPage<T> = if (this == null) ListingPage(fetch()) else read(group, objectId, request, parse, hide, fetch)
+
+internal suspend fun <T> CloudListingCache?.applying(change: ListingChange, call: suspend () -> T): T =
+    if (this == null) call() else change(change, call)

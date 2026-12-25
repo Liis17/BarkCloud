@@ -187,7 +187,10 @@ class TrashViewModel(
         } else reload()
     }
 
-    fun restore(entryId: String) = act(entryId) { cloudRepository.restoreFromTrash(entryId) }
+    fun restore(entryId: String) {
+        val fileId = _state.value.items.firstOrNull { it.id == entryId }?.fileId
+        act(entryId) { cloudRepository.restoreFromTrash(entryId, fileId) }
+    }
     fun deleteForever(entryId: String) = act(entryId) { cloudRepository.deleteFromTrash(entryId) }
 
     private fun act(entryId: String, action: suspend () -> Unit) {
@@ -254,7 +257,8 @@ class TrashViewModel(
 
     /** Восстанавливает выбранные; неудачные остаются выбранными. */
     fun restoreSelected() = runBatch {
-        val outcome = runCloudBatch(_state.value.selected) { cloudRepository.restoreFromTrash(it) }
+        val fileIds = _state.value.items.associate { it.id to it.fileId }
+        val outcome = runCloudBatch(_state.value.selected) { cloudRepository.restoreFromTrash(it, fileIds[it]) }
         applyOutcome(outcome)
     }
 

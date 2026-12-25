@@ -23,6 +23,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class CloudRepositoryListingCacheTest {
     @get:Rule val temp = TemporaryFolder()
@@ -109,6 +110,7 @@ class CloudRepositoryListingCacheTest {
 
     private fun repository(): CacheFixture {
         val directory = temp.newFolder().toOkioPath()
+        val journal = File(temp.newFolder(), "journal")
         var online = true
         var disk: DiskCache? = null
         val stub = mockk<CloudApiGrpcKt.CloudApiCoroutineStub>()
@@ -118,7 +120,7 @@ class CloudRepositoryListingCacheTest {
         fun openRepository(): CloudRepository {
             val openedDisk = DiskCache.Builder().directory(directory).maxSizeBytes(1024 * 1024L).build()
             disk = openedDisk
-            val cache = CloudListingCache(openedDisk, { CacheScope("server", "session") }, { online })
+            val cache = CloudListingCache(openedDisk, journal, { CacheScope("server", "session") }, { online })
             return CloudRepository(grpc, transfer, cache)
         }
         val repository = openRepository()

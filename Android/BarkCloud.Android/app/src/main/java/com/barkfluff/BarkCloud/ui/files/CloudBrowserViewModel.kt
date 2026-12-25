@@ -247,10 +247,13 @@ class CloudBrowserViewModel(
     fun createFolder(name: String) = mutate { cloudRepository.createDirectory(directoryId, name.trim()) }
     fun renameDirectory(id: String, newName: String) = mutate { cloudRepository.renameDirectory(id, newName.trim()) }
     fun deleteDirectory(id: String) = mutate { cloudRepository.deleteDirectory(id) }
-    fun renameFile(entryId: String, newName: String) = mutate { cloudRepository.renameFileEntry(entryId, newName.trim()) }
-    fun deleteFile(entryId: String) = mutate { cloudRepository.deleteFileEntry(entryId) }
+    fun renameFile(entryId: String, newName: String) = mutate { cloudRepository.renameFileEntry(entryId, newName.trim(), directoryId) }
+    fun deleteFile(entryId: String) {
+        val fileId = _state.value.files.firstOrNull { it.id == entryId }?.fileId
+        mutate { cloudRepository.deleteFileEntry(entryId, fileId) }
+    }
     fun moveDirectory(id: String, target: String) = mutate { cloudRepository.moveDirectory(id, target) }
-    fun moveFile(entryId: String, target: String) = mutate { cloudRepository.moveFileEntry(entryId, target) }
+    fun moveFile(entryId: String, target: String) = mutate { cloudRepository.moveFileEntry(entryId, target, directoryId) }
 
     fun upload(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -305,17 +308,20 @@ class CloudBrowserViewModel(
     fun clearSelection() = setSelection(emptySet())
 
     /** Удаляет выбранные папки и файлы. Копии на устройстве экран удаляет заранее. */
-    fun deleteSelected() = runSelectionBatch { key ->
-        when {
-            key.startsWith(DIR_PREFIX) -> cloudRepository.deleteDirectory(key.removePrefix(DIR_PREFIX))
-            else -> cloudRepository.deleteFileEntry(key.removePrefix(FILE_PREFIX))
+    fun deleteSelected() {
+        val fileIds = _state.value.files.associate { it.id to it.fileId }
+        runSelectionBatch { key ->
+            when {
+                key.startsWith(DIR_PREFIX) -> cloudRepository.deleteDirectory(key.removePrefix(DIR_PREFIX))
+                else -> key.removePrefix(FILE_PREFIX).let { cloudRepository.deleteFileEntry(it, fileIds[it]) }
+            }
         }
     }
 
     fun moveSelected(target: String) = runSelectionBatch { key ->
         when {
             key.startsWith(DIR_PREFIX) -> cloudRepository.moveDirectory(key.removePrefix(DIR_PREFIX), target)
-            else -> cloudRepository.moveFileEntry(key.removePrefix(FILE_PREFIX), target)
+            else -> cloudRepository.moveFileEntry(key.removePrefix(FILE_PREFIX), target, directoryId)
         }
     }
 

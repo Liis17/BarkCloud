@@ -176,7 +176,7 @@ class TrashViewModelTest {
         coEvery { repository.listTrash(any(), any(), any()) } coAnswers {
             if (arg<Long?>(1) != null) withContext(NonCancellable) { oldAppend.await() } else initial
         }
-        coEvery { repository.restoreFromTrash(any()) } returns Unit
+        coEvery { repository.restoreFromTrash("restored", "file-restored") } returns Unit
 
         val viewModel = TrashViewModel(context, repository)
         viewModel.reload()
@@ -239,5 +239,6 @@ class TrashViewModelTest {
 
     private fun item(id: String): TrashItem = mockk {
         every { this@mockk.id } returns id
+        every { fileId } returns "file-$id"
     }
 }

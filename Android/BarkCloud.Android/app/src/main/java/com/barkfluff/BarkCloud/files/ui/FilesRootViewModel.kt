@@ -67,8 +67,8 @@ class FilesRootViewModel(
         _state.update { it.copy(isLoadingSmartFolders = true) }
         smartFoldersJob = viewModelScope.launch {
             try {
-                val folders = dynamicFolderRepository.listFolders()
-                _state.update { it.copy(isLoadingSmartFolders = false, smartFolders = folders, smartFoldersErrorRes = null) }
+                val page = dynamicFolderRepository.listFolders()
+                _state.update { it.copy(isLoadingSmartFolders = false, smartFolders = page.folders, smartFoldersErrorRes = null) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
