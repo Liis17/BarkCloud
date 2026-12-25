@@ -20,6 +20,7 @@ import com.barkfluff.BarkCloud.ui.common.cloudErrorMessageRes
 import com.barkfluff.BarkCloud.ui.common.isAccessDeniedOrMissing
 import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,7 +68,11 @@ class MediaGridViewModel(
         }
         // Удаления на других экранах (корзина, альбом, устройство) обновляют и эту страницу.
         viewModelScope.launch {
-            CloudLibraryChanges.events.collect { reload() }
+            CloudLibraryChanges.events.collectLatest {
+                // Пачка удалений даёт одну перезагрузку.
+                delay(CHANGES_DEBOUNCE_MILLIS)
+                reload()
+            }
         }
     }
 
@@ -226,6 +231,7 @@ class MediaGridViewModel(
     fun snackbarShown() = _state.update { it.copy(snackbar = null) }
 
     companion object {
+        private const val CHANGES_DEBOUNCE_MILLIS = 1_000L
         private const val UPLOAD_PARTIAL = "Часть файлов не загрузилась"
         private const val UPLOAD_QUEUED = "Загрузка поставлена в очередь"
         private const val FAVORITE_ADDED = "Добавлено в избранное"
