@@ -243,13 +243,13 @@ class OfflineSynchronizer(
                 ((root.manual && root.syncedAtMillis != null) || nowMillis() - root.checkedAtMillis >= CHECK_INTERVAL_MILLIS)
         }
         if (due.isEmpty()) return true
-        val deletedAt = orNull { trashSince(due.minOf { it.savedAtMillis }) } ?: return false
+        val trash = orNull { trashedFileIds() } ?: return false
         var complete = true
         due.forEach { root ->
             val file = library.filesOf(root.id).firstOrNull() ?: return@forEach
-            val trashed = (deletedAt[root.targetId] ?: 0L) > root.savedAtMillis
             val gone = orNull {
-                !remote.isFileAvailable(root.targetId) || (trashed && !remote.hasLiveEntry(root.targetId, file.kind))
+                !remote.isFileAvailable(root.targetId) ||
+                    (root.targetId in trash && !remote.hasLiveEntry(root.targetId, file.kind))
             }
             when (gone) {
                 true -> library.removeMissing(root)
@@ -269,20 +269,19 @@ class OfflineSynchronizer(
         null
     }
 
-    /** Когда файлы попали в корзину; она отсортирована от новых к старым, старее [sinceMillis] не читается. */
-    private suspend fun trashSince(sinceMillis: Long): Map<String, Long> {
-        val deletedAt = HashMap<String, Long>()
+    private suspend fun trashedFileIds(): Set<String> {
+        val fileIds = HashSet<String>()
         val cursors = HashSet<Pair<Timestamp?, String>>()
         var cursorDeletedAt: Timestamp? = null
         var cursorEntryId = ""
         do {
             if (!cursors.add(cursorDeletedAt to cursorEntryId)) throw IOException("Сервер повторил курсор корзины")
             val page = remote.trashPage(cursorDeletedAt, cursorEntryId)
-            page.items.forEach { deletedAt.merge(it.fileId, it.deletedAtMillis, ::maxOf) }
+            page.items.mapTo(fileIds) { it.fileId }
             cursorDeletedAt = page.nextCursorDeletedAt
             cursorEntryId = page.nextCursorEntryId
-        } while (page.hasMore && (page.items.lastOrNull()?.deletedAtMillis ?: Long.MAX_VALUE) > sinceMillis)
-        return deletedAt
+        } while (page.hasMore)
+        return fileIds
     }
 
     companion object {

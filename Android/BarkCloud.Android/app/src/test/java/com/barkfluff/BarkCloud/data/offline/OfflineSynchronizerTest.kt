@@ -396,23 +396,23 @@ class OfflineSynchronizerTest {
     }
 
     @Test
-    fun `single file goes when the server confirms it is gone`() = runTest {
+    fun `single file goes when the server confirms it is gone, whatever the device clock says`() = runTest {
         val h = harness()
         val savedAt = h.now
-        h.savedDayAgo("missing", "trashed", "restored", "old")
+        h.savedDayAgo("missing", "trashed", "restored", "fast-clock", "untouched")
         h.remote.unavailable += "missing"
         h.remote.live += "restored"
         h.remote.trash = listOf(
             listOf(trashed("trashed", savedAt + 20), trashed("restored", savedAt + 10)),
-            listOf(trashed("old", savedAt - 10)),
-            listOf(trashed("older", savedAt - 20)),
+            listOf(trashed("other", savedAt - 10)),
+            // Часы устройства спешили: по ним файл удалён раньше, чем сохранён.
+            listOf(trashed("fast-clock", savedAt - 20)),
         )
 
         assertFalse(h.sync())
 
-        assertEquals(setOf("restored", "old"), h.savedFileIds())
-        assertFalse("Корзина старше сохранения не читается", "trash:2" in h.remote.calls)
-        assertFalse("live:old" in h.remote.calls)
+        assertEquals(setOf("restored", "untouched"), h.savedFileIds())
+        assertFalse("live:untouched" in h.remote.calls)
     }
 
     @Test
