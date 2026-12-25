@@ -8,8 +8,10 @@ import coil3.disk.DiskCache
 import com.barkfluff.BarkCloud.data.cache.CacheScope
 import com.barkfluff.BarkCloud.data.cache.CloudListingCache
 import com.barkfluff.BarkCloud.grpc.GrpcManager
+import io.grpc.Metadata
 import io.grpc.Status
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
@@ -245,11 +247,44 @@ class CloudListingChangesTest {
         assertDrops(dynamicPages) { dynamic.delete("d") }
     }
 
-    @Test fun `rejected change keeps every list`() = assertDrops {
-        coEvery { cloudStub.deleteUserMedia(any(), any()) } throws Status.PERMISSION_DENIED.asException()
-        runCatching { cloud.deleteUserMedia("f1") }
-        coEvery { cloudStub.emptyTrash(any(), any()) } throws Status.UNAVAILABLE.asException()
-        runCatching { cloud.emptyTrash() }
+    @Test fun `change rejected by the server keeps every list`() = assertDrops {
+        val rejections = listOf(
+            Status.PERMISSION_DENIED.asException(),
+            Status.UNAUTHENTICATED.asException(),
+            Status.FAILED_PRECONDITION.asException(errorCode("99E39F5F-6D5E-4B3C-8E5E-3C5B4B1C0001")),
+            Status.UNKNOWN.asException(errorCode("99E39F5F-6D5E-4B3C-8E5E-3C5B4B1C0001")),
+        )
+        rejections.forEach {
+            coEvery { cloudStub.deleteUserMedia(any(), any()) } throws it
+            assertTrue(runCatching { cloud.deleteUserMedia("f1") }.isFailure)
+        }
+    }
+
+    @Test fun `unexpected server error counts as applied`() = assertDrops(setOf("TRASH", "ALBUMS", "FAVORITES") + albumPages) {
+        coEvery { cloudStub.emptyTrash(any(), any()) } throws
+            Status.UNKNOWN.asException(errorCode("BDF4009D-24D0-4E0C-A10C-AEF33E0D0022"))
+        assertTrue(runCatching { cloud.emptyTrash() }.isFailure)
+    }
+
+    @Test fun `connection lost after sending counts as applied`() = runTest {
+        restart()
+        loadAll()
+        coEvery { cloudStub.deleteUserMedia(any(), any()) } throws Status.UNAVAILABLE.asException()
+        assertTrue(runCatching { cloud.deleteUserMedia("f1") }.isFailure)
+        val offline = offline()
+        assertEquals(pages.keys - setOf("TRASH", "ALBUMS"), offline.keys)
+        offline.filterKeys { it in filePages }.forEach { (page, files) -> assertEquals(page, listOf("f2"), files) }
+    }
+
+    @Test fun `change without a network is not sent and keeps every list`() = assertDrops {
+        online = false
+        val error = runCatching { cloud.deleteUserMedia("f1") }.exceptionOrNull()
+        assertEquals(Status.Code.UNAVAILABLE, Status.fromThrowable(error).code)
+        coVerify(exactly = 0) { cloudStub.deleteUserMedia(any(), any()) }
+    }
+
+    private fun errorCode(code: String) = Metadata().apply {
+        put(Metadata.Key.of("x-error-code", Metadata.ASCII_STRING_MARSHALLER), code)
     }
 
     @Test fun `response requested before a deletion is shown without the deleted file`() = runTest {

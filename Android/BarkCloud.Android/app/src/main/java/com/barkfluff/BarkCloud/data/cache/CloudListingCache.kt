@@ -2,6 +2,7 @@ package com.barkfluff.BarkCloud.data.cache
 
 import coil3.disk.DiskCache
 import com.google.protobuf.MessageLite
+import com.barkfluff.BarkCloud.grpc.isServerRejection
 import io.grpc.Status
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -71,16 +72,17 @@ class CloudListingCache internal constructor(
     }
 
     /**
-     * Выполняет изменение в облаке [call] и сбрасывает затронутые им страницы. Если исход неизвестен
-     * (истёк дедлайн или вызов отменён), изменение считается выполненным.
+     * Выполняет изменение в облаке [call] и сбрасывает затронутые им страницы. Списки сохраняются, только
+     * если вызов не отправлялся или сервер явно отказал; при неизвестном исходе (обрыв связи, дедлайн,
+     * отмена, непредвиденная ошибка сервера) изменение считается выполненным.
      */
     internal suspend fun <T> change(change: ListingChange, call: suspend () -> T): T {
+        if (!hasNetwork()) throw Status.UNAVAILABLE.asRuntimeException()
         val id = withContext(NonCancellable) { locked { journal.begin(change) } }
         val result = try {
             call()
         } catch (error: Throwable) {
-            val unknown = error is CancellationException || Status.fromThrowable(error).code == Status.Code.DEADLINE_EXCEEDED
-            finish(id, if (unknown) ListingChangeOutcome.UNKNOWN else ListingChangeOutcome.NOT_APPLIED)
+            finish(id, if (error.isServerRejection()) ListingChangeOutcome.NOT_APPLIED else ListingChangeOutcome.UNKNOWN)
             throw error
         }
         finish(id, ListingChangeOutcome.CONFIRMED)
