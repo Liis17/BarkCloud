@@ -1,0 +1,236 @@
+//! What can go wrong while a request is handled, and the exceptions that clients tell apart.
+
+/// `BaseGrpcException`: a refusal with a code of its own.
+#[derive(Clone, Copy)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+#[derive(Drop)]
+pub enum Failure {
+    Refused(Refusal),
+    /// A refusal whose message was made for it, and the trailers that go with it.
+    Detailed(&'static str, String, Vec<(&'static str, String)>),
+    /// Any other exception that carries only a message.
+    Other(String),
+    /// `FileIntegrityException`: a file isn't what it was said to be.
+    Damaged(String),
+    /// An `RpcException`: the status of a gRPC call and its detail.
+    Status(u8, String),
+    /// An error that PostgreSQL reported: its SQLSTATE, its message and the constraint.
+    Database(String, String, String),
+    /// An error that S3 reported: its HTTP status and its message.
+    Storage(u16, String),
+    /// A connection to PostgreSQL or S3 failed.
+    Lost(String),
+}
+
+pub const SAVE_FAILED: &str =
+    "An error occurred while saving the entity changes. See the inner exception for details.";
+/// `BaseGrpcException`'s own code, which any unexpected failure gets.
+pub const UNEXPECTED: &str = "BDF4009D-24D0-4E0C-A10C-AEF33E0D0022";
+pub const UNIQUE_VIOLATION: &str = "23505";
+
+/// `Grpc.Core.StatusCode`.
+fn status_name(status: u8) -> &'static str {
+    match status {
+        0 => "OK",
+        1 => "Cancelled",
+        3 => "InvalidArgument",
+        4 => "DeadlineExceeded",
+        5 => "NotFound",
+        6 => "AlreadyExists",
+        7 => "PermissionDenied",
+        8 => "ResourceExhausted",
+        9 => "FailedPrecondition",
+        10 => "Aborted",
+        11 => "OutOfRange",
+        12 => "Unimplemented",
+        13 => "Internal",
+        14 => "Unavailable",
+        15 => "DataLoss",
+        16 => "Unauthenticated",
+        _ => "Unknown",
+    }
+}
+
+pub fn status<T>(status: u8, message: &str) -> Result<T, Failure> {
+    Err(Failure::Status(status, message.to_string()))
+}
+
+pub fn other<T>(message: &str) -> Result<T, Failure> {
+    Err(Failure::Other(message.to_string()))
+}
+
+pub fn refuse<T>(refusal: Refusal) -> Result<T, Failure> {
+    Err(Failure::Refused(refusal))
+}
+
+impl Failure {
+    /// The text that the original gives a client.
+    pub fn message(&self) -> String {
+        match self {
+            Failure::Refused(refusal) => refusal.message.to_string(),
+            Failure::Detailed(_, message, _) => message.clone(),
+            Failure::Other(message) => message.clone(),
+            Failure::Damaged(message) => message.clone(),
+            Failure::Status(status, message) => {
+                format!("Status(StatusCode=\"{}\", Detail=\"{message}\")", status_name(*status))
+            }
+            Failure::Database(code, message, _) => format!("{code}: {message}"),
+            Failure::Storage(_, message) => message.clone(),
+            Failure::Lost(message) => message.clone(),
+        }
+    }
+
+    pub fn code(&self) -> &str {
+        match self {
+            Failure::Refused(refusal) => refusal.code,
+            Failure::Detailed(code, _, _) => code,
+            _ => UNEXPECTED,
+        }
+    }
+
+    pub fn is(&self, refusal: Refusal) -> bool {
+        self.code() == refusal.code
+    }
+
+    /// The same failure as EF Core reports it from `SaveChanges`.
+    pub fn while_saving(self) -> Failure {
+        match self {
+            Failure::Database(_, _, _) => Failure::Other(SAVE_FAILED.to_string()),
+            other => other,
+        }
+    }
+
+    pub fn is_unique_violation(&self) -> bool {
+        match self {
+            Failure::Database(code, _, _) => code.as_str() == UNIQUE_VIOLATION,
+            _ => false,
+        }
+    }
+
+    /// Whether a unique index of one of these names refused the row.
+    pub fn violates(&self, constraints: &[&str]) -> bool {
+        let Failure::Database(code, _, constraint) = self else { return false };
+        code.as_str() == UNIQUE_VIOLATION && constraints.iter().any(|name| *name == constraint.as_str())
+    }
+}
+
+pub const ALBUM_NAME_CONFLICT: Refusal = Refusal {
+    code: "B1C3D5E7-9F0A-42B4-86C8-1D3E5F7A9B0C",
+    message: "Альбом с таким именем уже существует",
+};
+pub const ALBUM_NOT_FOUND: Refusal = Refusal {
+    code: "C2D4E6F8-1A3B-45C7-89D0-2E4F6A8B0C1D",
+    message: "Альбом не найден",
+};
+pub const ARCHIVE_CREATION: Refusal = Refusal {
+    code: "F2C9A7B1-3D4E-4F56-9A8B-7C6D5E4F3A2B",
+    message: "Не удалось создать архив",
+};
+pub const CIRCULAR_MOVE: Refusal = Refusal {
+    code: "F2B82A3C-1D2E-4B0E-9A19-2D90F8B7C001",
+    message: "Нельзя переместить папку внутрь самой себя или своего поддерева",
+};
+pub const CLOUD_ACCESS_DENIED: Refusal = Refusal {
+    code: "D4F1E2A8-9C5B-4A77-83BB-5E6F7A8B9C01",
+    message: "Нет доступа к этому объекту в облаке",
+};
+pub const DIRECTORY_APPEARANCE_INVALID: Refusal = Refusal {
+    code: "5D3B8F1E-9A47-4C2B-B6E0-2F7C1A9D4E83",
+    message: "Некорректная иконка или цвет папки",
+};
+pub const DIRECTORY_NAME_CONFLICT: Refusal = Refusal {
+    code: "C0A4E97C-2E73-4D5D-AB1A-7E3DC8A1D8F1",
+    message: "Папка или файл с таким именем уже существует",
+};
+pub const DIRECTORY_NOT_FOUND: Refusal = Refusal {
+    code: "B86C8B6E-2A12-44E1-9B6B-1AE0F1C0E1AE",
+    message: "Папка не найдена",
+};
+pub const DIRECTORY_TREE_CORRUPTED: Refusal = Refusal {
+    code: "7D3E5A91-4C28-4F6B-8E10-5B2A9C4D1F02",
+    message: "Структура папок повреждена: обнаружен цикл",
+};
+pub const DYNAMIC_FOLDER_INVALID_CRITERIA: Refusal = Refusal {
+    code: "7A1E9C42-3B2D-4E15-9F86-1C0A7B2D4E62",
+    message: "Некорректные критерии умной папки",
+};
+pub const DYNAMIC_FOLDER_NAME_CONFLICT: Refusal = Refusal {
+    code: "7A1E9C40-3B2D-4E15-9F86-1C0A7B2D4E60",
+    message: "Умная папка с таким именем уже существует",
+};
+pub const DYNAMIC_FOLDER_NOT_FOUND: Refusal = Refusal {
+    code: "7A1E9C41-3B2D-4E15-9F86-1C0A7B2D4E61",
+    message: "Умная папка не найдена",
+};
+pub const FILE_ALREADY_ATTACHED: Refusal = Refusal {
+    code: "F1A2B3C4-5D6E-47F8-9A0B-1C2D3E4F5A6B",
+    message: "Файл уже привязан к директории пользователя",
+};
+pub const FILE_ENTRY_NOT_FOUND: Refusal = Refusal {
+    code: "8E3A9C12-5F1D-4D32-B7F4-1A2B3C4D5E6F",
+    message: "Запись о файле в облаке не найдена",
+};
+pub const FILE_NOT_FOUND: Refusal = Refusal {
+    code: "91E25C73-FC80-43C1-893D-F26F39726F03",
+    message: "Файл не найден",
+};
+pub const FILE_NOT_READY: Refusal = Refusal {
+    code: "4E6B7B02-D071-446A-858D-E97D2F154120",
+    message: "Файл ещё обрабатывается",
+};
+pub const INVALID_THUMBNAIL_SOURCE: Refusal = Refusal {
+    code: "A7E3D1C9-4B2F-48A6-9C7D-2E1F3A4B5C6D",
+    message: "Неверный источник превью: ожидается видео и картинка-кадр",
+};
+pub const NOT_VALID_FILE_ID: Refusal = Refusal {
+    code: "D10BD126-48EA-4D11-9CFF-4C2FDD6F9899",
+    message: "Неверный формат идентификатора файла. Он должен быть guid",
+};
+pub const SHARE_EXPIRY_INVALID: Refusal = Refusal {
+    code: "8C1E4A27-3F6B-4D95-A0B2-7E5D9C13F468",
+    message: "Срок действия ссылки должен быть в будущем",
+};
+pub const STORAGE_MIGRATION_PAUSED: Refusal = Refusal {
+    code: "DAD735C8-1AE8-4F9E-9D95-20C917FA4A41",
+    message: "Запись временно приостановлена для переключения S3. Повторите после завершения миграции.",
+};
+pub const SYSTEM_DYNAMIC_FOLDER_IMMUTABLE: Refusal = Refusal {
+    code: "7A1E9C43-3B2D-4E15-9F86-1C0A7B2D4E63",
+    message: "Системную умную папку нельзя изменить или удалить",
+};
+pub const UPLOAD_IDEMPOTENCY_CONFLICT: Refusal = Refusal {
+    code: "4D8A6B92-55EB-4F8D-A16B-B144B9690D71",
+    message: "Этот idempotency key уже использован для другого файла",
+};
+pub const UPLOAD_QUOTA_EXCEEDED: Refusal = Refusal {
+    code: "64E94D14-CA45-4827-876C-701FE21986B2",
+    message: "Недостаточно свободного места в хранилище",
+};
+pub const UPLOAD_SESSION_NOT_FOUND: Refusal = Refusal {
+    code: "0175A747-79E1-4AD6-B2A3-E872CFA6C00D",
+    message: "Upload-сессия не найдена",
+};
+pub const UPLOAD_SESSION_STATE: Refusal = Refusal {
+    code: "CB87FD5A-E892-4EF1-AB0E-790D7C9F4C0B",
+    message: "Операция недоступна в текущем состоянии upload-сессии",
+};
+pub const UPLOAD_TOKEN_INVALID: Refusal = Refusal {
+    code: "EBCEDE5E-6BC0-44F3-8966-6E71C136CE6B",
+    message: "Недействительный токен upload-сессии",
+};
+pub const UPLOAD_PART_INVALID: Refusal = Refusal {
+    code: "9D663108-AF9A-45AC-88C4-E7AC9FB743BE",
+    message: "Неверный номер или диапазон части файла",
+};
+pub const UPLOAD_PARTS_INCOMPLETE: Refusal = Refusal {
+    code: "09BF4D7B-7DB9-4284-BDB0-85457B22A589",
+    message: "Не все части файла загружены",
+};
+pub const INVALID_UPLOAD_SESSION_REQUEST: Refusal = Refusal {
+    code: "804AA2C8-1BBF-49EE-9FD5-A382BF3040F4",
+    message: "Параметры upload-сессии недействительны",
+};

@@ -1,0 +1,760 @@
+//! Reading JPEG pictures, whose parts come in one go or in several scans.
+
+use crate::bytes::Reader;
+use crate::picture::{self, Extras, Picture, Plane};
+use std::simd::prelude::*;
+
+/// Where the coefficients of a block go. We keep blocks turned on their side, which saves turning them later.
+pub const ZIGZAG: [u8; 64] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40, 33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42,
+    35, 28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30, 23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54,
+    61, 62, 55, 63,
+];
+
+const QUICK: u32 = 9;
+
+type Block = [i16; 64];
+
+/// The place in a block of the coefficient `index`.
+#[inline]
+fn place(index: usize) -> usize {
+    usize::from(ZIGZAG.get(index).copied().unwrap_or(0))
+}
+
+/// The bits of a scan. After its end, there are only zeros.
+#[derive(Drop)]
+struct Bits<'a> {
+    rest: &'a [u8],
+    /// The next bits are the highest.
+    pending: u64,
+    count: u32,
+}
+
+impl<'a> Bits<'a> {
+    /// Makes sure that 32 bits are there.
+    #[inline]
+    fn fill(&mut self) {
+        if self.count >= 32 {
+            return;
+        }
+        if let Some(([a, b, c, d], later)) = self.rest.split_first_chunk::<4>() {
+            let word = u32::from_be_bytes([*a, *b, *c, *d]);
+            // Whether none of them is 0xff.
+            if (!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
+                self.pending |= u64::from(word) << (32 - self.count);
+                self.count += 32;
+                self.rest = later;
+                return;
+            }
+        }
+        self.fill_slowly();
+    }
+
+    fn fill_slowly(&mut self) {
+        while self.count <= 56 {
+            let byte = match self.rest {
+                [255, 0, later @ ..] => {
+                    self.rest = later;
+                    255
+                }
+                [255, ..] | [] => 0,
+                [byte, later @ ..] => {
+                    self.rest = later;
+                    *byte
+                }
+            };
+            self.pending |= u64::from(byte) << (56 - self.count);
+            self.count += 8;
+        }
+    }
+
+    #[inline]
+    fn skip(&mut self, count: u32) {
+        self.pending <<= count;
+        self.count = self.count.saturating_sub(count);
+    }
+
+    /// Up to 16 bits, which `fill` has made sure of.
+    #[inline]
+    fn take(&mut self, count: u32) -> i32 {
+        let value = ((self.pending >> 1) >> (63 - count)) as i32;
+        self.skip(count);
+        value
+    }
+
+    /// A number whose first bit tells its sign.
+    #[inline]
+    fn take_signed(&mut self, count: u32) -> i32 {
+        let value = self.take(count);
+        if count > 0 && value < 1 << (count - 1) { value - (1 << count) + 1 } else { value }
+    }
+
+    #[inline]
+    fn take_one(&mut self) -> bool {
+        self.fill();
+        self.take(1) == 1
+    }
+
+    /// Goes on after the next mark for a restart, if there is one.
+    fn restart(&mut self) {
+        self.pending = 0;
+        self.count = 0;
+        let mut rest = self.rest;
+        loop {
+            match rest {
+                [255, 0xd0..=0xd7, later @ ..] => {
+                    self.rest = later;
+                    return;
+                }
+                [255, 0 | 255, ..] => {}
+                [255, ..] | [] => return,
+                _ => {}
+            }
+            let [_, later @ ..] = rest else { return };
+            rest = later;
+        }
+    }
+}
+
+#[derive(Drop, Clone)]
+struct Code {
+    /// The length and below it the symbol, or zero for longer codes.
+    quick: Vec<u16>,
+    /// The end of the codes of each length, as if they had 16 bits, and what leads from a code to its symbol.
+    ends: [i32; 17],
+    shifts: [i32; 17],
+    symbols: Vec<u8>,
+}
+
+impl Code {
+    fn read(reader: &mut Reader<'_>) -> Option<Code> {
+        let counts = reader.take(16)?;
+        let total = counts.iter().map(|count| usize::from(*count)).sum::<usize>();
+        let symbols = reader.take(total)?;
+        let mut quick = vec![0u16; 1 << QUICK];
+        let (mut ends, mut shifts) = ([0i32; 17], [0i32; 17]);
+        let (mut code, mut index) = (0i32, 0i32);
+        for (length, count) in (1u32..).zip(counts.iter()) {
+            let at = length as usize;
+            *shifts.get_mut(at)? = index - code;
+            for _ in 0..*count {
+                if length <= QUICK {
+                    let symbol = symbols.get(index as usize).copied()?;
+                    let start = (code as usize) << (QUICK - length);
+                    let entry = (length as u16) << 8 | u16::from(symbol);
+                    for place in quick.get_mut(start..start + (1usize << (QUICK - length)))? {
+                        *place = entry;
+                    }
+                }
+                code += 1;
+                index += 1;
+            }
+            *ends.get_mut(at)? = code << (16 - length);
+            code <<= 1;
+        }
+        Some(Code { quick, ends, shifts, symbols: symbols.to_vec() })
+    }
+
+    #[inline]
+    fn next(&self, bits: &mut Bits<'_>) -> Option<u8> {
+        bits.fill();
+        let entry = self.quick.get((bits.pending >> (64 - QUICK)) as usize).copied().unwrap_or(0);
+        if entry != 0 {
+            bits.skip(u32::from(entry >> 8));
+            return Some(entry as u8);
+        }
+        let next = (bits.pending >> 48) as i32;
+        for length in QUICK + 1..=16 {
+            if next < self.ends.get(length as usize).copied()? {
+                let code = next >> (16 - length);
+                bits.skip(length);
+                let index = code + self.shifts.get(length as usize).copied()?;
+                return self.symbols.get(index as usize).copied();
+            }
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+struct Component {
+    id: u8,
+    across: usize,
+    down: usize,
+    table: usize,
+    /// How many blocks there are, with those that only fill up the last units.
+    columns: usize,
+    rows: usize,
+    /// All coefficients, or those of one row of units.
+    blocks: Vec<Block>,
+    plane: Plane,
+}
+
+#[derive(Clone, Copy)]
+struct Scan {
+    first: usize,
+    last: usize,
+    high: u32,
+    low: u32,
+}
+
+#[derive(Drop)]
+struct Decoder {
+    width: usize,
+    height: usize,
+    is_progressive: bool,
+    components: Vec<Component>,
+    tables: [Option<[u16; 64]>; 4],
+    codes: [Option<Code>; 4],
+    detail_codes: [Option<Code>; 4],
+    restart: usize,
+    transform: Option<u8>,
+    extras: Extras,
+    profile_parts: Vec<(u8, Vec<u8>)>,
+}
+
+/// One pass of the inverse transform over eight columns at once.
+#[inline]
+fn transform(rows: [i32x8; 8], shift: i32) -> [i32x8; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let by = |vector: i32x8, factor: i32| vector * i32x8::splat(factor);
+    let z1 = by(r2 + r6, 4433);
+    let low = z1 - by(r6, 15137);
+    let high = z1 + by(r2, 6270);
+    let round = i32x8::splat(1 << (shift - 1));
+    let sum = ((r0 + r4) << 13) + round;
+    let difference = ((r0 - r4) << 13) + round;
+    let (a0, a3) = (sum + high, sum - high);
+    let (a1, a2) = (difference + low, difference - low);
+
+    let (z1, z2, z3, z4) = (r7 + r1, r5 + r3, r7 + r3, r5 + r1);
+    let z5 = by(z3 + z4, 9633);
+    let (z1, z2) = (by(z1, 7373), by(z2, 20995));
+    let (z3, z4) = (z5 - by(z3, 16069), z5 - by(z4, 3196));
+    let b0 = by(r7, 2446) - z1 + z3;
+    let b1 = by(r5, 16819) - z2 + z4;
+    let b2 = by(r3, 25172) - z2 + z3;
+    let b3 = by(r1, 12299) - z1 + z4;
+    [
+        (a0 + b3) >> shift,
+        (a1 + b2) >> shift,
+        (a2 + b1) >> shift,
+        (a3 + b0) >> shift,
+        (a3 - b0) >> shift,
+        (a2 - b1) >> shift,
+        (a1 - b2) >> shift,
+        (a0 - b3) >> shift,
+    ]
+}
+
+/// Swaps the rows and columns of a block.
+#[inline]
+pub fn turn(rows: [i16x8; 8]) -> [i16x8; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let ((a0, a1), (a2, a3)) = (r0.interleave(r4), r1.interleave(r5));
+    let ((a4, a5), (a6, a7)) = (r2.interleave(r6), r3.interleave(r7));
+    let ((b0, b1), (b2, b3)) = (a0.interleave(a4), a1.interleave(a5));
+    let ((b4, b5), (b6, b7)) = (a2.interleave(a6), a3.interleave(a7));
+    let ((c0, c1), (c2, c3)) = (b0.interleave(b4), b1.interleave(b5));
+    let ((c4, c5), (c6, c7)) = (b2.interleave(b6), b3.interleave(b7));
+    [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+/// Turns coefficients into the bytes of `strip`, which has eight rows, from the column `left` on.
+#[inline]
+fn show_block(block: &Block, factors: &[i32; 64], strip: &mut [u8], stride: usize, left: usize) {
+    let [corner, ..] = *block;
+    if block.iter().skip(1).all(|place| *place == 0) {
+        let [factor, ..] = *factors;
+        let byte = (((i32::from(corner) * factor + 4) >> 3) + 128).clamp(0, 255) as u8;
+        for row in 0..8usize {
+            let start = row * stride + left;
+            strip.get_mut(start..start + 8).unwrap_or(&mut []).fill(byte);
+        }
+        return;
+    }
+    let mut rows = [i32x8::splat(0); 8];
+    let (blocks, factors) = (block.as_chunks::<8>().0, factors.as_chunks::<8>().0);
+    for (row, (places, factors)) in rows.iter_mut().zip(blocks.iter().zip(factors.iter())) {
+        *row = i16x8::from_array(*places).cast::<i32>() * i32x8::from_array(*factors);
+    }
+    let rows = turn(transform(rows, 11).map(|row: i32x8| row.cast::<i16>()));
+    let rows = transform(rows.map(|row: i16x8| row.cast::<i32>()), 18);
+    for (row, values) in rows.iter().enumerate() {
+        let start = row * stride + left;
+        let bytes = (*values + i32x8::splat(128)).simd_clamp(i32x8::splat(0), i32x8::splat(255)).cast::<u8>();
+        if let Some(places) = strip.get_mut(start..start + 8) {
+            places.copy_from_slice(&bytes.to_array());
+        }
+    }
+}
+
+impl Component {
+    /// Turns rows of blocks into bytes. The first is the row `top` of the plane.
+    fn show(&mut self, table: &[u16; 64], top: usize) {
+        let mut factors = [0i32; 64];
+        for (index, factor) in table.iter().enumerate() {
+            if let Some(factor_place) = factors.get_mut(place(index)) {
+                *factor_place = i32::from(*factor);
+            }
+        }
+        let stride = self.plane.stride;
+        for (row, blocks) in self.blocks.chunks_exact(self.columns.max(1)).enumerate() {
+            let start = (top + row) * 8 * stride;
+            let Some(strip) = self.plane.data.get_mut(start..start + 8 * stride) else { return };
+            for (column, block) in blocks.iter().enumerate() {
+                show_block(block, &factors, strip, stride, column * 8);
+            }
+        }
+    }
+}
+
+fn read_block(block: &mut Block, light: &Code, detail: &Code, last: &mut i32, bits: &mut Bits<'_>) -> Option<()> {
+    let count = u32::from(light.next(bits)?).min(16);
+    *last += bits.take_signed(count);
+    if let Some(corner) = block.first_mut() {
+        *corner = *last as i16;
+    }
+    let mut index = 1usize;
+    while index < 64 {
+        let symbol = detail.next(bits)?;
+        let count = u32::from(symbol & 15);
+        let zeros = usize::from(symbol >> 4);
+        if count == 0 {
+            if zeros < 15 {
+                break;
+            }
+            index += 16;
+            continue;
+        }
+        index += zeros;
+        let value = bits.take_signed(count);
+        if let Some(target) = ZIGZAG.get(index) && let Some(target) = block.get_mut(usize::from(*target)) {
+            *target = value as i16;
+        }
+        index += 1;
+    }
+    Some(())
+}
+
+/// The first bits of the details of a block.
+fn read_details(block: &mut Block, detail: &Code, scan: Scan, ended: &mut u32, bits: &mut Bits<'_>) -> Option<()> {
+    if *ended > 0 {
+        *ended -= 1;
+        return Some(());
+    }
+    let mut index = scan.first;
+    while index <= scan.last {
+        let symbol = detail.next(bits)?;
+        let count = u32::from(symbol & 15);
+        let zeros = u32::from(symbol >> 4);
+        if count == 0 {
+            if zeros < 15 {
+                *ended = (1 << zeros) - 1 + bits.take(zeros) as u32;
+                break;
+            }
+            index += 16;
+            continue;
+        }
+        index += zeros as usize;
+        let value = bits.take_signed(count) << scan.low;
+        if index < 64 && let Some(target) = block.get_mut(place(index)) {
+            *target = value as i16;
+        }
+        index += 1;
+    }
+    Some(())
+}
+
+/// One more bit of the details of a block.
+fn refine_details(block: &mut Block, detail: &Code, scan: Scan, ended: &mut u32, bits: &mut Bits<'_>) -> Option<()> {
+    let bit = 1i16 << scan.low;
+    let refine = |target: &mut i16, bits: &mut Bits<'_>| {
+        if bits.take_one() && *target & bit == 0 {
+            *target += if *target > 0 { bit } else { -bit };
+        }
+    };
+    let mut index = scan.first;
+    if *ended == 0 {
+        while index <= scan.last {
+            let symbol = detail.next(bits)?;
+            let mut zeros = u32::from(symbol >> 4);
+            let mut value = 0i16;
+            if symbol & 15 != 0 {
+                value = if bits.take_one() { bit } else { -bit };
+            } else if zeros < 15 {
+                bits.fill();
+                *ended = (1 << zeros) + bits.take(zeros) as u32;
+                break;
+            }
+            while index <= scan.last {
+                let Some(target) = block.get_mut(place(index)) else { break };
+                index += 1;
+                if *target != 0 {
+                    refine(target, bits);
+                } else if zeros == 0 {
+                    *target = value;
+                    break;
+                } else {
+                    zeros -= 1;
+                }
+            }
+        }
+    }
+    if *ended > 0 {
+        while index <= scan.last {
+            if let Some(target) = block.get_mut(place(index)) && *target != 0 {
+                refine(target, bits);
+            }
+            index += 1;
+        }
+        *ended -= 1;
+    }
+    Some(())
+}
+
+/// What a scan does to one of its components.
+#[derive(Drop)]
+struct Turn {
+    component: usize,
+    light: usize,
+    detail: usize,
+}
+
+impl Decoder {
+    fn read_frame(&mut self, segment: &[u8]) -> Option<()> {
+        let mut reader = Reader::new(segment);
+        if reader.byte()? != 8 || !self.components.is_empty() {
+            return None;
+        }
+        self.height = usize::from(reader.u16()?);
+        self.width = usize::from(reader.u16()?);
+        let count = usize::from(reader.byte()?);
+        if self.width == 0 || self.height == 0 || self.width * self.height > picture::MAX_PIXELS {
+            return None;
+        }
+        if !matches!(count, 1 | 3 | 4) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for _ in 0..count {
+            let id = reader.byte()?;
+            let factors = reader.byte()?;
+            let (across, down) = (usize::from(factors >> 4), usize::from(factors & 15));
+            let table = usize::from(reader.byte()?);
+            if !(1..=4).contains(&across) || !(1..=4).contains(&down) || table > 3 {
+                return None;
+            }
+            // One component alone always has units of one block.
+            let (across, down) = if count == 1 { (1, 1) } else { (across, down) };
+            parts.push((id, across, down, table));
+        }
+        let finest = self.finest(&parts);
+        let (units_across, units_down) = (self.width.div_ceil(8 * finest.0), self.height.div_ceil(8 * finest.1));
+        for (id, across, down, table) in parts {
+            let (columns, rows) = (units_across * across, units_down * down);
+            let held = if self.is_progressive { rows } else { down };
+            let mut plane = Plane::new(columns * 8, rows * 8, across, down);
+            plane.width = (self.width * across).div_ceil(finest.0);
+            plane.height = (self.height * down).div_ceil(finest.1);
+            let blocks = vec![[0i16; 64]; columns * held];
+            self.components.push(Component { id, across, down, table, columns, rows, blocks, plane });
+        }
+        Some(())
+    }
+
+    fn finest(&self, parts: &[(u8, usize, usize, usize)]) -> (usize, usize) {
+        let mut finest = (1usize, 1usize);
+        for (_, across, down, _) in parts {
+            finest = (finest.0.max(*across), finest.1.max(*down));
+        }
+        finest
+    }
+
+    fn read_tables(&mut self, segment: &[u8]) -> Option<()> {
+        let mut reader = Reader::new(segment);
+        while let Some(kind) = reader.byte() {
+            let mut table = [0u16; 64];
+            for place in table.iter_mut() {
+                *place = if kind >> 4 == 0 { u16::from(reader.byte()?) } else { reader.u16()? };
+            }
+            *self.tables.get_mut(usize::from(kind & 15))? = Some(table);
+        }
+        Some(())
+    }
+
+    fn read_codes(&mut self, segment: &[u8]) -> Option<()> {
+        let mut reader = Reader::new(segment);
+        while let Some(kind) = reader.byte() {
+            let codes = if kind >> 4 == 0 { &mut self.codes } else { &mut self.detail_codes };
+            let code = Code::read(&mut reader)?;
+            *codes.get_mut(usize::from(kind & 15))? = Some(code);
+        }
+        Some(())
+    }
+
+    /// Notes what programs have to say.
+    fn read_note(&mut self, mark: u8, segment: &[u8]) {
+        if mark == 0xe1 && let Some(exif) = segment.strip_prefix(b"Exif\0\0") {
+            if self.extras.exif.is_empty() {
+                self.extras.exif = exif.to_vec();
+            }
+        } else if mark == 0xe1 && let Some(xmp) = segment.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0") {
+            self.extras.xmp = xmp.to_vec();
+        } else if mark == 0xe2 && let Some(rest) = segment.strip_prefix(b"ICC_PROFILE\0") {
+            if let [number, _, part @ ..] = rest {
+                self.profile_parts.push((*number, part.to_vec()));
+            }
+        } else if mark == 0xee && let Some(rest) = segment.strip_prefix(b"Adobe") {
+            self.transform = rest.get(6).copied();
+        }
+    }
+
+    /// Reads a scan, and gives what follows it.
+    fn read_scan<'a>(&mut self, segment: &[u8], rest: &'a [u8]) -> Option<&'a [u8]> {
+        let mut reader = Reader::new(segment);
+        let count = usize::from(reader.byte()?);
+        let mut turns = Vec::new();
+        for _ in 0..count {
+            let id = reader.byte()?;
+            let codes = reader.byte()?;
+            let component = self.components.iter().position(|component| component.id == id)?;
+            turns.push(Turn { component, light: usize::from(codes >> 4), detail: usize::from(codes & 15) });
+        }
+        let (first, last) = (usize::from(reader.byte()?), usize::from(reader.byte()?).min(63));
+        let precision = reader.byte()?;
+        let scan = if self.is_progressive {
+            Scan { first, last, high: u32::from(precision >> 4), low: u32::from(precision & 15).min(13) }
+        } else {
+            Scan { first: 0, last: 63, high: 0, low: 0 }
+        };
+        let mut bits = Bits { rest, pending: 0, count: 0 };
+        let single = match turns.as_slice() {
+            [turn] => Some(turn.component),
+            [] => return None,
+            _ => None,
+        };
+        let (columns, rows) = match single.and_then(|index| self.components.get(index)) {
+            Some(alone) => (alone.plane.width.div_ceil(8), alone.plane.height.div_ceil(8)),
+            None => {
+                let first = self.components.first()?;
+                (first.columns / first.across, first.rows / first.down)
+            }
+        };
+        let mut lasts = [0i32; 4];
+        let mut ended = 0u32;
+        let mut until_restart = self.restart;
+        let mut is_broken = false;
+        for row in 0..rows {
+            for column in 0..columns {
+                if self.restart > 0 && until_restart == 0 {
+                    bits.restart();
+                    lasts = [0; 4];
+                    ended = 0;
+                    until_restart = self.restart;
+                    is_broken = false;
+                }
+                until_restart = until_restart.wrapping_sub(1);
+                if is_broken {
+                    continue;
+                }
+                let unit = (row, column, single.is_some());
+                is_broken = self.read_unit(&turns, unit, scan, &mut lasts, &mut ended, &mut bits).is_none();
+            }
+            if !self.is_progressive {
+                self.show_rows(&turns, row, single.is_some());
+            }
+        }
+        Some(bits.rest)
+    }
+
+    #[inline]
+    fn read_unit(
+        &mut self,
+        turns: &[Turn],
+        unit: (usize, usize, bool),
+        scan: Scan,
+        lasts: &mut [i32; 4],
+        ended: &mut u32,
+        bits: &mut Bits<'_>,
+    ) -> Option<()> {
+        let (row, column, is_single) = unit;
+        for (turn, last) in turns.iter().zip(lasts.iter_mut()) {
+            let component = self.components.get_mut(turn.component)?;
+            let light = self.codes.get(turn.light)?.as_ref();
+            let detail = self.detail_codes.get(turn.detail)?.as_ref();
+            let (across, down) = if is_single { (1, 1) } else { (component.across, component.down) };
+            // Only one row of units is held if there are no more scans.
+            let top = match (self.is_progressive, is_single) {
+                (true, _) => row * down,
+                (false, true) => row % component.down,
+                (false, false) => 0,
+            };
+            for y in 0..down {
+                for x in 0..across {
+                    let index = (top + y) * component.columns + column * across + x;
+                    let block = component.blocks.get_mut(index)?;
+                    if !self.is_progressive {
+                        read_block(block, light?, detail?, last, bits)?;
+                    } else if scan.first > 0 {
+                        if scan.high == 0 {
+                            read_details(block, detail?, scan, ended, bits)?;
+                        } else {
+                            refine_details(block, detail?, scan, ended, bits)?;
+                        }
+                    } else if scan.high == 0 {
+                        let count = u32::from(light?.next(bits)?).min(16);
+                        *last += bits.take_signed(count);
+                        *block.first_mut()? = (*last << scan.low) as i16;
+                    } else if bits.take_one() {
+                        *block.first_mut()? |= 1i16 << scan.low;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Shows the row of units that has just been read, unless more of it is to come.
+    fn show_rows(&mut self, turns: &[Turn], row: usize, is_single: bool) {
+        for turn in turns {
+            let Some(component) = self.components.get_mut(turn.component) else { return };
+            let is_end = !is_single
+                || row % component.down == component.down - 1
+                || row + 1 == component.plane.height.div_ceil(8);
+            if !is_end {
+                continue;
+            }
+            let top = if is_single { row / component.down * component.down } else { row * component.down };
+            if let Some(Some(table)) = self.tables.get(component.table) {
+                component.show(table, top);
+            }
+            component.blocks.fill([0i16; 64]);
+        }
+    }
+
+    fn read(&mut self, file: &[u8]) -> Option<()> {
+        let mut rest = file.strip_prefix(&[0xff, 0xd8])?;
+        let mut has_scan = false;
+        loop {
+            // Goes on to the next mark, and passes over anything else.
+            let Some(start) = rest.iter().position(|byte| *byte == 255) else { break };
+            rest = rest.get(start..)?;
+            let [_, mark, later @ ..] = rest else { break };
+            if matches!(mark, 0 | 255 | 1 | 0xd0..=0xd8) {
+                rest = rest.get(if *mark == 255 { 1 } else { 2 }..)?;
+                continue;
+            }
+            if *mark == 0xd9 {
+                break;
+            }
+            let mut reader = Reader::new(later);
+            let Some(length) = reader.u16() else { break };
+            let Some(segment) = reader.take(usize::from(length).checked_sub(2)?) else { break };
+            rest = reader.rest();
+            match *mark {
+                0xc0 | 0xc1 | 0xc2 => {
+                    self.is_progressive = *mark == 0xc2;
+                    self.read_frame(segment)?;
+                }
+                0xc4 => self.read_codes(segment)?,
+                0xc3 | 0xc5..=0xcf => return None,
+                0xdb => self.read_tables(segment)?,
+                0xdd => self.restart = usize::from(Reader::new(segment).u16()?),
+                0xda => {
+                    if self.components.is_empty() {
+                        return None;
+                    }
+                    rest = self.read_scan(segment, rest)?;
+                    has_scan = true;
+                }
+                0xe0..=0xef => self.read_note(*mark, segment),
+                _ => {}
+            }
+        }
+        if !has_scan {
+            return None;
+        }
+        if self.is_progressive {
+            for component in &mut self.components {
+                let table = self.tables.get(component.table)?.as_ref()?;
+                component.show(table, 0);
+            }
+        }
+        Some(())
+    }
+}
+
+/// Turns red, green and blue, or cyan, magenta, yellow and black, into what the others have.
+fn change_colors(width: usize, height: usize, planes: &[Plane], is_plain: bool) -> Vec<Plane> {
+    let mut finest = (1usize, 1usize);
+    for plane in planes {
+        finest = (finest.0.max(plane.across), finest.1.max(plane.down));
+    }
+    let mut result = vec![Plane::new(width, height, 1, 1), Plane::new(width, height, 1, 1), Plane::new(width, height, 1, 1)];
+    for y in 0..height {
+        for x in 0..width {
+            let part = |index: usize| {
+                let Some(plane) = planes.get(index) else { return 255i32 };
+                let row = plane.row(y * plane.down / finest.1);
+                i32::from(row.get(x * plane.across / finest.0).copied().unwrap_or(0))
+            };
+            let [red, green, blue] = if is_plain {
+                [part(0), part(1), part(2)]
+            } else {
+                picture::color_of(part(0), part(1), part(2)).map(|color: i32| 255 - color)
+            };
+            let black = part(3);
+            let (red, green, blue) = (red * black / 255, green * black / 255, blue * black / 255);
+            let values = [
+                (19595 * red + 38470 * green + 7471 * blue + 32768) >> 16,
+                ((-11059 * red - 21709 * green + 32768 * blue + 32768) >> 16) + 128,
+                ((32768 * red - 27439 * green - 5329 * blue + 32768) >> 16) + 128,
+            ];
+            for (plane, value) in result.iter_mut().zip(values) {
+                if let Some(byte) = plane.row_mut(y).get_mut(x) {
+                    *byte = value.clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Reads a picture as far as it can be read. Gives nothing if it isn't one.
+pub fn read(file: &[u8]) -> Option<Picture> {
+    let mut decoder = Decoder {
+        width: 0,
+        height: 0,
+        is_progressive: false,
+        components: Vec::new(),
+        tables: [None, None, None, None],
+        codes: [None, None, None, None],
+        detail_codes: [None, None, None, None],
+        restart: 0,
+        transform: None,
+        extras: Extras { exif: Vec::new(), profile: Vec::new(), xmp: Vec::new() },
+        profile_parts: Vec::new(),
+    };
+    decoder.read(file)?;
+    let Decoder { width, height, components, transform, mut extras, mut profile_parts, .. } = decoder;
+    profile_parts.sort_by_key(|(number, _)| *number);
+    for (_, part) in &profile_parts {
+        extras.profile.extend_from_slice(part);
+    }
+    let ids: Vec<u8> = components.iter().map(|component| component.id).collect();
+    let mut planes: Vec<Plane> = Vec::new();
+    for component in components {
+        let Component { plane, .. } = component;
+        planes.push(plane);
+    }
+    let is_plain = match planes.len() {
+        3 => transform == Some(0) || transform.is_none() && ids.as_slice() == b"RGB",
+        4 => transform != Some(2),
+        _ => false,
+    };
+    if planes.len() == 4 || is_plain {
+        planes = change_colors(width, height, &planes, is_plain);
+    }
+    Some(Picture { width, height, planes, extras })
+}

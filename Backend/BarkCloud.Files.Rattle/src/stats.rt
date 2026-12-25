@@ -1,0 +1,365 @@
+//! How much is stored: by a user, on the disk and in the buckets.
+
+use crate::api::Reply;
+use crate::app::App;
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::log;
+use crate::pg::Parameter;
+use crate::proto::{Arguments, Message};
+use crate::s3::Profile;
+use crate::service::Call;
+use crate::text;
+use crate::uploads;
+use crate::uri;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::linux;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+const STACK_SIZE: usize = 1_048_576;
+const REFRESH_AFTER: i64 = 30 * clock::MINUTE;
+const RETRY_AFTER: i64 = 5 * clock::MINUTE;
+const USUAL_PATH: &str = "/mnt/minio-data";
+/// More would mean that the folders make a circle.
+const MAX_DEPTH: usize = 64;
+
+#[derive(Drop, Clone)]
+struct Known<T> {
+    value: Option<T>,
+    state: &'static str,
+    updated_at: Option<i64>,
+    tried_at: Option<i64>,
+    is_running: bool,
+}
+
+/// `StorageStatsCache`: what takes long to measure is measured now and then, on a thread of its own.
+#[derive(Drop)]
+struct Cache<T> {
+    known: Mutex<Known<T>>,
+    changed: Condvar,
+}
+
+impl<T: Clone + Drop> Cache<T> {
+    fn new() -> Cache<T> {
+        let known = Known { value: None, state: "loading", updated_at: None, tried_at: None, is_running: false };
+        Cache { known: Mutex::new(known), changed: Condvar::new() }
+    }
+
+    /// Whether the caller has to measure anew.
+    #[unconfined]
+    fn begin(&self) -> bool {
+        let mut known = self.known.lock();
+        let pause = if known.state == "error" { RETRY_AFTER } else { REFRESH_AFTER };
+        let is_due = known.tried_at.is_none_or(|at| clock::now().saturating_sub(at) >= pause);
+        if known.is_running || !is_due {
+            return false;
+        }
+        known.state = if known.value.is_none() { "loading" } else { "refreshing" };
+        known.is_running = true;
+        true
+    }
+
+    #[unconfined]
+    fn end(&self, result: Result<T, Failure>, name: &str) {
+        let now = clock::now();
+        {
+            let mut known = self.known.lock();
+            known.tried_at = Some(now);
+            known.is_running = false;
+            match result {
+                Ok(value) => {
+                    known.value = Some(value);
+                    known.updated_at = Some(now);
+                    known.state = "ready";
+                }
+                Err(failure) => {
+                    known.state = "error";
+                    let why = failure.message();
+                    log::warning(name, &format!("Обновление статистики не выполнено; сохраняем последний замер. {why}"));
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// What is known, after the measurement that goes on now if the caller wants to wait for it.
+    #[unconfined]
+    fn get(&self, waits: bool) -> Known<T> {
+        loop {
+            let known = self.known.lock();
+            if !waits || !known.is_running {
+                return known.clone();
+            }
+            let listener = self.changed.listen();
+            known.unlock();
+            listener.wait();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Disk {
+    total: i64,
+    /// Without the files of S3.
+    used: i64,
+    by_s3: i64,
+}
+
+#[derive(Drop, Clone)]
+struct Group {
+    id: String,
+    name: String,
+    used: i64,
+    quota: i64,
+    is_ungrouped: bool,
+    unmeasured: i32,
+}
+
+#[derive(Drop)]
+pub struct Stats {
+    disk: Cache<Disk>,
+    /// Empty if there is nothing to measure.
+    buckets: Cache<Vec<Group>>,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        Stats { disk: Cache::new(), buckets: Cache::new() }
+    }
+}
+
+// The disk
+
+/// How many bytes the files below a folder have. What can't be read is left out.
+#[unconfined]
+fn folder_size(path: &str, depth: usize) -> i64 {
+    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    let mut total = 0i64;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if depth < MAX_DEPTH && let Some(name) = entry.file_name().to_str() {
+                total = total.saturating_add(folder_size(&format!("{path}/{name}"), depth.saturating_add(1)));
+            }
+        } else if let Ok(metadata) = entry.metadata() {
+            total = total.saturating_add(i64::try_from(metadata.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
+/// The size of the disk that a path lies on, and how much of it a user may still take.
+#[unconfined]
+fn disk_of(path: &str) -> Option<(i64, i64)> {
+    let mut path = path;
+    loop {
+        let mut name = if path.is_empty() { b"/".to_vec() } else { path.as_bytes().to_vec() };
+        name.push(0);
+        let mut found = [0u8; 120];
+        if linux::statfs(&name, &mut found) == 0 {
+            let field = |place: usize| {
+                let mut value = 0i64;
+                for (index, byte) in found.iter().skip(place).take(8).enumerate() {
+                    let shift = u32::try_from(index).unwrap_or(0).wrapping_mul(8);
+                    value |= i64::from(*byte).wrapping_shl(shift);
+                }
+                value
+            };
+            let block = field(72);
+            return Some((field(16).saturating_mul(block), field(32).saturating_mul(block)));
+        }
+        if path.is_empty() {
+            return None;
+        }
+        // The folder need not exist.
+        path = path.rsplit_once("/").unwrap_or(("", "")).0;
+    }
+}
+
+#[unconfined]
+fn measure_disk(app: &App) -> Result<Disk, Failure> {
+    let configured = app.config.text("StorageProbe:Path");
+    let path = if text::is_blank(&configured) { USUAL_PATH } else { configured.as_str() };
+    let path = path.trim_end_matches('/');
+    let Some((total, available)) = disk_of(path) else { return failure::other("statfs failed") };
+    let by_s3 = folder_size(path, 0);
+    Ok(Disk { total, used: total.saturating_sub(available).max(0).saturating_sub(by_s3).max(0), by_s3 })
+}
+
+// The buckets
+
+/// An endpoint, whose case doesn't matter, and a name.
+type Key = (String, String);
+
+#[derive(Drop)]
+struct Bucket<'a> {
+    is_active: bool,
+    profiles: Vec<&'a Profile>,
+}
+
+/// Through the first of its profiles that works.
+#[unconfined]
+fn measure(app: &App, name: &str, bucket: &Bucket<'_>) -> Result<i64, Failure> {
+    for profile in &bucket.profiles {
+        if let Ok(size) = app.storage.bucket_size(profile) {
+            return Ok(size);
+        }
+    }
+    failure::other(&format!("Не удалось получить размер S3-бакета '{name}' через доступные профили."))
+}
+
+#[unconfined]
+fn measure_buckets(app: &App) -> Result<Vec<Group>, Failure> {
+    let mut buckets: BTreeMap<Key, Bucket<'_>> = BTreeMap::new();
+    for profile in app.storage.profiles() {
+        let key = (text::to_lower(&profile.endpoint), profile.bucket.clone());
+        let bucket = buckets.entry(key).or_insert(Bucket { is_active: false, profiles: Vec::new() });
+        bucket.is_active = bucket.is_active || (profile.is_active && !profile.is_legacy);
+        bucket.profiles.push(profile);
+    }
+    let mut groups: Vec<(Group, Vec<Key>)> = Vec::new();
+    let mut grouped: Vec<Key> = Vec::new();
+    for id in app.config.children("StorageQuotaGroups") {
+        let prefix = format!("StorageQuotaGroups:{id}");
+        let mut keys: Vec<Key> = Vec::new();
+        for index in app.config.children(&format!("{prefix}:Buckets")) {
+            let url = app.config.text(&format!("{prefix}:Buckets:{index}:ServiceUrl"));
+            let Ok(endpoint) = uri::normalize_endpoint(&url, false) else {
+                return failure::other("Invalid URI");
+            };
+            let key = (text::to_lower(&endpoint), app.config.text(&format!("{prefix}:Buckets:{index}:BucketName")));
+            grouped.push(key.clone());
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let group = Group {
+            id,
+            name: app.config.text(&format!("{prefix}:Name")),
+            used: 0,
+            quota: text::parse_long(&app.config.text(&format!("{prefix}:QuotaBytes"))).unwrap_or(0),
+            is_ungrouped: false,
+            unmeasured: 0,
+        };
+        groups.push((group, keys));
+    }
+    groups.sort_by(|(one, _), (other, _)| one.name.encode_utf16().cmp(other.name.encode_utf16()));
+
+    let mut sizes: BTreeMap<Key, i64> = BTreeMap::new();
+    let mut rest: Option<i64> = None;
+    for (key, bucket) in &buckets {
+        let is_grouped = grouped.contains(key);
+        if !is_grouped && !bucket.is_active {
+            continue;
+        }
+        match measure(app, &key.1, bucket) {
+            Ok(size) if is_grouped => {
+                sizes.insert(key.clone(), size);
+            }
+            Ok(size) => rest = Some(rest.unwrap_or(0).saturating_add(size)),
+            Err(failure) if is_grouped && !bucket.is_active => log::warning(
+                "S3StorageStatsProvider",
+                &format!("Бакет без активного не-legacy профиля; учёт группы будет неполным. {}", failure.message()),
+            ),
+            Err(failure) => return Err(failure),
+        }
+    }
+    let mut found = Vec::new();
+    for (mut group, keys) in groups {
+        for key in &keys {
+            match sizes.get(key) {
+                Some(size) => group.used = group.used.saturating_add(*size),
+                None => group.unmeasured = group.unmeasured.saturating_add(1),
+            }
+        }
+        found.push(group);
+    }
+    if let Some(used) = rest {
+        let name = "Без группы".to_string();
+        found.push(Group { id: String::new(), name, used, quota: 0, is_ungrouped: true, unmeasured: 0 });
+    }
+    Ok(found)
+}
+
+/// Starts to measure what is out of date.
+#[unconfined]
+fn refresh(app: &Arc<App>) {
+    if app.stats.disk.begin() {
+        let app = app.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || {
+            app.stats.disk.end(measure_disk(&app), "PhysicalStorageStatsProvider");
+        });
+    }
+    if app.stats.buckets.begin() {
+        let app = app.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || {
+            app.stats.buckets.end(measure_buckets(&app), "S3StorageStatsProvider");
+        });
+    }
+}
+
+#[unconfined]
+pub fn warm_up(app: &Arc<App>) {
+    refresh(app);
+}
+
+#[unconfined]
+pub fn get_user_storage_info(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (app, owner) = (call.app, call.user);
+    let waits = !request.bool(1);
+    refresh(app);
+    let disk = app.stats.disk.get(waits && app.stats.disk.get(false).value.is_none());
+    let buckets = app.stats.buckets.get(waits);
+    let limit = uploads::ask_limit(app, owner)?;
+    uploads::push_quota(call.pg, owner);
+    call.pg.push(
+        r#"SELECT "Type", sum("Size")::bigint FROM "UploadedFiles" WHERE "Uploaders" @> ARRAY[$1]::bigint[]
+            AND "Type" <> 3 AND "UploadedAt" IS NOT NULL AND "Etag" IS NOT NULL AND "Etag" <> ''
+        GROUP BY "Type" ORDER BY "Type""#,
+        &[Parameter::Long(owner)],
+    );
+    let answers = call.pg.finish()?;
+    let quota = uploads::read_quota(limit, &answers);
+
+    let mut message = Message::new();
+    message.long(1, quota.used);
+    message.long(2, quota.limit.unwrap_or(0));
+    if let Some(rows) = answers.get(2) {
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let mut shown = Message::new();
+            shown.int(1, row.int());
+            shown.long(2, row.long());
+            message.message(3, &shown);
+        }
+    }
+    if let Some(disk) = disk.value {
+        message.long(4, disk.total);
+        message.long(5, disk.used);
+        message.long(6, disk.by_s3);
+    }
+    message.long(7, quota.reserved);
+    let groups = match &buckets.value {
+        Some(groups) => groups.as_slice(),
+        None => &[],
+    };
+    message.bool(11, !groups.is_empty());
+    message.text(12, disk.state);
+    message.optional_time(13, disk.updated_at);
+    message.text(14, if buckets.state == "ready" && groups.is_empty() { "not_configured" } else { buckets.state });
+    message.optional_time(15, buckets.updated_at);
+    for group in groups {
+        let mut shown = Message::new();
+        shown.text(1, &group.id);
+        shown.text(2, &group.name);
+        shown.long(3, group.used);
+        shown.long(4, group.quota);
+        shown.bool(5, group.is_ungrouped);
+        shown.int(6, group.unmeasured);
+        message.message(16, &shown);
+    }
+    Ok(message)
+}

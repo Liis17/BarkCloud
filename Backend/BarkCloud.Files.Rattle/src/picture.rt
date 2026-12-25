@@ -1,0 +1,511 @@
+//! Pictures in memory: resizing, blurring, and the colors that stand in for them.
+//!
+//! A picture is kept as it is in a JPEG: a plane of brightness and two of color, which are often coarser. So most of
+//! what we do never leaves that form.
+
+use std::simd::prelude::*;
+
+/// `ImageCompressor.MaximumDecodedPixels`.
+pub const MAX_PIXELS: usize = 200_000_000;
+
+/// The shift of weights that add up to one.
+const ONE: u32 = 14;
+/// How many bits of a fraction are kept between the two passes.
+const FRACTION: u32 = 6;
+
+#[derive(Drop, Clone)]
+pub struct Plane {
+    pub width: usize,
+    pub height: usize,
+    /// How far the rows are from one another.
+    pub stride: usize,
+    pub data: Vec<u8>,
+    /// How fine the plane is against the others.
+    pub across: usize,
+    pub down: usize,
+}
+
+/// What the picture carries along: its `Exif`, its color profile and its XMP, each as in a JPEG.
+#[derive(Drop, Clone)]
+pub struct Extras {
+    pub exif: Vec<u8>,
+    pub profile: Vec<u8>,
+    pub xmp: Vec<u8>,
+}
+
+#[derive(Drop, Clone)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    /// The brightness, and maybe blue and red.
+    pub planes: Vec<Plane>,
+    pub extras: Extras,
+}
+
+/// A part of a picture that is resized as a whole.
+#[derive(Clone, Copy)]
+struct Window {
+    /// The size of the whole result.
+    full: f64,
+    /// Where the part starts in it.
+    start: f64,
+    size: usize,
+}
+
+impl Plane {
+    pub fn new(width: usize, height: usize, across: usize, down: usize) -> Plane {
+        Plane { width, height, stride: width, data: vec![0u8; width.saturating_mul(height)], across, down }
+    }
+
+    #[inline]
+    pub fn row(&self, y: usize) -> &[u8] {
+        let start = y.wrapping_mul(self.stride);
+        self.data.get(start..start.wrapping_add(self.width)).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        let start = y.wrapping_mul(self.stride);
+        self.data.get_mut(start..start.wrapping_add(self.width)).unwrap_or(&mut [])
+    }
+}
+
+/// For every place of a line, the weights of the places that it is made of.
+#[derive(Drop)]
+struct Kernel {
+    /// A multiple of eight.
+    taps: usize,
+    starts: Vec<usize>,
+    weights: Vec<i32>,
+}
+
+/// The bicubic curve of Catmull and Rom.
+fn bicubic(distance: f64) -> f64 {
+    let x = distance.abs();
+    if x <= 1.0 {
+        1.0 + x * x * (1.5 * x - 2.5)
+    } else if x < 2.0 {
+        2.0 + x * (-4.0 + x * (2.5 - 0.5 * x))
+    } else {
+        0.0
+    }
+}
+
+impl Kernel {
+    /// Takes each place's weights from a curve that has ended at `reach` from its middle.
+    fn new<M: FnMut(usize) -> f64 + Drop, C: FnMut(f64) -> f64 + Drop>(
+        size: usize,
+        source: usize,
+        reach: f64,
+        mut middle: M,
+        mut curve: C,
+    ) -> Kernel {
+        let taps = ((reach * 2.0) as usize + 2).next_multiple_of(8);
+        let mut kernel = Kernel { taps, starts: Vec::with_capacity(size), weights: Vec::with_capacity(size * taps) };
+        let last = source.saturating_sub(1) as f64;
+        for index in 0..size {
+            let middle = middle(index);
+            let start = (middle - reach).ceil().max(0.0).min(last) as usize;
+            let end = (middle + reach).floor().max(0.0).min(last) as usize;
+            let mut weights = Vec::with_capacity(taps);
+            for place in start..=end {
+                weights.push(curve(place as f64 - middle));
+            }
+            let sum: f64 = weights.iter().copied().sum();
+            let scale = if sum == 0.0 { 0.0 } else { f64::from(1i32 << ONE) / sum };
+            let mut left = 1i32 << ONE;
+            let mut highest = (0usize, 0i32);
+            let base = kernel.weights.len();
+            for (tap, weight) in weights.iter().enumerate().take(taps) {
+                let weight = (weight * scale).round_ties_even() as i32;
+                left -= weight;
+                if weight > highest.1 {
+                    highest = (tap, weight);
+                }
+                kernel.weights.push(weight);
+            }
+            // The rounded weights still have to add up to one.
+            if let Some(weight) = kernel.weights.get_mut(base + highest.0) {
+                *weight += left;
+            }
+            kernel.weights.resize(base + taps, 0);
+            kernel.starts.push(start);
+        }
+        kernel
+    }
+
+    /// Resizes a line of `source` places that are `scale` places of the result apart.
+    fn resize(window: Window, whole: f64, source: usize) -> Kernel {
+        let ratio = whole / window.full;
+        let scale = ratio.max(1.0);
+        let start = window.start;
+        Kernel::new(
+            window.size,
+            source,
+            (2.0 * scale).ceil(),
+            |index: usize| (index as f64 + start + 0.5) * ratio - 0.5,
+            |distance: f64| bicubic(distance / scale),
+        )
+    }
+
+    fn blur(size: usize, sigma: f64) -> Kernel {
+        let factor = -0.5 / (sigma * sigma);
+        Kernel::new(
+            size,
+            size,
+            (3.0 * sigma).ceil(),
+            |index: usize| index as f64,
+            |distance: f64| (distance * distance * factor).exp(),
+        )
+    }
+
+    fn weights(&self, index: usize) -> (usize, &[i32]) {
+        let start = index * self.taps;
+        (self.starts.get(index).copied().unwrap_or(0), self.weights.get(start..start + self.taps).unwrap_or(&[]))
+    }
+}
+
+/// Adds the bytes of a row to the sums.
+fn add_row(sums: &mut [i32], row: &[u8], weight: i32) {
+    let factor = i32x8::splat(weight);
+    let (blocks, rest) = sums.as_chunks_mut::<8>();
+    let (bytes, last) = row.as_chunks::<8>();
+    for (sums, bytes) in blocks.iter_mut().zip(bytes.iter()) {
+        let sum = i32x8::from_array(*sums) + u8x8::from_array(*bytes).cast::<i32>() * factor;
+        *sums = sum.to_array();
+    }
+    for (sum, byte) in rest.iter_mut().zip(last.iter()) {
+        *sum += i32::from(*byte) * weight;
+    }
+}
+
+/// Combines rows and then the places in them.
+fn apply(source: &Plane, across: &Kernel, down: &Kernel) -> Vec<u8> {
+    let (width, height) = (across.starts.len(), down.starts.len());
+    let mut result = Vec::with_capacity(width * height);
+    let padded = source.width.next_multiple_of(8);
+    let mut sums = vec![0i32; padded];
+    // What is past the end is only multiplied by zero.
+    let mut line = vec![0i16; padded + across.taps];
+    for y in 0..height {
+        sums.fill(0);
+        let (start, weights) = down.weights(y);
+        for (tap, weight) in weights.iter().enumerate() {
+            if *weight != 0 {
+                add_row(&mut sums, source.row(start + tap), *weight);
+            }
+        }
+        let half = i32x8::splat(1 << (ONE - FRACTION - 1));
+        for (places, sums) in line.as_chunks_mut::<8>().0.iter_mut().zip(sums.as_chunks::<8>().0.iter()) {
+            *places = ((i32x8::from_array(*sums) + half) >> (ONE - FRACTION) as i32).cast::<i16>().to_array();
+        }
+        for x in 0..width {
+            let (start, weights) = across.weights(x);
+            let places = line.get(start..start + across.taps).unwrap_or(&[]);
+            let mut sum = i32x8::splat(0);
+            for (places, weights) in places.as_chunks::<8>().0.iter().zip(weights.as_chunks::<8>().0.iter()) {
+                sum += i16x8::from_array(*places).cast::<i32>() * i32x8::from_array(*weights);
+            }
+            let value = (sum.reduce_sum() + (1 << (ONE + FRACTION - 1))) >> (ONE + FRACTION);
+            result.push(value.clamp(0, 255) as u8);
+        }
+    }
+    result
+}
+
+/// `MathF.Round` of a product, at least one.
+fn scaled(size: usize, factor: f32) -> usize {
+    ((size as f32 * factor).round_ties_even() as usize).max(1)
+}
+
+/// The size of a picture within a box, as `ResizeMode.Max` has it. A box without a height only limits the width.
+pub fn size_within(width: usize, height: usize, box_width: usize, box_height: usize) -> (usize, usize) {
+    let across = box_width as f32 / width as f32;
+    let box_height = if box_height == 0 { scaled(height, across) } else { box_height };
+    let down = box_height as f32 / height as f32;
+    if (height as f32 / width as f32) < box_height as f32 / box_width as f32 {
+        (box_width, scaled(height, across))
+    } else {
+        (scaled(width, down), box_height)
+    }
+}
+
+impl Picture {
+    pub fn new(width: usize, height: usize, planes: Vec<Plane>) -> Picture {
+        let extras = Extras { exif: Vec::new(), profile: Vec::new(), xmp: Vec::new() };
+        Picture { width, height, planes, extras }
+    }
+
+    fn finest(&self) -> (usize, usize) {
+        let mut finest = (1usize, 1usize);
+        for plane in &self.planes {
+            finest = (finest.0.max(plane.across), finest.1.max(plane.down));
+        }
+        finest
+    }
+
+    /// Resizes to `width` and `height`, and gives the part of `size` that starts at `start`.
+    fn stretch(&self, width: f64, height: f64, start: (f64, f64), size: (usize, usize)) -> Picture {
+        let (across, down) = self.finest();
+        let mut planes = Vec::new();
+        for plane in &self.planes {
+            // The part of the picture's size that the plane has.
+            let part = |of: usize, all: usize| of as f64 / all as f64;
+            let (x, y) = (part(plane.across, across), part(plane.down, down));
+            let (new_width, new_height) =
+                ((size.0 * plane.across).div_ceil(across), (size.1 * plane.down).div_ceil(down));
+            let columns = Window { full: width * x, start: start.0 * x, size: new_width };
+            let rows = Window { full: height * y, start: start.1 * y, size: new_height };
+            let data = apply(
+                plane,
+                &Kernel::resize(columns, self.width as f64 * x, plane.width),
+                &Kernel::resize(rows, self.height as f64 * y, plane.height),
+            );
+            let new = Plane {
+                width: new_width,
+                height: new_height,
+                stride: new_width,
+                data,
+                across: plane.across,
+                down: plane.down,
+            };
+            planes.push(new);
+        }
+        Picture { width: size.0, height: size.1, planes, extras: self.extras.clone() }
+    }
+
+    pub fn resize(&self, width: usize, height: usize) -> Picture {
+        if (width, height) == (self.width, self.height) {
+            return self.clone();
+        }
+        self.stretch(width as f64, height as f64, (0.0, 0.0), (width, height))
+    }
+
+    /// Fills the whole size, and cuts off what is too much on both sides.
+    pub fn crop(&self, width: usize, height: usize) -> Picture {
+        let across = width as f32 / self.width as f32;
+        let down = height as f32 / self.height as f32;
+        let (full_width, full_height) = if down < across {
+            (width as f64, f64::from((self.height as f32 * across).ceil()))
+        } else {
+            (f64::from((self.width as f32 * down).ceil()), height as f64)
+        };
+        let start = (((full_width - width as f64) / 2.0).floor(), ((full_height - height as f64) / 2.0).floor());
+        self.stretch(full_width, full_height, start, (width, height))
+    }
+
+    /// `GaussianBlur`.
+    pub fn blur(&self, sigma: f64) -> Picture {
+        let (across, down) = self.finest();
+        let mut planes = Vec::new();
+        for plane in &self.planes {
+            let part = |of: usize, all: usize| sigma * of as f64 / all as f64;
+            let data = apply(
+                plane,
+                &Kernel::blur(plane.width, part(plane.across, across)),
+                &Kernel::blur(plane.height, part(plane.down, down)),
+            );
+            planes.push(Plane { data, stride: plane.width, ..plane.clone() });
+        }
+        Picture { width: self.width, height: self.height, planes, extras: self.extras.clone() }
+    }
+
+    /// Multiplies the light by 0.45, as `Brightness` does.
+    pub fn darken(&mut self) {
+        let mut middle = 0i32;
+        for plane in &mut self.planes {
+            for byte in plane.data.iter_mut() {
+                *byte = (((i32::from(*byte) - middle) * 115 + 128) >> 8).wrapping_add(middle).clamp(0, 255) as u8;
+            }
+            middle = 128;
+        }
+    }
+
+    /// Puts another picture in the middle of this one. Both have colors that are half as fine.
+    pub fn put_in_middle(&mut self, other: &Picture) {
+        let (left, top) = ((self.width - other.width) / 2, (self.height - other.height) / 2);
+        let (across, down) = self.finest();
+        for (plane, other) in self.planes.iter_mut().zip(other.planes.iter()) {
+            let (left, top) = (left * plane.across / across, top * plane.down / down);
+            for y in 0..other.height.min(plane.height.saturating_sub(top)) {
+                let row = plane.row_mut(top + y).get_mut(left..).unwrap_or(&mut []);
+                for (place, byte) in row.iter_mut().zip(other.row(y).iter()) {
+                    *place = *byte;
+                }
+            }
+        }
+    }
+
+    /// Makes the colors half as fine, or adds gray ones.
+    pub fn halve_colors(self) -> Picture {
+        let (across, down) = self.finest();
+        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let mut planes = Vec::new();
+        for index in 0..3usize {
+            let is_color = index > 0;
+            let Some(plane) = self.planes.get(index) else {
+                planes.push(Plane { data: vec![128u8; width * height], ..Plane::new(width, height, 1, 1) });
+                continue;
+            };
+            let is_fine = plane.across == across && plane.down == down;
+            let is_right = if is_color { plane.across * 2 == across && plane.down * 2 == down } else { is_fine };
+            if is_right {
+                planes.push(Plane { across: if is_color { 1 } else { 2 }, down: if is_color { 1 } else { 2 }, ..plane.clone() });
+                continue;
+            }
+            let (new_width, new_height) = if is_color { (width, height) } else { (self.width, self.height) };
+            let whole = |of: usize, by: usize, all: usize| of as f64 * by as f64 / all as f64;
+            let (full_width, full_height) = if is_color {
+                (self.width as f64 / 2.0, self.height as f64 / 2.0)
+            } else {
+                (self.width as f64, self.height as f64)
+            };
+            let columns = Window { full: full_width, start: 0.0, size: new_width };
+            let rows = Window { full: full_height, start: 0.0, size: new_height };
+            let data = apply(
+                plane,
+                &Kernel::resize(columns, whole(self.width, plane.across, across), plane.width),
+                &Kernel::resize(rows, whole(self.height, plane.down, down), plane.height),
+            );
+            let fineness = if is_color { 1 } else { 2 };
+            planes.push(Plane {
+                width: new_width,
+                height: new_height,
+                stride: new_width,
+                data,
+                across: fineness,
+                down: fineness,
+            });
+        }
+        Picture { planes, ..self }
+    }
+
+    /// The color at a place, in red, green and blue.
+    pub fn color_at(&self, x: usize, y: usize) -> [i32; 3] {
+        let (across, down) = self.finest();
+        let part = |index: usize| {
+            let Some(plane) = self.planes.get(index) else { return 128 };
+            let (x, y) = (x * plane.across / across, y * plane.down / down);
+            i32::from(plane.row(y).get(x).copied().unwrap_or(0))
+        };
+        color_of(part(0), part(1), part(2))
+    }
+}
+
+/// The red, green and blue of a color as JPEG has it.
+#[inline]
+pub fn color_of(light: i32, blue: i32, red: i32) -> [i32; 3] {
+    let (blue, red) = (blue - 128, red - 128);
+    let light = (light << 16) + (1 << 15);
+    [
+        ((light + 91881 * red) >> 16).clamp(0, 255),
+        ((light - 22554 * blue - 46802 * red) >> 16).clamp(0, 255),
+        ((light + 116130 * blue) >> 16).clamp(0, 255),
+    ]
+}
+
+/// Turns rows of red, green and blue into planes, whose colors are half as fine.
+#[derive(Drop)]
+pub struct Builder {
+    picture: Picture,
+    /// Sums of the colors of two rows.
+    blues: Vec<i32>,
+    reds: Vec<i32>,
+}
+
+impl Builder {
+    pub fn new(width: usize, height: usize) -> Builder {
+        let half = (width.div_ceil(2), height.div_ceil(2));
+        let planes = vec![Plane::new(width, height, 2, 2), Plane::new(half.0, half.1, 1, 1), Plane::new(half.0, half.1, 1, 1)];
+        Builder { picture: Picture::new(width, height, planes), blues: vec![0; half.0], reds: vec![0; half.0] }
+    }
+
+    /// Takes the row `y`. They have to come in order.
+    pub fn put(&mut self, y: usize, pixels: &[[u8; 3]]) {
+        let Some((light, colors)) = self.picture.planes.split_first_mut() else { return };
+        let light = light.row_mut(y);
+        for (place, [red, green, blue]) in light.iter_mut().zip(pixels.iter()) {
+            let (red, green, blue) = (i32::from(*red), i32::from(*green), i32::from(*blue));
+            *place = ((19595 * red + 38470 * green + 7471 * blue + 32768) >> 16) as u8;
+        }
+        let pairs = self.blues.iter_mut().zip(self.reds.iter_mut());
+        for ((blues, reds), pair) in pairs.zip(pixels.chunks(2)) {
+            let (mut red, mut green, mut blue) = (0i32, 0i32, 0i32);
+            for index in 0..2usize {
+                let [r, g, b] = pair.get(index).or(pair.first()).copied().unwrap_or([0u8; 3]);
+                red += i32::from(r);
+                green += i32::from(g);
+                blue += i32::from(b);
+            }
+            *blues += -11059 * red - 21709 * green + 32768 * blue;
+            *reds += 32768 * red - 27439 * green - 5329 * blue;
+        }
+        let is_last = y + 1 == self.picture.height;
+        if y % 2 == 0 && !is_last {
+            return;
+        }
+        // The last row counts twice if there is no other.
+        let shift = if y % 2 == 0 { 17u32 } else { 18 };
+        for (plane, sums) in colors.iter_mut().zip([&mut self.blues, &mut self.reds]) {
+            for (place, sum) in plane.row_mut(y / 2).iter_mut().zip(sums.iter_mut()) {
+                *place = (((*sum + (1 << (shift - 1))) >> shift) + 128).clamp(0, 255) as u8;
+                *sum = 0;
+            }
+        }
+    }
+
+    pub fn finish(self) -> Picture {
+        self.picture
+    }
+}
+
+#[derive(Drop)]
+pub struct Colors {
+    pub names: Vec<String>,
+    pub aspect_ratio: f64,
+}
+
+/// `ImagePlaceholderSampler`: takes nine colors, of the square in the middle or of the whole picture.
+pub fn sample_colors(picture: &Picture, orientation: u16, is_square: bool) -> Colors {
+    let is_turned = (5..=8).contains(&orientation);
+    let (width, height) =
+        if is_turned { (picture.height, picture.width) } else { (picture.width, picture.height) };
+    let color = |x: usize, y: usize| {
+        let (right, bottom) = (width - 1 - x, height - 1 - y);
+        let (x, y) = match orientation {
+            2 => (right, y),
+            3 => (right, bottom),
+            4 => (x, bottom),
+            5 => (y, x),
+            6 => (y, right),
+            7 => (bottom, right),
+            8 => (bottom, x),
+            _ => (x, y),
+        };
+        picture.color_at(x, y)
+    };
+    let side = width.min(height);
+    let (left, top, width, height) = if is_square {
+        ((width - side) / 2, (height - side) / 2, side, side)
+    } else {
+        (0, 0, width, height)
+    };
+    let mut names = Vec::new();
+    for row in 0..3usize {
+        for column in 0..3usize {
+            let (x, y) = (left + (2 * column + 1) * width / 6, top + (2 * row + 1) * height / 6);
+            let (mut sums, mut count) = ([0i32; 3], 0i32);
+            for y in y.saturating_sub(2).max(top)..(y + 3).min(top + height) {
+                for x in x.saturating_sub(2).max(left)..(x + 3).min(left + width) {
+                    let [red, green, blue] = color(x, y);
+                    let [a, b, c] = sums;
+                    sums = [a + red, b + green, c + blue];
+                    count += 1;
+                }
+            }
+            let [red, green, blue] = sums.map(|sum: i32| (sum * 2 + count) / (count * 2).max(1));
+            names.push(format!("#{red:02X}{green:02X}{blue:02X}"));
+        }
+    }
+    Colors { names, aspect_ratio: width as f64 / height as f64 }
+}

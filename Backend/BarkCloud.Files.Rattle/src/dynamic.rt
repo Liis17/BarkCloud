@@ -1,0 +1,726 @@
+//! `DynamicFolderApi`: folders that show what fits their rules.
+
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{cut, empty, one_more};
+use crate::failure::{self, Failure};
+use crate::files::{self, Detail, File};
+use crate::gallery::{self, Entries};
+use crate::id::{self, Id};
+use crate::json::Json;
+use crate::kinds;
+use crate::pg::{Connection, Parameter, Row};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::text;
+use crate::tree::{self, ROOT};
+use std::collections::HashMap;
+
+// The fields and operators of rules, as they are stored.
+const DATE: i32 = 1;
+const TAKEN_AT: i32 = 2;
+const SIZE: i32 = 3;
+const NAME: i32 = 4;
+const MEDIA_KIND: i32 = 5;
+const EXTENSION: i32 = 6;
+const WIDTH: i32 = 7;
+const HEIGHT: i32 = 8;
+const DEVICE: i32 = 9;
+const METADATA_DEVICE: i32 = 10;
+
+const WITHIN_LAST_DAYS: i32 = 1;
+const BEFORE: i32 = 2;
+const AFTER: i32 = 3;
+const GREATER: i32 = 4;
+const LESS: i32 = 5;
+const CONTAINS: i32 = 6;
+const EQUALS: i32 = 7;
+const ENDS_WITH: i32 = 8;
+const STARTS_WITH: i32 = 9;
+
+const ANY: i32 = 1;
+
+#[derive(Drop, Clone)]
+struct Rule {
+    field: i32,
+    operator: i32,
+    value: String,
+}
+
+fn rule(field: i32, operator: i32, value: &str) -> Rule {
+    Rule { field, operator, value: value.to_string() }
+}
+
+#[derive(Drop)]
+struct Folder {
+    id: Id,
+    owner: i64,
+    /// The identifier of one that everybody has.
+    key: &'static str,
+    name: String,
+    combinator: i32,
+    rules: Vec<Rule>,
+    icon: Option<String>,
+    color: Option<String>,
+    view: i32,
+    order: i32,
+    created_at: i64,
+    updated_at: i64,
+}
+
+const DUPLICATE_MEDIA: &str = "sys-duplicate-media";
+const DUPLICATE_FILES: &str = "sys-duplicate-files";
+
+fn is_system(id: &str) -> bool {
+    id.starts_with("sys-")
+}
+
+/// The folders that everybody has.
+fn system_folders() -> Vec<Folder> {
+    let recent = rule(DATE, WITHIN_LAST_DAYS, "3");
+    let folder = |order: i32, key: &'static str, name: &str, icon: &str, color: &str, view: i32, rules: Vec<Rule>| Folder {
+        id: id::EMPTY,
+        owner: 0,
+        key,
+        name: name.to_string(),
+        combinator: 0,
+        rules,
+        icon: Some(icon.to_string()),
+        color: Some(color.to_string()),
+        view,
+        order,
+        created_at: clock::from_unix(0, 0),
+        updated_at: clock::from_unix(0, 0),
+    };
+    let media = vec![recent.clone(), rule(MEDIA_KIND, EQUALS, "1,2")];
+    let documents = vec![recent.clone(), rule(MEDIA_KIND, EQUALS, "3,4,0")];
+    let large = vec![rule(SIZE, GREATER, "104857600")];
+    let screenshots = vec![rule(NAME, CONTAINS, "screenshot")];
+    vec![
+        folder(0, "sys-recent-media", "Недавние фото и видео", "clock", "#4F9DDE", 0, media),
+        folder(1, "sys-recent-docs", "Недавние документы", "doc", "#5C97A8", 1, documents),
+        folder(2, "sys-large", "Большие файлы", "hdd", "#E0883B", 1, large),
+        folder(3, "sys-screenshots", "Скриншоты", "camera", "#7E57C2", 0, screenshots),
+        folder(4, DUPLICATE_MEDIA, "Дубликаты фото и видео", "photo", "#2F8F83", 0, Vec::new()),
+        folder(5, DUPLICATE_FILES, "Дубликаты файлов", "doc", "#8A6BBE", 1, Vec::new()),
+    ]
+}
+
+/// The identifiers and names of the folders that everybody has.
+pub fn system_names() -> Vec<(&'static str, String)> {
+    system_folders().iter().map(|folder| (folder.key, folder.name.clone())).collect()
+}
+
+const SELECT: &str = r#"SELECT "Id", "OwnerId", "Name", "Criteria", "IconKey", "CoverColor", "ViewMode", "SortOrder", "CreatedAt", "UpdatedAt"
+    FROM "DynamicFolders""#;
+
+impl Folder {
+    fn read(row: &mut Row<'_>) -> Folder {
+        let (id, owner, name) = (row.id(), row.long(), row.text());
+        let criteria = Json::parse(&row.json()).unwrap_or(Json::Null);
+        let mut rules = Vec::new();
+        for rule in criteria.get("Rules").items() {
+            rules.push(Rule {
+                field: rule.get("Field").int().unwrap_or(0),
+                operator: rule.get("Operator").int().unwrap_or(0),
+                value: rule.get("Value").text().to_string(),
+            });
+        }
+        Folder {
+            id,
+            owner,
+            key: "",
+            name,
+            combinator: criteria.get("Combinator").int().unwrap_or(0),
+            rules,
+            icon: row.optional_text(),
+            color: row.optional_text(),
+            view: row.int(),
+            order: row.int(),
+            created_at: row.long(),
+            updated_at: row.long(),
+        }
+    }
+
+    fn criteria(&self) -> String {
+        let mut json = format!("{{\"Combinator\":{},\"Rules\":[", self.combinator);
+        for (index, rule) in self.rules.iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{{\"Field\":{},\"Operator\":{},\"Value\":", rule.field, rule.operator));
+            text::push_json(&mut json, &rule.value);
+            json.push('}');
+        }
+        json.push_str("]}");
+        json
+    }
+
+    /// `DynamicFolderInfo`.
+    fn show(&self, count: i32, cover: &str) -> Message {
+        let mut message = Message::new();
+        if self.key.is_empty() {
+            message.id(1, self.id);
+        } else {
+            message.text(1, self.key);
+        }
+        message.text(2, &self.name);
+        message.bool(3, !self.key.is_empty());
+        message.int(4, self.combinator);
+        for rule in &self.rules {
+            let mut shown = Message::new();
+            shown.int(1, rule.field);
+            shown.int(2, rule.operator);
+            shown.text(3, &rule.value);
+            message.message(5, &shown);
+        }
+        message.text(6, self.icon.as_deref().unwrap_or(""));
+        message.text(7, self.color.as_deref().unwrap_or(""));
+        message.text(8, cover);
+        message.int(9, count);
+        message.int(10, self.order);
+        message.time(11, self.created_at);
+        message.time(12, self.updated_at);
+        message.int(13, self.view);
+        message
+    }
+}
+
+// What the rules mean
+
+/// Reads the digits of a number of up to `most` digits.
+fn take_number(text: &mut &str, most: usize) -> Option<i64> {
+    let mut length = 0usize;
+    for byte in text.as_bytes() {
+        if !byte.is_ascii_digit() || length == most {
+            break;
+        }
+        length = length.wrapping_add(1);
+    }
+    let (digits, rest) = text.split_at_checked(length)?;
+    *text = rest;
+    text::parse_digits(digits)
+}
+
+fn take(text: &mut &str, start: &str) -> bool {
+    match text.strip_prefix(start) {
+        Some(rest) => {
+            *text = rest;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `DateTime.TryParse` for dates like `2024-01-31` and `01/31/2024`, with a time and an offset or without them.
+pub fn parse_date(value: &str) -> Option<i64> {
+    let mut rest = value.trim();
+    let first = take_number(&mut rest, 4)?;
+    let separator = if take(&mut rest, "-") {
+        "-"
+    } else if take(&mut rest, "/") {
+        "/"
+    } else {
+        return None;
+    };
+    let second = take_number(&mut rest, 2)?;
+    if !take(&mut rest, separator) {
+        return None;
+    }
+    let third = take_number(&mut rest, 4)?;
+    let (year, month, day) = if first > 31 { (first, second, third) } else { (third, first, second) };
+    let (mut hour, mut minute, mut seconds, mut micros) = (0, 0, 0, 0);
+    if take(&mut rest, "T") || take(&mut rest, " ") {
+        rest = rest.trim_start();
+        hour = take_number(&mut rest, 2)?;
+        if !take(&mut rest, ":") {
+            return None;
+        }
+        minute = take_number(&mut rest, 2)?;
+        if take(&mut rest, ":") {
+            seconds = take_number(&mut rest, 2)?;
+            if take(&mut rest, ".") {
+                let digits = rest.len();
+                let fraction = take_number(&mut rest, 7)?;
+                let scale = 7usize.saturating_sub(digits.saturating_sub(rest.len()));
+                let mut ticks = fraction;
+                for _ in 0..scale {
+                    ticks = ticks.saturating_mul(10);
+                }
+                micros = ticks / 10;
+            }
+        }
+    }
+    rest = rest.trim_start();
+    let mut offset = 0;
+    if !take(&mut rest, "Z") {
+        let sign = if take(&mut rest, "+") {
+            1
+        } else if take(&mut rest, "-") {
+            -1i64
+        } else {
+            0
+        };
+        if sign != 0 {
+            let hours = take_number(&mut rest, 2)?;
+            let has_minutes = take(&mut rest, ":") || !rest.is_empty();
+            let minutes = if has_minutes { take_number(&mut rest, 2)? } else { 0 };
+            offset = sign.saturating_mul(hours.saturating_mul(60).saturating_add(minutes)).saturating_mul(clock::MINUTE);
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let time = clock::from_parts(year, month, day, hour, minute, seconds)?;
+    Some(time.saturating_add(micros).saturating_sub(offset))
+}
+
+/// The numbers of kinds that a value like `1,2` names.
+fn media_kinds(value: &str) -> Vec<i32> {
+    let mut kinds = Vec::new();
+    for part in value.split(',') {
+        if let Some(kind) = text::parse_int(part.trim()) && (0..=4).contains(&kind) && !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+fn is_valid(rule: &Rule) -> bool {
+    let value = rule.value.trim();
+    match rule.field {
+        DATE | TAKEN_AT => match rule.operator {
+            WITHIN_LAST_DAYS => text::parse_int(value).is_some(),
+            BEFORE | AFTER => parse_date(value).is_some(),
+            _ => false,
+        },
+        SIZE => text::parse_long(value).is_some(),
+        WIDTH | HEIGHT => text::parse_int(value).is_some(),
+        MEDIA_KIND => !media_kinds(value).is_empty(),
+        NAME | EXTENSION | DEVICE | METADATA_DEVICE => !value.is_empty(),
+        _ => false,
+    }
+}
+
+/// A condition of SQL, whose values come from one array of texts, which is the parameter 2.
+#[derive(Drop)]
+struct Condition {
+    sql: String,
+    values: Vec<String>,
+}
+
+impl Condition {
+    /// Adds a value, and gives the expression for it.
+    fn value(&mut self, value: String, kind: &str) -> String {
+        self.values.push(value);
+        format!("($2::text[])[{}]::{kind}", self.values.len())
+    }
+}
+
+/// Compares a time with the one that a rule means.
+fn time_test(condition: &mut Condition, column: &str, rule: &Rule, value: &str) -> Result<Option<String>, Failure> {
+    let (operator, time) = match rule.operator {
+        WITHIN_LAST_DAYS => {
+            let Some(days) = text::parse_int(value) else { return Ok(None) };
+            let from = clock::now().checked_sub(i64::from(days).saturating_abs().saturating_mul(clock::DAY));
+            match from {
+                Some(from) if from >= clock::MIN_VALUE => (">=", from),
+                _ => {
+                    return failure::other(
+                        "The added or subtracted value results in an un-representable DateTime. (Parameter 'value')",
+                    );
+                }
+            }
+        }
+        BEFORE | AFTER => {
+            let Some(time) = parse_date(value) else { return Ok(None) };
+            (if rule.operator == BEFORE { "<" } else { ">=" }, time)
+        }
+        _ => return Ok(None),
+    };
+    let time = condition.value(clock::iso(time), "timestamptz");
+    Ok(Some(format!("{column} {operator} {time}")))
+}
+
+fn text_test(condition: &mut Condition, column: &str, operator: i32, value: &str) -> String {
+    let value = condition.value(value.to_string(), "text");
+    match operator {
+        STARTS_WITH => format!("left({column}, length({value})) = {value}"),
+        ENDS_WITH => format!("right({column}, length({value})) = {value}"),
+        EQUALS => format!("{column} = {value}"),
+        _ => format!("strpos({column}, {value}) > 0"),
+    }
+}
+
+/// The test for one rule. One that makes no sense is left out.
+fn test(condition: &mut Condition, rule: &Rule) -> Result<Option<String>, Failure> {
+    let value = rule.value.trim();
+    let lower = text::to_lower(value);
+    let number = match rule.operator {
+        LESS => "<",
+        EQUALS => "=",
+        _ => ">",
+    };
+    let test = match rule.field {
+        DATE => return time_test(condition, r#"f."CreatedAt""#, rule, value),
+        TAKEN_AT => match time_test(condition, r#"m."TakenAt""#, rule, value)? {
+            Some(test) => {
+                format!(r#"EXISTS (SELECT 1 FROM "FileMetadata" m WHERE m."FileId" = f."Id" AND {test})"#)
+            }
+            None => return Ok(None),
+        },
+        SIZE => {
+            let Some(size) = text::parse_long(value) else { return Ok(None) };
+            let size = condition.value(size.to_string(), "bigint");
+            format!(r#"f."Size" {number} {size}"#)
+        }
+        WIDTH | HEIGHT => {
+            let Some(length) = text::parse_int(value) else { return Ok(None) };
+            let length = condition.value(length.to_string(), "int");
+            let column = if rule.field == WIDTH { "ImageWidth" } else { "ImageHeight" };
+            format!(r#"f."{column}" {number} {length}"#)
+        }
+        MEDIA_KIND => {
+            let mut kinds = String::new();
+            for kind in media_kinds(value) {
+                kinds.push_str(if kinds.is_empty() { "" } else { ", " });
+                kinds.push_str(&kind.to_string());
+            }
+            if kinds.is_empty() {
+                return Ok(None);
+            }
+            format!(r#"f."MediaKind" IN ({kinds})"#)
+        }
+        _ if value.is_empty() => return Ok(None),
+        NAME => text_test(condition, r#"lower(f."Filename")"#, rule.operator, &lower),
+        EXTENSION => {
+            let extension = format!(".{}", lower.trim_start_matches('.'));
+            text_test(condition, r#"lower(f."Filename")"#, ENDS_WITH, &extension)
+        }
+        DEVICE => text_test(condition, r#"lower(f."UploadDeviceName")"#, rule.operator, &lower),
+        METADATA_DEVICE => {
+            let camera = r#"lower(btrim(coalesce(m."CameraMake", '') || ' ' || coalesce(m."CameraModel", ''), E' \t\n\r'))"#;
+            let test = text_test(condition, camera, rule.operator, &lower);
+            format!(r#"EXISTS (SELECT 1 FROM "FileMetadata" m WHERE m."FileId" = f."Id" AND {test})"#)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(test))
+}
+
+/// Which of the listed files are in a folder.
+fn condition_of(folder: &Folder) -> Result<Condition, Failure> {
+    let mut condition = Condition { sql: String::new(), values: Vec::new() };
+    let word = if folder.combinator == ANY { " OR " } else { " AND " };
+    let mut tests = String::new();
+    for rule in &folder.rules {
+        if let Some(test) = test(&mut condition, rule)? {
+            tests.push_str(if tests.is_empty() { "" } else { word });
+            tests.push_str(&format!("({test})"));
+        }
+    }
+    condition.sql = if tests.is_empty() { "cardinality($2::text[]) = 0".to_string() } else { format!("({tests})") };
+    Ok(condition)
+}
+
+fn is_duplicates(folder: &Folder) -> bool {
+    matches!(folder.key, DUPLICATE_MEDIA | DUPLICATE_FILES)
+}
+
+/// The rows of a folder: the files `f`, and their hashes `h` if it shows duplicates.
+fn source(folder: &Folder, condition: &Condition) -> String {
+    let listed = files::IS_LISTED;
+    if !is_duplicates(folder) {
+        return format!(r#"FROM "UploadedFiles" f WHERE {listed} AND {}"#, condition.sql);
+    }
+    let kind = if folder.key == DUPLICATE_MEDIA { "IN" } else { "NOT IN" };
+    let listed = format!(r#"{listed} AND f."MediaKind" {kind} (1, 2) AND cardinality($2::text[]) = 0"#);
+    format!(
+        r#"FROM "UploadedFiles" f JOIN "FileHashes" h ON h."FileId" = f."Id" WHERE {listed} AND h."Hash" IN (
+            SELECT h."Hash" FROM "FileHashes" h JOIN "UploadedFiles" f ON f."Id" = h."FileId" WHERE {listed}
+            GROUP BY h."Hash" HAVING count(*) > 1)"#
+    )
+}
+
+/// `DynamicFolderViewBuilder`: folders with their counts and covers.
+#[unconfined]
+fn show_all(call: &mut Call<'_>, folders: &[Folder]) -> Result<Vec<Message>, Failure> {
+    for folder in folders {
+        let condition = condition_of(folder)?;
+        let source = source(folder, &condition);
+        let values: Vec<&str> = condition.values.iter().map(|value| value.as_str()).collect();
+        let parameters = [Parameter::Long(call.user), Parameter::Texts(&values)];
+        call.pg.push(&format!("SELECT count(*)::int {source}"), &parameters);
+        call.pg.push(
+            &format!(r#"SELECT f."Id" {source} ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT 1"#),
+            &parameters,
+        );
+    }
+    let answers = call.pg.finish()?;
+    let mut counted = Vec::new();
+    let mut files = Vec::new();
+    for pair in answers.chunks(2) {
+        let [count, first] = pair else { continue };
+        let first = first.all_ids().first().copied();
+        counted.push((count.scalar_int(), first));
+        if let Some(first) = first {
+            files.push(first);
+        }
+    }
+    let looks = files::load_previews(call.pg, &files)?;
+    let mut shown = Vec::new();
+    for (folder, (count, first)) in folders.iter().zip(counted) {
+        let cover = match first.and_then(|file| looks.cover(file)) {
+            Some(preview) => call.app.download_url(preview.file),
+            None => String::new(),
+        };
+        shown.push(folder.show(count, &cover));
+    }
+    Ok(shown)
+}
+
+#[unconfined]
+fn show(call: &mut Call<'_>, folder: Folder) -> Reply {
+    let mut shown = show_all(call, &[folder])?;
+    Ok(shown.pop().unwrap_or(Message::new()))
+}
+
+// The methods
+
+#[unconfined]
+fn own_folder(call: &mut Call<'_>, id: Id) -> Result<Folder, Failure> {
+    let rows = call.pg.query(&format!(r#"{SELECT} WHERE "Id" = $1"#), &[Parameter::Id(id)])?;
+    let Some(mut row) = rows.first() else { return failure::refuse(failure::DYNAMIC_FOLDER_NOT_FOUND) };
+    let folder = Folder::read(&mut row);
+    if folder.owner == call.user { Ok(folder) } else { failure::refuse(failure::CLOUD_ACCESS_DENIED) }
+}
+
+#[unconfined]
+fn has_folder_named(pg: &mut Connection, owner: i64, name: &str) -> Result<bool, Failure> {
+    let rows = pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "DynamicFolders" WHERE "OwnerId" = $1 AND "Name" = $2)"#,
+        &[Parameter::Long(owner), Parameter::Text(name)],
+    )?;
+    Ok(rows.scalar_bool())
+}
+
+fn read_rules(request: &Arguments<'_>, field: u64) -> Result<Vec<Rule>, Failure> {
+    let mut rules = Vec::new();
+    for rule in request.all(field) {
+        let Some(rule) = Arguments::read(rule) else { return failure::other("The message is malformed.") };
+        rules.push(Rule { field: rule.int(1), operator: rule.int(2), value: rule.text(3).to_string() });
+    }
+    Ok(rules)
+}
+
+fn require_valid(rules: &[Rule]) -> Result<(), Failure> {
+    if rules.iter().all(is_valid) { Ok(()) } else { failure::refuse(failure::DYNAMIC_FOLDER_INVALID_CRITERIA) }
+}
+
+fn some_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+#[unconfined]
+pub fn create_dynamic_folder(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let rules = read_rules(request, 3)?;
+    let name = request.text(1).trim();
+    if name.is_empty() || has_folder_named(call.pg, call.user, name)? {
+        return failure::refuse(failure::DYNAMIC_FOLDER_NAME_CONFLICT);
+    }
+    require_valid(&rules)?;
+    let order = call
+        .pg
+        .query(
+            r#"SELECT coalesce(max("SortOrder"), -1) FROM "DynamicFolders" WHERE "OwnerId" = $1"#,
+            &[Parameter::Long(call.user)],
+        )?
+        .scalar_int();
+    let now = clock::now();
+    let folder = Folder {
+        id: id::new(),
+        owner: call.user,
+        key: "",
+        name: name.to_string(),
+        combinator: request.int(2),
+        rules,
+        icon: some_text(request.text(4)),
+        color: some_text(request.text(5)),
+        view: request.int(6),
+        order: order.saturating_add(1),
+        created_at: now,
+        updated_at: now,
+    };
+    call.pg
+        .execute(
+            r#"INSERT INTO "DynamicFolders" ("Id", "OwnerId", "Name", "IsSystem", "Criteria", "IconKey", "CoverColor",
+                "ViewMode", "SortOrder", "CreatedAt", "UpdatedAt") VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9, $9)"#,
+            &[
+                Parameter::Id(folder.id),
+                Parameter::Long(folder.owner),
+                Parameter::Text(name),
+                Parameter::Json(&folder.criteria()),
+                Parameter::OptionalText(folder.icon.as_deref()),
+                Parameter::OptionalText(folder.color.as_deref()),
+                Parameter::Int(folder.view),
+                Parameter::Int(folder.order),
+                Parameter::Time(now),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    show(call, folder)
+}
+
+#[unconfined]
+pub fn update_dynamic_folder(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    if is_system(request.text(1)) {
+        return failure::refuse(failure::SYSTEM_DYNAMIC_FOLDER_IMMUTABLE);
+    }
+    let id = request.id(1)?;
+    let rules = read_rules(request, 4)?;
+    let mut folder = own_folder(call, id)?;
+    if let Some(name) = request.optional_text(2) {
+        let name = name.trim();
+        if name.is_empty() || (name != folder.name.as_str() && has_folder_named(call.pg, call.user, name)?) {
+            return failure::refuse(failure::DYNAMIC_FOLDER_NAME_CONFLICT);
+        }
+        folder.name = name.to_string();
+    }
+    require_valid(&rules)?;
+    folder.combinator = request.int(3);
+    folder.rules = rules;
+    if let Some(icon) = request.optional_text(5) {
+        folder.icon = some_text(icon);
+    }
+    if let Some(color) = request.optional_text(6) {
+        folder.color = some_text(color);
+    }
+    if let Some(view) = request.optional_int(7) {
+        folder.view = view;
+    }
+    folder.updated_at = clock::now();
+    call.pg
+        .execute(
+            r#"UPDATE "DynamicFolders" SET "Name" = $2, "Criteria" = $3, "IconKey" = $4, "CoverColor" = $5, "ViewMode" = $6,
+                "UpdatedAt" = $7 WHERE "Id" = $1"#,
+            &[
+                Parameter::Id(id),
+                Parameter::Text(&folder.name),
+                Parameter::Json(&folder.criteria()),
+                Parameter::OptionalText(folder.icon.as_deref()),
+                Parameter::OptionalText(folder.color.as_deref()),
+                Parameter::Int(folder.view),
+                Parameter::Time(folder.updated_at),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    show(call, folder)
+}
+
+#[unconfined]
+pub fn delete_dynamic_folder(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    if is_system(request.text(1)) {
+        return failure::refuse(failure::SYSTEM_DYNAMIC_FOLDER_IMMUTABLE);
+    }
+    let folder = own_folder(call, request.id(1)?)?;
+    call.pg.execute(r#"DELETE FROM "DynamicFolders" WHERE "Id" = $1"#, &[Parameter::Id(folder.id)])?;
+    empty()
+}
+
+#[unconfined]
+pub fn list_dynamic_folders(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    let mut folders = system_folders();
+    let rows = call.pg.query(
+        &format!(r#"{SELECT} WHERE "OwnerId" = $1 ORDER BY "SortOrder", "CreatedAt""#),
+        &[Parameter::Long(call.user)],
+    )?;
+    for index in 0..rows.len() {
+        folders.push(Folder::read(&mut rows.row(index)));
+    }
+    let mut response = Message::new();
+    for folder in &show_all(call, &folders)? {
+        response.message(1, folder);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_dynamic_folder_items(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let limit = request.limit(2, 50, 200);
+    let kind = request.optional_int(5);
+    let name = request.text(1);
+    let folder = if is_system(name) {
+        match system_folders().into_iter().find(|folder| folder.key == name) {
+            Some(folder) => folder,
+            None => return failure::refuse(failure::DYNAMIC_FOLDER_NOT_FOUND),
+        }
+    } else {
+        let Some(id) = id::parse(name) else { return failure::refuse(failure::DYNAMIC_FOLDER_NOT_FOUND) };
+        own_folder(call, id)?
+    };
+    let has_groups = is_duplicates(&folder);
+    let condition = condition_of(&folder)?;
+    let values: Vec<&str> = condition.values.iter().map(|value| value.as_str()).collect();
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let sql = format!(
+        r#"SELECT {}{} {} AND (NOT $3 OR f."CreatedAt" < $4 OR (f."CreatedAt" = $4 AND f."Id" < $5))
+        ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT $6"#,
+        files::COLUMNS,
+        if has_groups { r#", h."Hash""# } else { "" },
+        source(&folder, &condition),
+    );
+    let rows = call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Texts(&values),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Id(id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    let mut groups = HashMap::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let file = File::read(&mut row);
+        if has_groups {
+            groups.insert(file.id, row.text());
+        }
+        page.push(file);
+    }
+    let has_more = cut(&mut page, limit);
+    let mut response = Message::new();
+    if page.is_empty() {
+        return Ok(response);
+    }
+    let shown: Vec<&File> = page.iter().collect();
+    let looks = files::load_looks(call.pg, &shown, Detail::Whole)?;
+    let ids: Vec<Id> = page.iter().map(|file| file.id).collect();
+    let entries = tree::live_entries_of(call.pg, call.user, &ids)?;
+    let mut paths = HashMap::new();
+    if has_groups && !entries.is_empty() {
+        let directories: Vec<Id> = entries.iter().map(|entry| entry.directory).collect();
+        paths = tree::paths(call.pg, call.user, &files::distinct(&directories))?;
+    }
+    let entries = Entries::new(entries);
+    for file in &page {
+        if kind.is_some_and(|kind| kind != file.media) {
+            continue;
+        }
+        let entries = entries.of(file.id);
+        let mut item = gallery::show_item(files::show(call.app, file, &looks), entries, true);
+        if let Some(group) = groups.get(&file.id) {
+            item.text(5, group);
+            for entry in entries {
+                item.element(6, paths.get(&entry.directory).map(|path| path.as_str()).unwrap_or("/"));
+            }
+        }
+        response.message(1, &item);
+    }
+    gallery::put_next(&mut response, &page, has_more);
+    Ok(response)
+}

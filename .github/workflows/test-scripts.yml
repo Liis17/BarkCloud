@@ -9,8 +9,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: CI helper tests
         run: python3 -m unittest discover -s .github/tests -p 'test_*.py'
+      - name: Проверка сборки образов Rattle без публикации
+        run: |
+          for service in Configuration Files; do
+            dir="Backend/BarkCloud.$service.Rattle"
+            bash .github/rattle/build.sh "$dir/build.sh"
+            docker build -f "$dir/Dockerfile" -t "barkcloud-${service,,}-rattle:check" .
+          done

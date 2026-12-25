@@ -1,0 +1,238 @@
+//! What goes on in the background: buckets are made, and what is out of date is cleaned up.
+
+use crate::app::App;
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::id::{self, Id};
+use crate::log;
+use crate::pg::Parameter;
+use crate::proto::{Arguments, Message};
+use crate::purge;
+use crate::s3::Profile;
+use crate::stats;
+use crate::uploads;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const STACK_SIZE: usize = 1_048_576;
+const HOUR: u64 = 3600;
+/// How often a bucket is asked for before the others get their turn.
+const MAX_ATTEMPTS: u64 = 10;
+const BATCH: usize = 500;
+const MAX_BATCHES: usize = 50;
+/// How many users are asked for at a time.
+const USERS: usize = 200;
+
+#[unconfined]
+pub fn sleep(seconds: u64) {
+    thread::sleep(Duration::from_secs(seconds));
+}
+
+/// Does something again and again, starting now.
+#[unconfined]
+pub fn every(app: &Arc<App>, seconds: u64, name: &'static str, error: &'static str, run: fn(&Arc<App>) -> Result<(), Failure>) {
+    let app = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+        if let Err(failure) = run(&app) {
+            log::error(name, &format!("{error}. {}", failure.message()));
+        }
+        sleep(seconds);
+    });
+}
+
+/// Does something once.
+#[unconfined]
+pub fn once(app: &Arc<App>, run: fn(&Arc<App>)) {
+    let app = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || run(&app));
+}
+
+#[unconfined]
+pub fn start(app: &Arc<App>) {
+    once(app, make_buckets);
+    once(app, stats::warm_up);
+    every(app, 900, "UploadSessionCleanupService", "Ошибка обслуживания upload-сессий", uploads::maintain);
+    every(app, HOUR, "TempFileCleanupService", "Ошибка при очистке просроченных TempFile", clean_links);
+    every(app, 6 * HOUR, "TrashCleanupService", "Ошибка при зачистке просроченных записей корзины", empty_trash);
+    every(app, 6 * HOUR, "OrphanBlobCleanupService", "Ошибка при зачистке осиротевших блобов", purge_orphans);
+}
+
+// Buckets
+
+const BUCKETS: &str = "S3BucketInitializer";
+
+/// Whether S3 may just not have started yet.
+fn is_transient(failure: &Failure) -> bool {
+    match failure {
+        Failure::Lost(_) => true,
+        Failure::Storage(status, _) => matches!(*status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
+#[unconfined]
+fn make_bucket(app: &App, profile: &Profile) -> Result<(), Failure> {
+    let mut attempt = 1;
+    loop {
+        match app.storage.ensure_bucket(profile) {
+            Err(failure) if attempt < MAX_ATTEMPTS && is_transient(&failure) => {
+                let delay = attempt.min(5);
+                attempt = attempt.wrapping_add(1);
+                let bucket = &profile.bucket;
+                log::warning(
+                    BUCKETS,
+                    &format!("S3 недоступен для бакета {bucket}; повтор {attempt}/{MAX_ATTEMPTS} через {delay} с"),
+                );
+                sleep(delay);
+            }
+            result => return result,
+        }
+    }
+}
+
+#[unconfined]
+fn make_buckets(app: &Arc<App>) {
+    loop {
+        let (mut has_failed, mut may_retry) = (false, true);
+        for profile in app.storage.profiles() {
+            if let Err(failure) = make_bucket(app, profile) {
+                has_failed = true;
+                may_retry = may_retry && is_transient(&failure);
+                let (id, bucket) = (&profile.id, &profile.bucket);
+                log::error(
+                    BUCKETS,
+                    &format!("Ошибка при инициализации S3-профиля {id}, бакет {bucket}. {}", failure.message()),
+                );
+            }
+        }
+        if !has_failed {
+            log::info(BUCKETS, "Инициализация S3 бакетов успешно завершена");
+            return;
+        }
+        if !may_retry {
+            log::error(BUCKETS, "Не удалось инициализировать S3-бакеты; повтор не выполняется");
+            return;
+        }
+        sleep(5);
+    }
+}
+
+// Cleaning up
+
+#[unconfined]
+fn clean_links(app: &Arc<App>) -> Result<(), Failure> {
+    let deleted = app
+        .open()?
+        .pg()
+        .execute(r#"DELETE FROM "TempFiles" WHERE "ExpiresAt" < $1"#, &[Parameter::Time(clock::now())])?;
+    if deleted > 0 {
+        log::info("TempFileCleanupService", &format!("Удалено {deleted} устаревших временных ссылок"));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn empty_trash(app: &Arc<App>) -> Result<(), Failure> {
+    purge::purge_expired(app)
+}
+
+#[unconfined]
+fn purge_orphans(app: &Arc<App>) -> Result<(), Failure> {
+    const SOURCE: &str = "OrphanBlobCleanupService";
+    if let Err(failure) = release_avatars(app) {
+        log::warning(SOURCE, &format!("Не удалось освободить устаревшие аватары. {}", failure.message()));
+    }
+    let mut total = 0usize;
+    for _ in 0..MAX_BATCHES {
+        let mut lease = app.open()?;
+        let pg = lease.pg();
+        let sql = format!(r#"SELECT "Id" FROM "UploadedFiles" WHERE cardinality("Uploaders") = 0 LIMIT {BATCH}"#);
+        let batch = pg.query(&sql, &[])?.all_ids();
+        let deleted = purge::purge_orphans(app, pg, &batch)?;
+        total = total.saturating_add(deleted);
+        if deleted == 0 {
+            break;
+        }
+    }
+    if total > 0 {
+        log::info(SOURCE, &format!("Осиротевших блобов удалено из S3: {total}"));
+    }
+    Ok(())
+}
+
+/// The files that the addresses of a user's pictures name. `None` if one names no file.
+fn pictures(user: &Arguments<'_>) -> Option<Vec<Id>> {
+    let mut files = Vec::new();
+    for url in [user.text(6), user.text(7)] {
+        if url.trim().is_empty() {
+            continue;
+        }
+        let path = url.split(|character: char| character == '?' || character == '#').next().unwrap_or("");
+        files.push(id::parse(path.trim_end_matches('/').rsplit('/').next().unwrap_or(""))?);
+    }
+    Some(files)
+}
+
+/// Takes old pictures of users away from them once Users doesn't name them any more.
+#[unconfined]
+fn release_avatars(app: &Arc<App>) -> Result<(), Failure> {
+    const SOURCE: &str = "StaleAvatarReleaser";
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    let rows = pg.query(
+        r#"SELECT f."Id", f."Uploaders" FROM "UploadedFiles" f
+        WHERE f."Type" = 1 AND cardinality(f."Uploaders") > 0 AND f."UploadedAt" < $1
+            AND NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e WHERE e."FileId" = f."Id")
+            AND NOT EXISTS (SELECT 1 FROM "AlbumItems" a WHERE a."FileId" = f."Id")"#,
+        &[Parameter::Time(clock::now().saturating_sub(clock::DAY))],
+    )?;
+    let mut owners = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        row.skip(1);
+        for owner in row.longs() {
+            owners.push(owner);
+        }
+    }
+    owners.sort_unstable();
+    owners.dedup();
+
+    // All users are asked first: if Users fails, nothing is done by halves.
+    let mut current: HashMap<i64, Vec<Id>> = HashMap::new();
+    for chunk in owners.chunks(USERS) {
+        let mut request = Message::new();
+        request.longs(1, chunk);
+        let answer = app.access.ask_users("ListByIds", request)?;
+        let Some(answer) = Arguments::read(&answer) else { return failure::other("The message is malformed.") };
+        for user in answer.all(1) {
+            let Some(user) = Arguments::read(user) else { continue };
+            let id = user.long(1);
+            match pictures(&user) {
+                Some(files) => {
+                    current.insert(id, files);
+                }
+                None => log::warning(
+                    SOURCE,
+                    &format!("Не удалось разобрать ссылку на аватар пользователя {id}, его файлы пропущены"),
+                ),
+            }
+        }
+    }
+    let mut released = 0usize;
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let file = row.id();
+        for owner in row.longs() {
+            if current.get(&owner).is_some_and(|files| !files.contains(&file)) {
+                crate::files::remove_owner(pg, file, owner)?;
+                released = released.saturating_add(1);
+            }
+        }
+    }
+    if released > 0 {
+        log::info(SOURCE, &format!("Освобождено устаревших файлов аватаров: {released}"));
+    }
+    Ok(())
+}

@@ -24,6 +24,7 @@
 | [[Backend/AccountDeletionOutbox]] | Атомарность профиля и доставка удаления аккаунта |
 | [[Backend/GrpcServer]] | Общий хостинг gRPC-сервисов |
 | [[Backend/Files]] | Файлы, медиа, альбомы, API Files |
+| [[Backend/FilesRattle]] | Экспериментальный перенос Files на Rattle |
 | [[Backend/VideoVariants]] | AV1/WebM-варианты, очередь транскодирования и выбор качества |
 | [[Backend/FilesCloud]] | Облачная иерархия папок |
 | [[Backend/DynamicFolders]] | Динамические папки |

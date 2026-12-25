@@ -1,0 +1,92 @@
+//! What documents say about themselves: those of Office and PDF.
+
+use crate::dynamic;
+use crate::metadata::Metadata;
+use crate::text;
+use crate::unzip::Archive;
+use crate::xml::{self, Event};
+
+const MAX_PART: usize = 16 * 1024 * 1024;
+const RELATIONS: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+
+/// Cuts off the space around a text, and gives nothing if nothing is left.
+pub fn filled(value: &str) -> Option<String> {
+    let value = value.trim();
+    if text::is_blank(value) { None } else { Some(value.to_string()) }
+}
+
+/// The elements of a part with their attributes.
+fn read_elements(archive: &Archive<'_>, part: &str) -> Option<Vec<Vec<(String, String)>>> {
+    let text = xml::decode(&archive.read(part, MAX_PART)?)?;
+    let mut reader = xml::Reader::new(&text);
+    let mut elements = Vec::new();
+    loop {
+        match reader.next()? {
+            Event::Start { attributes, .. } => {
+                let mut values = Vec::new();
+                for attribute in &attributes {
+                    values.push((attribute.name.clone(), attribute.value.clone()));
+                }
+                elements.push(values);
+            }
+            Event::Done => return Some(elements),
+            _ => {}
+        }
+    }
+}
+
+fn value_of<'a>(values: &'a [(String, String)], name: &str) -> &'a str {
+    values.iter().find(|(known, _)| known.as_str() == name).map(|(_, value)| value.as_str()).unwrap_or("")
+}
+
+/// `FileMetadataExtractor.ExtractFromOffice`. Fails if the document isn't what `content_type` says.
+pub fn read_office(file: &[u8], content_type: &str) -> Result<Option<Metadata>, ()> {
+    let kind = match content_type.strip_prefix("application/vnd.openxmlformats-officedocument.") {
+        Some("wordprocessingml.document") => "word",
+        Some("spreadsheetml.sheet") => "sheet",
+        Some("presentationml.presentation") => "presentation",
+        _ => return Ok(None),
+    };
+    read_package(file, kind).ok_or(())
+}
+
+fn read_package(file: &[u8], kind: &str) -> Option<Option<Metadata>> {
+    let archive = Archive::open(file)?;
+    let types = read_elements(&archive, "[Content_Types].xml")?;
+    let relations = read_elements(&archive, "_rels/.rels")?;
+    let find = |ending: &str| {
+        let relation = relations.iter().find(|relation| value_of(relation, "Type").ends_with(ending))?;
+        Some(value_of(relation, "Target").trim_start_matches('/').to_string())
+    };
+    let main = find("/officeDocument")?;
+    let is_main = |element: &&Vec<(String, String)>| {
+        text::equals_ignoring_case(value_of(element, "PartName").trim_start_matches('/'), &main)
+    };
+    let main_type = text::to_lower(value_of(types.iter().find(is_main)?, "ContentType"));
+    let is_right = match kind {
+        "word" => main_type.contains("word"),
+        "sheet" => main_type.contains("spreadsheet") || main_type.contains("excel"),
+        _ => main_type.contains("presentation") || main_type.contains("powerpoint"),
+    };
+    if !is_right || archive.read(&main, usize::MAX).is_none() {
+        return None;
+    }
+
+    let mut metadata = Metadata::new();
+    let core = relations.iter().find(|relation| value_of(relation, "Type") == RELATIONS);
+    if let Some(core) = core {
+        let part = value_of(core, "Target").trim_start_matches('/');
+        let values = xml::read_values(&archive.read(part, MAX_PART)?)?;
+        metadata.author = filled(value_of(&values, "creator"));
+        metadata.title = filled(value_of(&values, "title"));
+        metadata.subject = filled(value_of(&values, "subject"));
+        metadata.taken_at = dynamic::parse_date(value_of(&values, "created"));
+    }
+    if kind != "sheet" && let Some(part) = find("/extended-properties") {
+        let values = xml::read_values(&archive.read(&part, MAX_PART)?)?;
+        metadata.creator_tool = filled(value_of(&values, "Application"));
+        let count = |name: &str| text::parse_int(value_of(&values, name).trim()).filter(|count| *count > 0);
+        metadata.page_count = count("Pages").or(count("Slides"));
+    }
+    Some(if metadata.is_empty() { None } else { Some(metadata) })
+}

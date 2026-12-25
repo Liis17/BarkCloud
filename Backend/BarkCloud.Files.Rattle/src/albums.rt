@@ -1,0 +1,432 @@
+//! `AlbumApi`.
+
+use crate::activity::{self, Details, Event};
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{all_of, cut, empty, one_more};
+use crate::failure::{self, Failure};
+use crate::files::{self, Detail};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{Connection, Parameter, Row};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::shares;
+use crate::text;
+use crate::tree::ROOT;
+
+const INVALID_ARGUMENT: u8 = 3;
+const MAX_FILES: usize = 200;
+const MEMBERSHIPS: usize = 500;
+
+#[derive(Drop)]
+struct Album {
+    id: Id,
+    owner: i64,
+    name: String,
+    description: Option<String>,
+    cover: Option<Id>,
+    created_at: i64,
+    updated_at: i64,
+    count: i32,
+}
+
+/// The number of items comes along, so that showing an album takes no further query.
+const SELECT: &str = r#"SELECT a."Id", a."OwnerId", a."Name", a."Description", a."CoverFileId", a."CreatedAt", a."UpdatedAt",
+    (SELECT count(*)::int FROM "AlbumItems" i WHERE i."AlbumId" = a."Id") FROM "Albums" a"#;
+
+impl Album {
+    fn read(row: &mut Row<'_>) -> Album {
+        Album {
+            id: row.id(),
+            owner: row.long(),
+            name: row.text(),
+            description: row.optional_text(),
+            cover: row.optional_id(),
+            created_at: row.long(),
+            updated_at: row.long(),
+            count: row.int(),
+        }
+    }
+
+    /// `AlbumInfo`.
+    fn show(&self, cover: &str) -> Message {
+        let mut message = Message::new();
+        message.id(1, self.id);
+        message.text(2, &self.name);
+        message.text(3, self.description.as_deref().unwrap_or(""));
+        message.optional_id(4, self.cover);
+        message.text(5, cover);
+        message.int(6, self.count);
+        message.time(7, self.created_at);
+        message.time(8, self.updated_at);
+        message
+    }
+}
+
+/// An album that has to exist and to be the user's.
+#[unconfined]
+fn own_album(call: &mut Call<'_>, id: Id) -> Result<Album, Failure> {
+    let rows = call.pg.query(&format!(r#"{SELECT} WHERE a."Id" = $1"#), &[Parameter::Id(id)])?;
+    let Some(mut row) = rows.first() else { return failure::refuse(failure::ALBUM_NOT_FOUND) };
+    let album = Album::read(&mut row);
+    if album.owner == call.user { Ok(album) } else { failure::refuse(failure::CLOUD_ACCESS_DENIED) }
+}
+
+#[unconfined]
+fn has_album_named(call: &mut Call<'_>, name: &str) -> Result<bool, Failure> {
+    let rows = call.pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "Albums" WHERE "OwnerId" = $1 AND "Name" = $2)"#,
+        &[Parameter::Long(call.user), Parameter::Text(name)],
+    )?;
+    Ok(rows.scalar_bool())
+}
+
+#[unconfined]
+fn show(call: &mut Call<'_>, album: &Album) -> Reply {
+    let cover = shares::cover_urls(call, &[(album.id, album.cover)])?;
+    Ok(album.show(cover.get(&album.id).map(|url| url.as_str()).unwrap_or("")))
+}
+
+fn some_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+#[unconfined]
+pub fn create_album(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let name = request.text(1).trim();
+    if name.is_empty() || has_album_named(call, name)? {
+        return failure::refuse(failure::ALBUM_NAME_CONFLICT);
+    }
+    let now = clock::now();
+    let album = Album {
+        id: id::new(),
+        owner: call.user,
+        name: name.to_string(),
+        description: some_text(request.text(2)),
+        cover: None,
+        created_at: now,
+        updated_at: now,
+        count: 0,
+    };
+    call.pg
+        .execute(
+            r#"INSERT INTO "Albums" ("Id", "OwnerId", "Name", "Description", "CreatedAt", "UpdatedAt")
+            VALUES ($1, $2, $3, $4, $5, $5)"#,
+            &[
+                Parameter::Id(album.id),
+                Parameter::Long(album.owner),
+                Parameter::Text(name),
+                Parameter::OptionalText(album.description.as_deref()),
+                Parameter::Time(now),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    Ok(album.show(""))
+}
+
+#[unconfined]
+pub fn update_album(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let cover = request.optional_id(4)?;
+    let mut album = own_album(call, id)?;
+    if let Some(name) = request.optional_text(2) {
+        let name = name.trim();
+        if name.is_empty() || (name != album.name.as_str() && has_album_named(call, name)?) {
+            return failure::refuse(failure::ALBUM_NAME_CONFLICT);
+        }
+        album.name = name.to_string();
+    }
+    if let Some(description) = request.optional_text(3) {
+        album.description = some_text(description);
+    }
+    if request.optional_text(4).is_some() {
+        if let Some(cover) = cover {
+            match files::get(call.pg, cover)? {
+                Some(file) if file.is_of(call.user) => {
+                    if !file.is_ready() {
+                        return failure::refuse(failure::FILE_NOT_READY);
+                    }
+                }
+                _ => return failure::refuse(failure::CLOUD_ACCESS_DENIED),
+            }
+        }
+        album.cover = cover;
+    }
+    album.updated_at = clock::now();
+    call.pg
+        .execute(
+            r#"UPDATE "Albums" SET "Name" = $2, "Description" = $3, "CoverFileId" = $4, "UpdatedAt" = $5 WHERE "Id" = $1"#,
+            &[
+                Parameter::Id(id),
+                Parameter::Text(&album.name),
+                Parameter::OptionalText(album.description.as_deref()),
+                Parameter::OptionalId(album.cover),
+                Parameter::Time(album.updated_at),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    show(call, &album)
+}
+
+#[unconfined]
+pub fn delete_album(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let album = own_album(call, request.id(1)?)?;
+    let id = [Parameter::Id(album.id)];
+    call.pg.begin();
+    call.pg.push(r#"DELETE FROM "AlbumShareLinks" WHERE "AlbumId" = $1"#, &id);
+    call.pg.push(r#"DELETE FROM "AlbumItems" WHERE "AlbumId" = $1"#, &id);
+    call.pg.push(r#"DELETE FROM "Albums" WHERE "Id" = $1"#, &id);
+    call.pg.commit()?;
+    empty()
+}
+
+#[unconfined]
+fn set_cover(pg: &mut Connection, album: Id, cover: Option<Id>) -> Result<(), Failure> {
+    pg.execute(
+        r#"UPDATE "Albums" SET "CoverFileId" = $2, "UpdatedAt" = $3 WHERE "Id" = $1"#,
+        &[Parameter::Id(album), Parameter::OptionalId(cover), Parameter::Time(clock::now())],
+    )?;
+    Ok(())
+}
+
+fn events(album: &Album, files: &[Id]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for file in files {
+        let details = Details::new().id("albumId", album.id).text("name", &album.name);
+        events.push(Event { file: *file, entry: None, details });
+    }
+    events
+}
+
+#[unconfined]
+pub fn add_items(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let ids = files::distinct(&request.ids(2)?);
+    let album = own_album(call, id)?;
+    let mut added = Vec::new();
+    for file in files::list_ready(call.pg, &ids)? {
+        if !file.is_of(call.user) {
+            return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+        }
+        if file.kind == kinds::CLOUD_FILE && matches!(file.media, kinds::PHOTO | kinds::VIDEO) {
+            added.push(file.id);
+        }
+    }
+    if added.is_empty() {
+        return empty();
+    }
+    let present = call
+        .pg
+        .query(
+            r#"SELECT "FileId" FROM "AlbumItems" WHERE "AlbumId" = $1 AND "FileId" = ANY ($2)"#,
+            &[Parameter::Id(id), Parameter::Ids(&added)],
+        )?
+        .all_ids();
+    added.retain(|file| !present.contains(file));
+    let Some(first) = added.first().copied() else { return empty() };
+    let items: Vec<Id> = added.iter().map(|_| id::new()).collect();
+    call.pg
+        .execute(
+            r#"INSERT INTO "AlbumItems" ("Id", "AlbumId", "FileId", "OwnerId", "AddedAt")
+            SELECT t.id, $1, t.file, $2, $3 FROM unnest($4, $5) AS t (id, file)"#,
+            &[
+                Parameter::Id(id),
+                Parameter::Long(call.user),
+                Parameter::Time(clock::now()),
+                Parameter::Ids(&items),
+                Parameter::Ids(&added),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    if album.cover.is_none() {
+        set_cover(call.pg, id, Some(first))?;
+    }
+    let summary = format!("Добавлен в альбом «{}»", album.name);
+    activity::record(call.pg, call.user, "album_added", &summary, &events(&album, &added));
+    empty()
+}
+
+#[unconfined]
+pub fn remove_items(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let ids = files::distinct(&request.ids(2)?);
+    let album = own_album(call, id)?;
+    if ids.is_empty() {
+        return empty();
+    }
+    let removed = call.pg.execute(
+        r#"DELETE FROM "AlbumItems" WHERE "AlbumId" = $1 AND "FileId" = ANY ($2)"#,
+        &[Parameter::Id(id), Parameter::Ids(&ids)],
+    )?;
+    if removed == 0 {
+        return empty();
+    }
+    if let Some(cover) = album.cover && ids.contains(&cover) {
+        let first = call
+            .pg
+            .query(
+                r#"SELECT "FileId" FROM "AlbumItems" WHERE "AlbumId" = $1 ORDER BY "AddedAt", "FileId" LIMIT 1"#,
+                &[Parameter::Id(id)],
+            )?
+            .all_ids();
+        set_cover(call.pg, id, first.first().copied())?;
+    }
+    let summary = format!("Убран из альбома «{}»", album.name);
+    activity::record(call.pg, call.user, "album_removed", &summary, &events(&album, &ids));
+    empty()
+}
+
+#[unconfined]
+pub fn list_albums(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let rows = call.pg.query(
+        &format!(
+            r#"{SELECT} WHERE a."OwnerId" = $1
+                AND (NOT $2 OR a."UpdatedAt" < $3 OR (a."UpdatedAt" = $3 AND a."Id" < $4))
+            ORDER BY a."UpdatedAt" DESC, a."Id" DESC LIMIT $5"#
+        ),
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Id(id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    for index in 0..rows.len() {
+        page.push(Album::read(&mut rows.row(index)));
+    }
+    let has_more = cut(&mut page, limit);
+    let covers: Vec<(Id, Option<Id>)> = page.iter().map(|album| (album.id, album.cover)).collect();
+    let covers = shares::cover_urls(call, &covers)?;
+    let mut response = Message::new();
+    for album in &page {
+        response.message(1, &album.show(covers.get(&album.id).map(|url| url.as_str()).unwrap_or("")));
+    }
+    if has_more && let Some(last) = page.last() {
+        response.time(2, last.updated_at);
+        response.id(3, last.id);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_album_items(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let id = request.id(1)?;
+    let limit = request.limit(2, 50, 200);
+    let kind = request.optional_int(5);
+    own_album(call, id)?;
+    let mut page = shares::album_page(call.pg, id, cursor, limit)?;
+    let has_more = cut(&mut page, limit);
+    let ids: Vec<Id> = page.iter().map(|item| item.0).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::WithVideos)?;
+    let trashed = files::trashed(call.pg, call.user, &ids)?;
+    let mut response = Message::new();
+    for (id, at) in &page {
+        let Some(file) = ready.get(id) else { continue };
+        if trashed.contains(id) || kind.is_some_and(|kind| kind != file.media) {
+            continue;
+        }
+        let mut item = Message::new();
+        item.message(1, &files::show(call.app, file, &looks));
+        item.time(2, *at);
+        response.message(1, &item);
+    }
+    if has_more && let Some((id, at)) = page.last() {
+        response.time(2, *at);
+        response.id(3, *id);
+    }
+    Ok(response)
+}
+
+/// An identifier in just this many characters. Nobody means the empty one.
+fn strict_id(text: &str, length: usize) -> Option<Id> {
+    if text.trim().len() != length {
+        return None;
+    }
+    id::parse(text).filter(|id| *id != id::EMPTY)
+}
+
+/// The place after which a page starts: `1:{file}:{album}`.
+fn read_token(token: &str, files: &[Id]) -> Option<(Id, Id)> {
+    if text::utf16_length(token) != 67 {
+        return None;
+    }
+    let mut parts = token.split(':');
+    let (version, file, album) = (parts.next()?, parts.next()?, parts.next()?);
+    if version != "1" || parts.next().is_some() {
+        return None;
+    }
+    let file = strict_id(file, 32)?;
+    let album = strict_id(album, 32)?;
+    if files.contains(&file) { Some((file, album)) } else { None }
+}
+
+#[unconfined]
+pub fn list_memberships(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let asked = request.texts(1);
+    if asked.len() > MAX_FILES {
+        return failure::status(INVALID_ARGUMENT, "At most 200 file IDs are supported.");
+    }
+    let mut ids = Vec::new();
+    for id in &asked {
+        match strict_id(id, 36) {
+            Some(id) => ids.push(id),
+            None => return failure::status(INVALID_ARGUMENT, "Invalid file ID."),
+        }
+    }
+    let token = request.text(2);
+    let mut after = (id::EMPTY, id::EMPTY);
+    if !token.is_empty() {
+        match read_token(token, &ids) {
+            Some(place) => after = place,
+            None => return failure::status(INVALID_ARGUMENT, "Invalid page token."),
+        }
+    }
+    let mut response = Message::new();
+    if ids.is_empty() {
+        return Ok(response);
+    }
+    let rows = call.pg.query(
+        &format!(
+            r#"SELECT i."FileId", i."AlbumId" FROM "AlbumItems" i
+                JOIN "Albums" a ON a."Id" = i."AlbumId" JOIN "UploadedFiles" f ON f."Id" = i."FileId"
+            WHERE {} AND i."OwnerId" = $1 AND a."OwnerId" = $1 AND i."FileId" = ANY ($2)
+                AND f."Uploaders" @> ARRAY[$1]::bigint[] AND f."Type" = 2 AND f."MediaKind" IN (1, 2)
+                AND (NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
+                        WHERE e."OwnerId" = $1 AND e."FileId" = i."FileId" AND e."IsDeleted")
+                    OR EXISTS (SELECT 1 FROM "CloudFileEntries" e
+                        WHERE e."OwnerId" = $1 AND e."FileId" = i."FileId" AND NOT e."IsDeleted"))
+                AND (i."FileId", i."AlbumId") > ($3, $4)
+            ORDER BY i."FileId", i."AlbumId" LIMIT $5"#,
+            files::IS_READY
+        ),
+        &[
+            Parameter::Long(call.user),
+            Parameter::Ids(&ids),
+            Parameter::Id(after.0),
+            Parameter::Id(after.1),
+            one_more(MEMBERSHIPS),
+        ],
+    )?;
+    let mut last = after;
+    for index in 0..rows.len().min(MEMBERSHIPS) {
+        let mut row = rows.row(index);
+        last = (row.id(), row.id());
+        let mut membership = Message::new();
+        membership.id(1, last.0);
+        membership.id(2, last.1);
+        response.message(1, &membership);
+    }
+    if rows.len() > MEMBERSHIPS {
+        response.text(2, &format!("1:{}:{}", id::show_plain(last.0), id::show_plain(last.1)));
+    }
+    Ok(response)
+}

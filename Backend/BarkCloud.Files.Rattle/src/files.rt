@@ -1,0 +1,611 @@
+//! Stored files: how they are read from the database, shown to clients and linked to.
+
+use crate::app::App;
+use crate::clock;
+use crate::failure::Failure;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{Connection, Parameter, Row, Rows};
+use crate::proto::Message;
+use std::collections::HashMap;
+
+/// The columns of `UploadedFiles` as `File::read` expects them.
+pub const COLUMNS: &str = r#"f."Id", f."Uploaders", f."CreatedAt", f."UploadedAt", f."Etag", f."Type", f."Filename", f."Size", f."ImageWidth", f."ImageHeight", f."MediaKind", f."UploadDeviceName", f."JpegViewFileId", f."StorageProfileId""#;
+
+/// Whether the file `f` was received whole.
+pub const IS_READY: &str = r#"f."UploadedAt" IS NOT NULL AND f."Etag" IS NOT NULL AND f."Etag" <> ''"#;
+
+/// The files of the owner `$1` that a user sees: received, not made by us and not only in the trash.
+pub const IS_LISTED: &str = r#"f."UploadedAt" IS NOT NULL AND f."Etag" IS NOT NULL AND f."Etag" <> ''
+    AND f."Uploaders" @> ARRAY[$1]::bigint[] AND f."Type" = 2
+    AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."PreviewFileId" = f."Id")
+    AND NOT (EXISTS (SELECT 1 FROM "CloudFileEntries" e WHERE e."OwnerId" = $1 AND e."FileId" = f."Id" AND e."IsDeleted")
+        AND NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e WHERE e."OwnerId" = $1 AND e."FileId" = f."Id" AND NOT e."IsDeleted"))"#;
+
+/// Whether no folder of the owner `$1` hides the file `f` from the gallery.
+pub const IS_IN_GALLERY: &str = r#"NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
+    WHERE e."OwnerId" = $1 AND e."FileId" = f."Id" AND NOT e."IsDeleted" AND EXISTS (SELECT 1 FROM "CloudDirectories" d
+        WHERE d."OwnerId" = $1 AND d."Id" = e."DirectoryId" AND d."EffectiveHideFromGallery"))"#;
+
+#[derive(Drop, Clone)]
+pub struct File {
+    pub id: Id,
+    pub uploaders: Vec<i64>,
+    pub created_at: i64,
+    pub uploaded_at: Option<i64>,
+    pub etag: Option<String>,
+    pub kind: i32,
+    pub name: Option<String>,
+    pub size: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub media: i32,
+    pub device: Option<String>,
+    pub jpeg_view: Option<Id>,
+    pub profile: String,
+}
+
+impl File {
+    /// Reads `COLUMNS`.
+    pub fn read(row: &mut Row<'_>) -> File {
+        File {
+            id: row.id(),
+            uploaders: row.longs(),
+            created_at: row.long(),
+            uploaded_at: row.optional_long(),
+            etag: row.optional_text(),
+            kind: row.int(),
+            name: row.optional_text(),
+            size: row.long(),
+            width: row.optional_int(),
+            height: row.optional_int(),
+            media: row.int(),
+            device: row.optional_text(),
+            jpeg_view: row.optional_id(),
+            profile: row.text(),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.uploaded_at.is_some() && !self.etag().is_empty()
+    }
+
+    pub fn is_of(&self, user: i64) -> bool {
+        self.uploaders.contains(&user)
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("")
+    }
+
+    pub fn etag(&self) -> &str {
+        self.etag.as_deref().unwrap_or("")
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.kind == kinds::CLOUD_FILE && self.media == kinds::VIDEO
+    }
+}
+
+pub fn read_all(rows: &Rows) -> Vec<File> {
+    let mut files = Vec::with_capacity(rows.len());
+    for index in 0..rows.len() {
+        files.push(File::read(&mut rows.row(index)));
+    }
+    files
+}
+
+#[unconfined]
+pub fn get(pg: &mut Connection, id: Id) -> Result<Option<File>, Failure> {
+    let sql = format!(r#"SELECT {COLUMNS} FROM "UploadedFiles" f WHERE f."Id" = $1"#);
+    let rows = pg.query(&sql, &[Parameter::Id(id)])?;
+    Ok(rows.first().map(|mut row| File::read(&mut row)))
+}
+
+/// Those of the files that were received whole.
+#[unconfined]
+pub fn list_ready(pg: &mut Connection, ids: &[Id]) -> Result<Vec<File>, Failure> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(r#"SELECT {COLUMNS} FROM "UploadedFiles" f WHERE {IS_READY} AND f."Id" = ANY ($1)"#);
+    Ok(read_all(&pg.query(&sql, &[Parameter::Ids(ids)])?))
+}
+
+/// The same by their identifiers.
+#[unconfined]
+pub fn get_ready(pg: &mut Connection, ids: &[Id]) -> Result<HashMap<Id, File>, Failure> {
+    let mut files = HashMap::new();
+    for file in list_ready(pg, ids)? {
+        files.insert(file.id, file);
+    }
+    Ok(files)
+}
+
+/// The identifiers without repetitions, in the order in which they first appear.
+pub fn distinct(ids: &[Id]) -> Vec<Id> {
+    let mut seen = HashMap::new();
+    let mut all = Vec::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(*id, ()).is_none() {
+            all.push(*id);
+        }
+    }
+    all
+}
+
+#[derive(Drop, Clone)]
+pub struct Preview {
+    pub file: Id,
+    /// Zero for the picture of full size.
+    pub target_width: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Drop)]
+struct Placeholder {
+    colors: Vec<String>,
+    aspect_ratio: f32,
+}
+
+#[derive(Drop)]
+struct VideoMeta {
+    duration: Option<f64>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    bitrate: Option<i64>,
+    is_hdr: Option<bool>,
+}
+
+/// What is shown of files besides the files themselves.
+#[derive(Drop)]
+pub struct Looks {
+    /// From narrow to wide.
+    previews: HashMap<Id, Vec<Preview>>,
+    placeholders: HashMap<Id, Placeholder>,
+    videos: HashMap<Id, VideoMeta>,
+}
+
+const PREVIEWS: &str = r#"SELECT "OriginalFileId", "PreviewFileId", "TargetWidth", "ActualWidth", "ActualHeight"
+    FROM "FilePreviews" WHERE "OriginalFileId" = ANY ($1) ORDER BY "TargetWidth""#;
+const PLACEHOLDERS: &str =
+    r#"SELECT "FileId", "Colors", "AspectRatio"::float8 FROM "FilePlaceholders" WHERE "FileId" = ANY ($1)"#;
+const VIDEOS: &str = r#"SELECT "FileId", "DurationSeconds", "VideoCodec", "AudioCodec", "Bitrate", "IsHdr"
+    FROM "FileMetadata" WHERE "FileId" = ANY ($1)"#;
+
+impl Looks {
+    pub fn none() -> Looks {
+        Looks { previews: HashMap::new(), placeholders: HashMap::new(), videos: HashMap::new() }
+    }
+
+    pub fn previews(&self, file: Id) -> &[Preview] {
+        match self.previews.get(&file) {
+            Some(previews) => previews.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// The narrowest of the usual previews.
+    pub fn smallest(&self, file: Id) -> Option<&Preview> {
+        self.previews(file).iter().find(|preview| preview.target_width > 0)
+    }
+
+    /// The widest one.
+    pub fn largest(&self, file: Id) -> Option<&Preview> {
+        self.previews(file).last()
+    }
+
+    /// The one for covers: of 512 pixels, or else the widest.
+    pub fn cover(&self, file: Id) -> Option<&Preview> {
+        self.previews(file).iter().find(|preview| preview.target_width == 512).or(self.largest(file))
+    }
+
+    pub fn put_placeholder(&self, message: &mut Message, field: u64, file: Id) {
+        if let Some(placeholder) = self.placeholders.get(&file) {
+            let mut shown = Message::new();
+            for color in &placeholder.colors {
+                shown.element(1, color);
+            }
+            shown.float(2, placeholder.aspect_ratio);
+            message.message(field, &shown);
+        }
+    }
+}
+
+fn read_looks(answers: &[Rows]) -> Looks {
+    let mut looks = Looks::none();
+    if let Some(rows) = answers.get(0) {
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let original = row.id();
+            let preview = Preview {
+                file: row.id(),
+                target_width: row.int(),
+                width: row.int(),
+                height: row.int(),
+            };
+            looks.previews.entry(original).or_insert(Vec::new()).push(preview);
+        }
+    }
+    if let Some(rows) = answers.get(1) {
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let file = row.id();
+            let colors = row.texts();
+            looks.placeholders.insert(file, Placeholder { colors, aspect_ratio: row.double() as f32 });
+        }
+    }
+    if let Some(rows) = answers.get(2) {
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let file = row.id();
+            let meta = VideoMeta {
+                duration: row.optional_double(),
+                video_codec: row.optional_text(),
+                audio_codec: row.optional_text(),
+                bitrate: row.optional_long(),
+                is_hdr: row.optional_bool(),
+            };
+            looks.videos.insert(file, meta);
+        }
+    }
+    looks
+}
+
+/// Which of the additions to a file its message has.
+#[derive(Clone, Copy)]
+pub enum Detail {
+    Previews,
+    WithPlaceholders,
+    WithVideos,
+    Whole,
+}
+
+#[unconfined]
+pub fn load_looks(pg: &mut Connection, files: &[&File], detail: Detail) -> Result<Looks, Failure> {
+    let ids: Vec<Id> = files.iter().map(|file| file.id).collect();
+    load(pg, &ids, files, detail)
+}
+
+/// The previews alone, for files that need not have been loaded.
+#[unconfined]
+pub fn load_previews(pg: &mut Connection, ids: &[Id]) -> Result<Looks, Failure> {
+    load(pg, ids, &[], Detail::Previews)
+}
+
+#[unconfined]
+fn load(pg: &mut Connection, ids: &[Id], files: &[&File], detail: Detail) -> Result<Looks, Failure> {
+    if ids.is_empty() {
+        return Ok(Looks::none());
+    }
+    let has_placeholders = matches!(detail, Detail::WithPlaceholders | Detail::Whole);
+    let mut videos = Vec::new();
+    if matches!(detail, Detail::WithVideos | Detail::Whole) {
+        for file in files {
+            if file.media == kinds::VIDEO {
+                videos.push(file.id);
+            }
+        }
+    }
+    pg.push(PREVIEWS, &[Parameter::Ids(ids)]);
+    if has_placeholders {
+        pg.push(PLACEHOLDERS, &[Parameter::Ids(ids)]);
+    }
+    if !videos.is_empty() {
+        pg.push(VIDEOS, &[Parameter::Ids(&videos)]);
+    }
+    let mut answers = pg.finish()?;
+    if !has_placeholders {
+        answers.insert(1, Rows::none());
+    }
+    Ok(read_looks(&answers))
+}
+
+/// `UploadFileMapping.ToGrpc`.
+pub fn show(app: &App, file: &File, looks: &Looks) -> Message {
+    show_with(Some(app), file, looks, None)
+}
+
+/// The same without addresses, if there is no `app`, or with a `link` in place of the file's own address.
+pub fn show_with(app: Option<&App>, file: &File, looks: &Looks, link: Option<&str>) -> Message {
+    let address = |id: Id| match app {
+        Some(app) => app.download_url(id),
+        None => String::new(),
+    };
+    let mut message = Message::new();
+    message.id(1, file.id);
+    message.longs(2, &file.uploaders);
+    message.time(3, file.created_at);
+    message.time(4, file.uploaded_at.unwrap_or(clock::MIN_VALUE));
+    message.text(5, file.etag());
+    message.int(6, file.kind);
+    message.text(7, file.name());
+    match link {
+        Some(link) => message.text(8, link),
+        None => message.text(8, &address(file.id)),
+    }
+    if let Some(preview) = looks.smallest(file.id) {
+        message.text(9, &address(preview.file));
+    }
+    message.long(10, file.size);
+    for preview in looks.previews(file.id) {
+        if preview.target_width > 0 {
+            let mut shown = Message::new();
+            shown.id(1, preview.file);
+            shown.int(2, preview.target_width);
+            shown.int(3, preview.width);
+            shown.int(4, preview.height);
+            shown.text(5, &address(preview.file));
+            message.message(11, &shown);
+        }
+    }
+    message.int(12, file.width.unwrap_or(0));
+    message.int(13, file.height.unwrap_or(0));
+    message.int(14, file.media);
+    message.text(15, file.device.as_deref().unwrap_or(""));
+    if let Some(view) = file.jpeg_view {
+        message.id(16, view);
+        message.text(17, &address(view));
+    }
+    if file.media == kinds::VIDEO && let Some(video) = looks.videos.get(&file.id) {
+        let mut shown = Message::new();
+        if let Some(duration) = video.duration {
+            shown.present_double(1, duration);
+        }
+        if let Some(codec) = &video.video_codec {
+            shown.present_text(2, codec);
+        }
+        if let Some(codec) = &video.audio_codec {
+            shown.present_text(3, codec);
+        }
+        if let Some(bitrate) = video.bitrate {
+            shown.present_long(4, bitrate);
+        }
+        if let Some(is_hdr) = video.is_hdr {
+            shown.present_bool(5, is_hdr);
+        }
+        message.message(18, &shown);
+    }
+    looks.put_placeholder(&mut message, 19, file.id);
+    message
+}
+
+/// A temporary address of a file, and those of a video's qualities.
+#[derive(Drop)]
+pub struct Links {
+    pub original: String,
+    qualities: Vec<Message>,
+}
+
+impl Links {
+    pub fn put_qualities(&self, message: &mut Message, field: u64) {
+        for quality in &self.qualities {
+            message.message(field, quality);
+        }
+    }
+}
+
+fn show_quality(height: i32, width: i32, size: i64, is_original: bool, url: &str) -> Message {
+    let mut quality = Message::new();
+    quality.int(1, height);
+    quality.int(2, width);
+    quality.long(3, size);
+    quality.bool(4, is_original);
+    quality.text(5, url);
+    quality
+}
+
+/// The time until which a temporary address made now works.
+pub fn links_expire_at(app: &App) -> Result<i64, Failure> {
+    match app.config.int("TempFiles:ExpiresAt") {
+        Some(minutes) => Ok(clock::now().saturating_add(i64::from(minutes).saturating_mul(clock::MINUTE))),
+        None => crate::failure::other("Value cannot be null. (Parameter 's')"),
+    }
+}
+
+/// `VideoQualityLinkBuilder`: makes temporary addresses for files, which don't outlive `not_after`.
+#[unconfined]
+pub fn make_links(
+    app: &App,
+    pg: &mut Connection,
+    files: &[&File],
+    not_after: Option<i64>,
+) -> Result<HashMap<Id, Links>, Failure> {
+    let mut links = HashMap::new();
+    if files.is_empty() {
+        return Ok(links);
+    }
+    let mut originals = Vec::new();
+    let mut videos = Vec::new();
+    for file in files {
+        originals.push(file.id);
+        if file.is_video() {
+            videos.push(file.id);
+        }
+    }
+    let mut targets = distinct(&originals);
+    let mut variants: HashMap<Id, Vec<(Id, i32, i32, i64)>> = HashMap::new();
+    if !videos.is_empty() {
+        let rows = pg.query(
+            r#"SELECT v."OriginalFileId", v."VariantFileId", v."Height", v."Width", f."Size"
+            FROM "VideoVariants" v JOIN "UploadedFiles" f ON f."Id" = v."VariantFileId"
+            WHERE v."OriginalFileId" = ANY ($1) AND f."Type" = 3
+                AND f."UploadedAt" IS NOT NULL AND f."Etag" IS NOT NULL AND f."Etag" <> ''
+            ORDER BY v."Height""#,
+            &[Parameter::Ids(&videos)],
+        )?;
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let original = row.id();
+            let variant = (row.id(), row.int(), row.int(), row.long());
+            targets.push(variant.0);
+            variants.entry(original).or_insert(Vec::new()).push(variant);
+        }
+    }
+
+    let expires_at = links_expire_at(app)?.min(not_after.unwrap_or(i64::MAX));
+    let mut keys = Vec::with_capacity(targets.len());
+    let mut urls = HashMap::new();
+    for target in &targets {
+        let key = id::new();
+        keys.push(key);
+        urls.insert(*target, app.download_url(key));
+    }
+    pg.execute(
+        r#"INSERT INTO "TempFiles" ("Id", "OriginalFileId", "ExpiresAt")
+        SELECT t.key, t.file, $3 FROM unnest($1, $2) AS t (key, file)"#,
+        &[Parameter::Ids(&keys), Parameter::Ids(&targets), Parameter::Time(expires_at)],
+    )?;
+
+    for file in files {
+        let original = urls.get(&file.id).cloned().unwrap_or(String::new());
+        let mut qualities = Vec::new();
+        if file.is_video() {
+            qualities.push(show_quality(
+                file.height.unwrap_or(0),
+                file.width.unwrap_or(0),
+                file.size,
+                true,
+                &original,
+            ));
+            if let Some(variants) = variants.get(&file.id) {
+                for (variant, height, width, size) in variants {
+                    if let Some(url) = urls.get(variant) {
+                        qualities.push(show_quality(*height, *width, *size, false, url));
+                    }
+                }
+            }
+        }
+        links.insert(file.id, Links { original, qualities });
+    }
+    Ok(links)
+}
+
+/// Those of the owner's files that lie in the trash and nowhere else.
+#[unconfined]
+pub fn trashed(pg: &mut Connection, owner: i64, ids: &[Id]) -> Result<Vec<Id>, Failure> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = pg.query(
+        r#"SELECT "FileId" FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "FileId" = ANY ($2)
+        GROUP BY "FileId" HAVING bool_and("IsDeleted")"#,
+        &[Parameter::Long(owner), Parameter::Ids(ids)],
+    )?;
+    Ok(rows.all_ids())
+}
+
+/// Removes an owner from a file, if they have it.
+#[unconfined]
+pub fn remove_owner(pg: &mut Connection, file: Id, owner: i64) -> Result<(), Failure> {
+    pg.execute(
+        r#"UPDATE "UploadedFiles" SET "Uploaders" = array_remove("Uploaders", $2)
+        WHERE "Id" = $1 AND "Uploaders" @> ARRAY[$2]::bigint[]"#,
+        &[Parameter::Id(file), Parameter::Long(owner)],
+    )?;
+    Ok(())
+}
+
+/// Adds an owner to a file and to the variants of a video.
+#[unconfined]
+pub fn add_owner(pg: &mut Connection, file: Id, owner: i64) -> Result<(), Failure> {
+    let parameters = [Parameter::Id(file), Parameter::Long(owner)];
+    pg.push(
+        r#"UPDATE "UploadedFiles" SET "Uploaders" = array_append("Uploaders", $2)
+        WHERE "Id" = $1 AND NOT ("Uploaders" @> ARRAY[$2]::bigint[])"#,
+        &parameters,
+    );
+    pg.push(
+        r#"UPDATE "UploadedFiles" v SET "Uploaders" = array_append(v."Uploaders", $2)
+        WHERE v."Id" IN (SELECT "VariantFileId" FROM "VideoVariants" WHERE "OriginalFileId" = $1)
+            AND NOT (v."Uploaders" @> ARRAY[$2]::bigint[])
+            AND EXISTS (SELECT 1 FROM "UploadedFiles" f WHERE f."Id" = $1 AND f."Type" = 2)"#,
+        &parameters,
+    );
+    pg.finish()?;
+    Ok(())
+}
+
+/// Locks those of the files that still have owners, always in the same order.
+#[unconfined]
+pub fn lock_live(pg: &mut Connection, ids: &[Id]) -> Result<Vec<Id>, Failure> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = pg.query(
+        r#"SELECT "Id" FROM "UploadedFiles" WHERE "Id" = ANY ($1) AND cardinality("Uploaders") > 0
+        ORDER BY "Id" FOR UPDATE"#,
+        &[Parameter::Ids(ids)],
+    )?;
+    Ok(rows.all_ids())
+}
+
+/// Takes from the owner the previews and variants that none of their other files needs.
+#[unconfined]
+pub fn release_derived(pg: &mut Connection, originals: &[Id], owner: i64) -> Result<(), Failure> {
+    if originals.is_empty() {
+        return Ok(());
+    }
+    let derived = pg
+        .query(
+            r#"SELECT "PreviewFileId" FROM "FilePreviews" WHERE "OriginalFileId" = ANY ($1)
+            UNION SELECT "VariantFileId" FROM "VideoVariants" WHERE "OriginalFileId" = ANY ($1)"#,
+            &[Parameter::Ids(originals)],
+        )?
+        .all_ids();
+    release(pg, &derived, originals, owner)
+}
+
+/// Takes files that were made of `originals` from the owner, unless one of their other files needs them.
+#[unconfined]
+pub fn release(pg: &mut Connection, derived: &[Id], originals: &[Id], owner: i64) -> Result<(), Failure> {
+    let live = lock_live(pg, derived)?;
+    if live.is_empty() {
+        return Ok(());
+    }
+    pg.execute(
+        r#"UPDATE "UploadedFiles" f SET "Uploaders" = array_remove(f."Uploaders", $3)
+        WHERE f."Id" = ANY ($1) AND f."Uploaders" @> ARRAY[$3]::bigint[]
+            AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p JOIN "UploadedFiles" o ON o."Id" = p."OriginalFileId"
+                WHERE p."PreviewFileId" = f."Id" AND p."OriginalFileId" <> ALL ($2) AND o."Uploaders" @> ARRAY[$3]::bigint[])
+            AND NOT EXISTS (SELECT 1 FROM "VideoVariants" v JOIN "UploadedFiles" o ON o."Id" = v."OriginalFileId"
+                WHERE v."VariantFileId" = f."Id" AND v."OriginalFileId" <> ALL ($2) AND o."Uploaders" @> ARRAY[$3]::bigint[])"#,
+        &[Parameter::Ids(&live), Parameter::Ids(originals), Parameter::Long(owner)],
+    )?;
+    Ok(())
+}
+
+/// Asks for a row of a new file.
+#[unconfined]
+pub fn push_insert(pg: &mut Connection, file: &File) {
+    pg.push(
+        r#"INSERT INTO "UploadedFiles" ("Id", "Uploaders", "CreatedAt", "UploadedAt", "Etag", "Type", "Filename", "Size",
+            "ImageWidth", "ImageHeight", "MediaKind", "UploadDeviceName", "JpegViewFileId", "StorageProfileId")
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
+        &[
+            Parameter::Id(file.id),
+            Parameter::Longs(&file.uploaders),
+            Parameter::Time(file.created_at),
+            Parameter::OptionalTime(file.uploaded_at),
+            Parameter::OptionalText(file.etag.as_deref()),
+            Parameter::Int(file.kind),
+            Parameter::OptionalText(file.name.as_deref()),
+            Parameter::Long(file.size),
+            Parameter::OptionalInt(file.width),
+            Parameter::OptionalInt(file.height),
+            Parameter::Int(file.media),
+            Parameter::OptionalText(file.device.as_deref()),
+            Parameter::OptionalId(file.jpeg_view),
+            Parameter::Text(&file.profile),
+        ],
+    );
+}
+
+#[unconfined]
+pub fn push_hash(pg: &mut Connection, file: Id, hash: &str) {
+    pg.push(
+        r#"INSERT INTO "FileHashes" ("FileId", "Hash") VALUES ($1, $2)"#,
+        &[Parameter::Id(file), Parameter::Text(hash)],
+    );
+}

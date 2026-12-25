@@ -1,0 +1,127 @@
+//! The connections to PostgreSQL that requests and background work share.
+
+use crate::failure::Failure;
+use crate::log;
+use crate::pg::{self, Connection};
+use std::sync::{Arc, Mutex};
+
+/// How many connections stay open when nobody uses them.
+const MAX_IDLE: usize = 48;
+
+#[derive(Drop)]
+pub struct Database {
+    settings: pg::Settings,
+    idle: Mutex<Vec<Connection>>,
+}
+
+/// A connection that goes back to the others when it is dropped. An open transaction rolls back.
+pub struct Lease {
+    database: Arc<Database>,
+    connection: Option<Connection>,
+}
+
+impl Database {
+    pub fn new(settings: pg::Settings) -> Arc<Database> {
+        Arc::new(Database { settings, idle: Mutex::new(Vec::new()) })
+    }
+
+    #[unconfined]
+    pub fn open(database: &Arc<Database>) -> Result<Lease, Failure> {
+        let idle = database.idle.lock().pop();
+        let connection = match idle {
+            Some(connection) => connection,
+            None => Connection::open(&database.settings)?,
+        };
+        Ok(Lease { database: database.clone(), connection: Some(connection) })
+    }
+
+    /// Forgets the idle connections, which are most likely broken too once one of them is.
+    #[unconfined]
+    fn forget(&self) {
+        self.idle.lock().clear();
+    }
+}
+
+impl Lease {
+    pub fn pg(&mut self) -> &mut Connection {
+        match &mut self.connection {
+            Some(connection) => connection,
+            None => panic!("a lease holds its connection until it is dropped"),
+        }
+    }
+}
+
+impl Drop for Lease {
+    #[unconfined]
+    fn drop(&mut self) {
+        let Some(mut connection) = self.connection.take() else { return };
+        connection.reset();
+        if connection.is_broken() {
+            self.database.forget();
+            return;
+        }
+        let mut idle = self.database.idle.lock();
+        if idle.len() < MAX_IDLE {
+            idle.push(connection);
+        }
+    }
+}
+
+/// The script of EF Core's migrations, each of which ends by putting its name into the history.
+const SCHEMA: &str = include_str!("schema.sql");
+const HISTORY_ENTRY: &str = "INSERT INTO \"__EFMigrationsHistory\"";
+
+/// The name that a migration puts into the history.
+fn migration_name(entry: &str) -> &str {
+    entry.split("VALUES ('").nth(1).and_then(|rest| rest.split("'").next()).unwrap_or("")
+}
+
+/// Applies the migrations that the database doesn't have yet.
+#[unconfined]
+pub fn migrate(pg: &mut Connection) -> Result<(), Failure> {
+    let mut blocks = SCHEMA.split("\n\n").peekable();
+    if let Some(history) = blocks.next() {
+        pg.run_script(history)?;
+    }
+    let applied = pg.query("SELECT \"MigrationId\"::text FROM \"__EFMigrationsHistory\"", &[])?;
+    let mut names = Vec::new();
+    for index in 0..applied.len() {
+        names.push(applied.row(index).text());
+    }
+    let mut migration: Vec<&str> = Vec::new();
+    while let Some(block) = blocks.next() {
+        migration.push(block);
+        if !block.starts_with(HISTORY_ENTRY) {
+            continue;
+        }
+        if blocks.peek().is_some_and(|next| next.starts_with("COMMIT")) && let Some(end) = blocks.next() {
+            migration.push(end);
+        }
+        let name = migration_name(block);
+        if !names.iter().any(|applied| applied == name) {
+            log::info("Migrations", &format!("Applying migration '{name}'."));
+            apply(pg, &migration)?;
+        }
+        migration.clear();
+    }
+    Ok(())
+}
+
+/// An index that is built concurrently can't be a part of a longer script.
+#[unconfined]
+fn apply(pg: &mut Connection, blocks: &[&str]) -> Result<(), Failure> {
+    let mut script = String::new();
+    for block in blocks {
+        if block.contains("INDEX CONCURRENTLY") {
+            if !script.is_empty() {
+                pg.run_script(&script)?;
+                script.clear();
+            }
+            pg.run_script(block)?;
+        } else {
+            script.push_str(block);
+            script.push_str("\n\n");
+        }
+    }
+    if script.is_empty() { Ok(()) } else { pg.run_script(&script) }
+}

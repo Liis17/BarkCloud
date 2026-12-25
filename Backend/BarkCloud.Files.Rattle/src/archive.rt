@@ -1,0 +1,285 @@
+//! Archives of files, folders and albums.
+//!
+//! An archive is a file of its user that starts in the trash, so that it goes away by itself.
+
+use crate::api::Reply;
+use crate::app::App;
+use crate::clock;
+use crate::failure::{self, Failure, ARCHIVE_CREATION};
+use crate::files::{self, File};
+use crate::gate;
+use crate::http::COPY_SIZE;
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::log;
+use crate::pg::Parameter;
+use crate::proto::{Arguments, Message};
+use crate::s3;
+use crate::service::Call;
+use crate::text;
+use crate::tree::{self, Entry};
+use crate::zip::Archive;
+use std::collections::HashMap;
+use std::io::Write;
+
+const RETENTION: i64 = 3 * clock::DAY;
+/// How much of the archive is gathered before it is written.
+const FLUSH_FROM: usize = 256 * 1024;
+
+/// The files of an archive with their paths in it.
+#[derive(Drop)]
+struct Items {
+    items: Vec<(Id, String)>,
+    used: HashMap<String, ()>,
+}
+
+impl Items {
+    fn is_new(&mut self, path: &str) -> bool {
+        self.used.insert(text::to_lower(path), ()).is_none()
+    }
+
+    fn add(&mut self, file: Id, path: &str) {
+        let slashes = path.replace('\\', "/");
+        let mut path = slashes.trim_start_matches('/');
+        if text::is_blank(path) {
+            path = "file";
+        }
+        if self.is_new(path) {
+            self.items.push((file, path.to_string()));
+            return;
+        }
+        let (folder, leaf) = match path.rsplit_once('/') {
+            Some((folder, leaf)) if !folder.is_empty() => (format!("{folder}/"), leaf),
+            Some((_, leaf)) => (String::new(), leaf),
+            None => (String::new(), path),
+        };
+        let (name, extension) = tree::split_name(leaf);
+        let mut number = 1u32;
+        loop {
+            let path = format!("{folder}{name} ({number}){extension}");
+            if self.is_new(&path) {
+                self.items.push((file, path));
+                return;
+            }
+            number = number.wrapping_add(1);
+        }
+    }
+}
+
+fn leaf_name(file: &File) -> String {
+    let leaf = s3::file_name(file.name());
+    if text::is_blank(leaf) { id::show(file.id) } else { leaf.to_string() }
+}
+
+fn archive_name(suggested: Option<String>) -> String {
+    let name = match suggested {
+        Some(name) if !text::is_blank(&name) => name.trim().to_string(),
+        _ => {
+            let (year, month, day) = clock::date_of(clock::now());
+            format!("Архив {year:04}-{month:02}-{day:02}")
+        }
+    };
+    let name = name.replace('/', "_").replace('\0', "_");
+    if text::equals_ignoring_case(kinds::extension(&name), ".zip") { name } else { format!("{name}.zip") }
+}
+
+/// Gathers the files, and gives the name that the request or its folder or album suggests.
+#[unconfined]
+fn gather(call: &mut Call<'_>, request: &Arguments<'_>, items: &mut Items) -> Result<Option<String>, Failure> {
+    let entries = request.valid_ids(1);
+    let blobs = request.valid_ids(2);
+    let directory = request.optional_id(3)?;
+    let album = request.optional_id(4)?;
+    let mut name = if text::is_blank(request.text(5)) { None } else { Some(request.text(5).to_string()) };
+
+    if !entries.is_empty() {
+        for entry in tree::live_entries_by_ids(call.pg, call.user, &entries)? {
+            items.add(entry.file, &entry.name);
+        }
+    }
+    if !blobs.is_empty() {
+        for file in files::list_ready(call.pg, &blobs)? {
+            if file.kind == kinds::CLOUD_FILE && file.is_of(call.user) {
+                items.add(file.id, &leaf_name(&file));
+            }
+        }
+    }
+    if let Some(directory) = directory {
+        let root = tree::own_directory(call.pg, directory, call.user)?;
+        let directories = tree::subtree(call.pg, call.user, root.id)?;
+        // Parents come before their children.
+        let mut paths: HashMap<Id, String> = HashMap::new();
+        for directory in directories.iter().skip(1) {
+            let parent = directory.parent.and_then(|parent| paths.get(&parent)).cloned().unwrap_or(String::new());
+            paths.insert(directory.id, format!("{parent}{}/", directory.name));
+        }
+        for entry in tree::live_entries_in(call.pg, call.user, &tree::ids_of(&directories))? {
+            let folder = paths.get(&entry.directory).map(|path| path.as_str()).unwrap_or("");
+            items.add(entry.file, &format!("{folder}{}", entry.name));
+        }
+        name = name.or(Some(root.name.clone()));
+    }
+    if let Some(album) = album {
+        call.pg.push(
+            r#"SELECT "Name" FROM "Albums" WHERE "Id" = $1 AND "OwnerId" = $2"#,
+            &[Parameter::Id(album), Parameter::Long(call.user)],
+        );
+        call.pg.push(
+            r#"SELECT "FileId" FROM "AlbumItems" WHERE "AlbumId" = $1 ORDER BY "AddedAt" DESC, "FileId" DESC"#,
+            &[Parameter::Id(album)],
+        );
+        let answers = call.pg.finish()?;
+        let Some(mut row) = answers.first().and_then(|rows| rows.first()) else {
+            return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+        };
+        name = name.or(Some(row.text()));
+        let members = answers.get(1).map(|rows| rows.all_ids()).unwrap_or(Vec::new());
+        let found = files::get_ready(call.pg, &members)?;
+        for member in members {
+            if let Some(file) = found.get(&member) && file.is_of(call.user) {
+                items.add(file.id, &leaf_name(file));
+            }
+        }
+    }
+    Ok(name)
+}
+
+/// An archive that is being written into a file.
+#[derive(Drop)]
+struct Output {
+    file: std::fs::File,
+    archive: Archive,
+    size: i64,
+}
+
+impl Output {
+    #[unconfined]
+    fn flush(&mut self, from: usize) -> Result<(), Failure> {
+        if self.archive.output.len() < from {
+            return Ok(());
+        }
+        if let Err(error) = self.file.write_all(&self.archive.output) {
+            return failure::other(&format!("Could not write an archive: {error}"));
+        }
+        self.size = self.size.saturating_add(i64::try_from(self.archive.output.len()).unwrap_or(0));
+        self.archive.clear();
+        Ok(())
+    }
+
+    /// Adds a file that is in S3. One that can't be read any more is left out.
+    #[unconfined]
+    fn add(&mut self, app: &App, file: &File, path: &str, space: &mut [u8]) -> Result<(), Failure> {
+        let source = app.storage.read_profile(Some(&file.profile), file.kind, file.media);
+        let source = source.and_then(|profile| app.storage.get(&profile, &id::show(file.id), None));
+        let mut reply = match source {
+            Ok(reply) => reply,
+            Err(failure) => {
+                let (id, why) = (id::show(file.id), failure.message());
+                log::warning("CreateArchive", &format!("Архив: не удалось скачать блоб {id} из S3, пропускаем. {why}"));
+                return Ok(());
+            }
+        };
+        self.archive.start(path, u64::try_from(file.size).unwrap_or(0));
+        loop {
+            let count = reply.read(space)?;
+            if count == 0 {
+                break;
+            }
+            self.archive.write(space.get(..count).unwrap_or(&[]));
+            self.flush(FLUSH_FROM)?;
+        }
+        self.archive.end();
+        app.storage.finish(reply);
+        Ok(())
+    }
+}
+
+#[unconfined]
+pub fn create_archive(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let app = call.app;
+    let mut items = Items { items: Vec::new(), used: HashMap::new() };
+    let suggested = gather(call, request, &mut items)?;
+    if items.items.is_empty() {
+        let message = "Нет доступных файлов для архива.".to_string();
+        return Err(Failure::Detailed(ARCHIVE_CREATION.code, message, Vec::new()));
+    }
+    let name = archive_name(suggested);
+    let wanted: Vec<Id> = items.items.iter().map(|(file, _)| *file).collect();
+    let sources = files::get_ready(call.pg, &files::distinct(&wanted))?;
+    let profile = app.storage.write_profile(kinds::CLOUD_FILE, kinds::OTHER, false)?;
+
+    let configured = app.config.text("Archive:TempPath");
+    let folder = if text::is_blank(&configured) { "/tmp" } else { configured.as_str() };
+    let temporary = crate::temporary::Temporary::within(folder, "archive", "zip")?;
+    let now = clock::now();
+    let mut output = Output { file: temporary.create()?, archive: Archive::new(now), size: 0 };
+    let mut space = vec![0u8; COPY_SIZE];
+    for (file, path) in &items.items {
+        if let Some(file) = sources.get(file) && file.kind == kinds::CLOUD_FILE {
+            output.add(app, file, path, &mut space)?;
+        }
+    }
+    output.archive.finish();
+    output.flush(0)?;
+    let size = output.size;
+    drop(output);
+
+    let archive = id::new();
+    let etag = {
+        let _lease = gate::enter(app, &profile, false)?;
+        app.storage.put_file(&profile, &id::show(archive), temporary.path(), size, "application/zip")?
+    };
+    drop(temporary);
+    let file = File {
+        id: archive,
+        uploaders: vec![call.user],
+        created_at: now,
+        uploaded_at: Some(clock::now()),
+        etag: Some(etag),
+        kind: kinds::CLOUD_FILE,
+        name: Some(name.clone()),
+        size,
+        width: None,
+        height: None,
+        media: kinds::media_kind(&name),
+        device: None,
+        jpeg_view: None,
+        profile,
+    };
+    let now = clock::now();
+    let purge_at = now.saturating_add(RETENTION);
+    call.pg.begin();
+    files::push_insert(call.pg, &file);
+    tree::insert_entry(
+        call.pg,
+        &Entry {
+            id: id::new(),
+            owner: call.user,
+            directory: tree::ROOT,
+            file: archive,
+            name: name.clone(),
+            created_at: now,
+            is_deleted: true,
+            deleted_at: Some(now),
+            purge_at: Some(purge_at),
+        },
+    )?;
+    call.pg.commit()?;
+    let links = files::make_links(app, call.pg, &[&file], None)?;
+    log::info(
+        "CreateArchive",
+        &format!(
+            "Архив «{name}» ({size} б, файлов {}) создан для {}, в корзину до {}",
+            items.items.len(),
+            call.user,
+            clock::iso(purge_at)
+        ),
+    );
+    let mut message = Message::new();
+    message.id(1, archive);
+    if let Some(links) = links.get(&archive) {
+        message.text(2, &links.original);
+    }
+    message.text(3, &name);
+    Ok(message)
+}

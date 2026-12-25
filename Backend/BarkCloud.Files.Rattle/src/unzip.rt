@@ -1,0 +1,68 @@
+//! Reading ZIP archives.
+
+use crate::inflate;
+
+#[derive(Drop)]
+struct Entry {
+    name: String,
+    method: u16,
+    packed: usize,
+    offset: usize,
+}
+
+#[derive(Drop)]
+pub struct Archive<'a> {
+    bytes: &'a [u8],
+    entries: Vec<Entry>,
+}
+
+fn u16_at(bytes: &[u8], start: usize) -> Option<usize> {
+    Some(usize::from(u16::from_le_bytes(*bytes.get(start..)?.first_chunk::<2>()?)))
+}
+
+fn u32_at(bytes: &[u8], start: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(*bytes.get(start..)?.first_chunk::<4>()?) as usize)
+}
+
+impl<'a> Archive<'a> {
+    pub fn open(bytes: &'a [u8]) -> Option<Archive<'a>> {
+        // The end has a comment of up to 64 KiB.
+        let first = bytes.len().saturating_sub(22 + 0xffff);
+        let last = bytes.len().checked_sub(22)?;
+        let end = (first..=last).rev().find(|start| bytes.get(*start..*start + 4) == Some(b"PK\x05\x06".as_slice()))?;
+        let count = u16_at(bytes, end + 10)?;
+        let mut position = u32_at(bytes, end + 16)?;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            if bytes.get(position..position + 4)? != b"PK\x01\x02" {
+                return None;
+            }
+            let length = u16_at(bytes, position + 28)?;
+            let name = bytes.get(position + 46..position + 46 + length)?;
+            entries.push(Entry {
+                name: String::from_utf8_lossy(name).to_string(),
+                method: u16::try_from(u16_at(bytes, position + 10)?).ok()?,
+                packed: u32_at(bytes, position + 20)?,
+                offset: u32_at(bytes, position + 42)?,
+            });
+            position += 46 + length + u16_at(bytes, position + 30)? + u16_at(bytes, position + 32)?;
+        }
+        Some(Archive { bytes, entries })
+    }
+
+    /// Reads a file of up to `limit` bytes. The case of its name doesn't matter.
+    pub fn read(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        let entry = self.entries.iter().find(|entry| crate::text::equals_ignoring_case(&entry.name, name))?;
+        let start = entry.offset;
+        if self.bytes.get(start..start + 4)? != b"PK\x03\x04" {
+            return None;
+        }
+        let start = start + 30 + u16_at(self.bytes, start + 26)? + u16_at(self.bytes, start + 28)?;
+        let packed = self.bytes.get(start..start.checked_add(entry.packed)?)?;
+        match entry.method {
+            0 => Some(packed.to_vec()),
+            8 => inflate::inflate(packed, limit),
+            _ => None,
+        }
+    }
+}

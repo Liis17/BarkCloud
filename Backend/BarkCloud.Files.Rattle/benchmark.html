@@ -1,0 +1,37 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Files · .NET и Rattle</title>
+<style>
+:root{color-scheme:light dark;--net:var(--chart-2,#4285ce);--rt:var(--chart-1,#00997c);--line:var(--border,#8885)}
+body{font:14px/1.45 var(--font-sans,system-ui);color:var(--foreground,CanvasText);max-width:900px;margin:auto;font-variant-numeric:tabular-nums}
+header,nav,.key,.label,.pair{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.label{justify-content:space-between}header{margin-bottom:12px}
+button,select{font:inherit;color:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:transparent;cursor:pointer}
+option{background:Canvas;color:CanvasText}button[aria-pressed=true]{background:var(--secondary,#8882);border-color:currentColor}
+.key{margin:14px 0 0;font-size:13px}.key i{width:10px;height:10px;border-radius:3px}
+article{border-bottom:1px solid var(--line);padding:11px 0}.pair{display:grid;grid-template-columns:1fr 88px;text-align:right;font-size:13px;height:20px}
+.pair i{width:var(--w);background:var(--c);height:9px;border-radius:0 4px 4px 0}
+.label{font-weight:600;margin-bottom:4px}.label span,small,p{font-weight:400;font-size:13px;opacity:.82}summary{cursor:pointer;font-weight:600}details{margin:12px 0}p{margin:9px 0}
+</style>
+<header><strong>Files · 1 191 976 запросов · 0 ошибок</strong><label>Параллельно <select id="count"><option>1</option><option>16</option><option selected>64</option></select></label></header>
+<nav></nav><div class="key"><i style="background:var(--net)"></i>.NET 10　<i style="background:var(--rt)"></i>Rattle</div>
+<main></main><p id="caption"></p>
+<details><summary>Как проводили сравнение</summary>
+<p>MacBook Air, Apple Silicon. Lima, Ubuntu ARM64, 7 vCPU, 8 ГиБ. Оба приложения Linux amd64 через Rosetta, по три vCPU. На генератор выделены два других vCPU. PostgreSQL 18.7, RabbitMQ 4.0.5, MinIO и заглушки Configuration, Identity, Users.</p>
+<p>Медианы трёх чередующихся повторов после прогрева, 108 интервалов. Каждый запуск получал свежую копию БД с 1 000 файлов. ListDirectory возвращал 50 записей. CheckFileHashes проверял 32 хеша, половина совпадала. Для HTTP использовались файлы 64 КиБ. PUT измеряет передачу части в готовую сессию. Проверялись ответы, сохранение идентификаторов и байты скачанного файла.</p>
+<p>Чтение измеряли по 3 секунды. Запись и HTTP шли фиксированными пакетами, самые короткие интервалы длились 52–131 мс. На p99 и RPS могли повлиять Spotlight, spindump и предел генератора. CPU измерен по cgroup сервиса, RSS в конце интервала. Память включает расходы эмуляции.</p>
+<p>.NET 10.0.7 Release из 45c983c4. SHA-256 бинарника Rattle начинается с d6a165e6. Замер предшествовал исправлению тегов и длительности медиа, переносу фонового восстановления и очереди AV1. Результаты относятся только к этим сборкам и стенду.</p></details>
+<script>
+const data=[["ListDirectory",1,264,1992,8.52,0.63,5.29,0.141,425,271],["ListDirectory",16,887,11174,101.99,2.63,2.846,0.132,491,272],["ListDirectory",64,2022,12257,108.21,9.34,1.333,0.148,498,272],["GetFileMetadata",1,1138,3796,1.91,0.29,1.196,0.078,456,273],["GetFileMetadata",16,4764,21765,6.83,1.22,0.515,0.075,470,273],["GetFileMetadata",64,5825,27069,17.35,4.6,0.462,0.071,503,273],["CheckFileHashes",1,847,1969,1.53,0.56,1.113,0.082,474,274],["CheckFileHashes",16,3985,9565,7.74,3.36,0.639,0.097,486,274],["CheckFileHashes",64,4344,10127,23.34,14.1,0.591,0.106,514,274],["GetUploadUrl",1,1015,4398,1.7,0.26,1.327,0.064,483,274],["GetUploadUrl",16,4708,20508,6.32,1.19,0.596,0.077,495,274],["GetUploadUrl",64,5372,27361,19.6,4.27,0.536,0.068,522,274],["Скачать",1,257,2103,12,0.53,5.223,0.065,503,265],["Скачать",16,623,9007,55.99,4.7,3.585,0.082,507,268],["Скачать",64,664,5008,187.86,77.6,3.555,0.336,520,279],["Загрузить часть",1,105,585,17.89,2.57,14.201,0.122,541,277],["Загрузить часть",16,433,1916,64.56,12.06,5.769,0.218,551,278],["Загрузить часть",64,459,1234,182.08,105.1,5.668,0.619,572,289]];
+const metrics=['Запросы/с','p99, мс','CPU, мс/запрос','RSS, МиБ'];
+let metric=0;
+const count=document.querySelector('select');
+const fmt=(x,n)=>x.toLocaleString('ru-RU',{minimumFractionDigits:n,maximumFractionDigits:n});
+metrics.forEach((name,i)=>{const b=document.createElement('button');b.textContent=name;b.onclick=()=>{metric=i;draw()};document.querySelector('nav').append(b)});
+function draw(){
+document.querySelectorAll('button').forEach((b,i)=>b.setAttribute('aria-pressed',i===metric));
+const rows=data.filter(r=>r[1]===+count.value), k=2+metric*2, digits=[0,2,3,0][metric];
+const max=Math.max(...rows.flatMap(r=>r.slice(k,k+2)));
+document.querySelector('main').innerHTML=rows.map(r=>'<article><div class="label">'+r[0]+'<span>'+ (metric===0?'RPS выше в ':'Меньше в ')+fmt(metric===0?r[k+1]/r[k]:r[k]/r[k+1],2)+' раза</span></div>'+[0,1].map(i=>'<div class="pair"><i style="--w:'+r[k+i]/max*100+'%;--c:var(--'+(i?'rt':'net')+')"></i>'+fmt(r[k+i],digits)+'</div>').join('')+'</article>').join('');
+document.getElementById('caption').textContent=metrics[metric]+' · '+(metric===0?'выше лучше':'ниже лучше')+'. Общая шкала от нуля. Медиана трёх повторов. HTTP — 64 КиБ. Обе версии работали через Rosetta.';
+}
+count.onchange=draw;draw()
+</script></html>

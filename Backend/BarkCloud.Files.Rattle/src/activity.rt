@@ -1,0 +1,109 @@
+//! The history of files, which users can read.
+
+use crate::clock;
+use crate::id::{self, Id};
+use crate::log;
+use crate::pg::{Connection, Parameter};
+use crate::text;
+
+/// The details of an event: an object of JSON with the names in the order of the original.
+#[derive(Drop)]
+pub struct Details {
+    json: String,
+}
+
+impl Details {
+    pub fn new() -> Details {
+        Details { json: "{".to_string() }
+    }
+
+    fn name(&mut self, name: &str) {
+        if self.json.len() > 1 {
+            self.json.push(',');
+        }
+        text::push_json(&mut self.json, name);
+        self.json.push(':');
+    }
+
+    pub fn text(mut self, name: &str, value: &str) -> Details {
+        self.name(name);
+        text::push_json(&mut self.json, value);
+        self
+    }
+
+    pub fn id(self, name: &str, value: Id) -> Details {
+        self.text(name, &id::show(value))
+    }
+
+    pub fn time(self, name: &str, value: Option<i64>) -> Details {
+        match value {
+            Some(value) => self.text(name, &clock::json(value)),
+            None => self.raw(name, "null"),
+        }
+    }
+
+    pub fn long(self, name: &str, value: i64) -> Details {
+        self.raw(name, &value.to_string())
+    }
+
+    fn raw(mut self, name: &str, value: &str) -> Details {
+        self.name(name);
+        self.json.push_str(value);
+        self
+    }
+}
+
+#[derive(Drop)]
+pub struct Event {
+    pub file: Id,
+    pub entry: Option<Id>,
+    pub details: Details,
+}
+
+/// Records events of one kind. A failure is only logged, as what they tell of has already happened.
+#[unconfined]
+pub fn record(pg: &mut Connection, owner: i64, kind: &str, summary: &str, events: &[Event]) {
+    if events.is_empty() {
+        return;
+    }
+    let mut ids = Vec::new();
+    let mut files = Vec::new();
+    let mut entries = Vec::new();
+    let mut details = Vec::new();
+    for event in events {
+        ids.push(id::new());
+        files.push(event.file);
+        entries.push(event.entry.unwrap_or(id::EMPTY));
+        details.push(format!("{}}}", event.details.json));
+    }
+    let details: Vec<&str> = details.iter().map(|details| details.as_str()).collect();
+    let saved = pg.execute(
+        r#"INSERT INTO "FileActivityEvents"
+            ("Id", "OwnerId", "FileId", "EntryId", "ActorUserId", "Kind", "Summary", "DetailsJson", "CreatedAt")
+        SELECT t.id, $5, t.file, nullif(t.entry, '00000000-0000-0000-0000-000000000000'), $5, $6, $7, t.details::jsonb, $8
+        FROM unnest($1, $2, $3, $4) AS t (id, file, entry, details)"#,
+        &[
+            Parameter::Ids(&ids),
+            Parameter::Ids(&files),
+            Parameter::Ids(&entries),
+            Parameter::Texts(&details),
+            Parameter::Long(owner),
+            Parameter::Text(kind),
+            Parameter::Text(summary),
+            Parameter::Time(clock::now()),
+        ],
+    );
+    if let Err(failure) = saved {
+        let count = events.len();
+        let message = failure.message();
+        log::warning(
+            "FileActivityWriter",
+            &format!("Не удалось записать историю активности файлов ({count} событий): {message}"),
+        );
+    }
+}
+
+#[unconfined]
+pub fn record_one(pg: &mut Connection, owner: i64, kind: &str, summary: &str, file: Id, entry: Option<Id>, details: Details) {
+    record(pg, owner, kind, summary, &[Event { file, entry, details }]);
+}

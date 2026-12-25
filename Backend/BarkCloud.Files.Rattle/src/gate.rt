@@ -1,0 +1,513 @@
+//! The gate that stops writes to a bucket while an administrator moves it to another storage.
+
+use crate::api::Reply;
+use crate::app::App;
+use crate::db::Lease;
+use crate::failure::{self, Failure};
+use crate::id::{self, Id};
+use crate::json;
+use crate::kinds;
+use crate::pg::{Connection, Parameter, Row};
+use crate::proto::{Arguments, Message};
+use crate::s3::Profile;
+use crate::service::Call;
+use crate::uri;
+use crate::{clock, crypto, text};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const INVALID_ARGUMENT: u8 = 3;
+const NOT_FOUND: u8 = 5;
+const ALREADY_EXISTS: u8 = 6;
+const FAILED_PRECONDITION: u8 = 9;
+
+const CUTOVER: &str = r#""MigrationId", "State", "SourceServiceUrl", "SourceBucketName", "ProfileIdsJson", "TargetServiceUrl", "TargetBucketName", "TargetConnectionHash", "TargetRegion", "TargetForcePathStyle", "TargetIsR2""#;
+
+/// The advisory lock of a bucket: shared by those who write to it, exclusive for those who move it.
+fn bucket_key(endpoint: &str, bucket: &str) -> i64 {
+    crypto::lock_key(&format!("{}\n{bucket}", text::to_lower(endpoint)))
+}
+
+fn activity_key(id: &str) -> i64 {
+    crypto::lock_key(&format!("barkcloud-upload:{id}"))
+}
+
+/// Holds the bucket of a profile open for one write, until the lease is dropped.
+/// An `admission` begins something new, and not even a bucket that is only being drained lets it in.
+#[unconfined]
+pub fn enter(app: &App, profile: &str, admission: bool) -> Result<Lease, Failure> {
+    let profile = app.storage.profile(profile)?;
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    pg.push(
+        "SELECT pg_advisory_xact_lock_shared($1)",
+        &[Parameter::Long(bucket_key(&profile.endpoint, &profile.bucket))],
+    );
+    let mut token = String::new();
+    text::push_json(&mut token, &profile.id);
+    pg.push(
+        r#"SELECT "State", "SourceServiceUrl" = $1 AND "SourceBucketName" = $2 FROM "StorageCutovers"
+        WHERE ("SourceServiceUrl" = $1 AND "SourceBucketName" = $2)
+            OR ("State" <> 'applied' AND (strpos("ProfileIdsJson", $3) > 0
+                OR ("TargetServiceUrl" = $1 AND "TargetBucketName" = $2)))
+        LIMIT 1"#,
+        &[Parameter::Text(&profile.endpoint), Parameter::Text(&profile.bucket), Parameter::Text(&token)],
+    );
+    let answers = pg.finish()?;
+    if let Some(barrier) = answers.last()
+        && let Some(mut row) = barrier.first()
+        && (admission || row.text().as_str() != "draining" || !row.bool())
+    {
+        return failure::refuse(failure::STORAGE_MIGRATION_PAUSED);
+    }
+    Ok(lease)
+}
+
+/// Those of the profiles that have different buckets, in the order in which the buckets are locked.
+fn distinct_buckets<'a>(app: &'a App, profiles: &[String]) -> Result<Vec<&'a Profile>, Failure> {
+    let mut buckets = BTreeMap::new();
+    for id in profiles {
+        let profile = app.storage.profile(id)?;
+        buckets.entry(format!("{}\n{}", profile.endpoint, profile.bucket)).or_insert(profile);
+    }
+    let mut found = Vec::new();
+    for profile in buckets.values() {
+        found.push(*profile);
+    }
+    Ok(found)
+}
+
+/// The profiles that an upload is going to write to: its own, and that of the previews.
+pub fn upload_profiles(
+    app: &App,
+    kind: i32,
+    primary: &str,
+    name: &str,
+    content_type: &str,
+) -> Result<Vec<String>, Failure> {
+    let mut profiles = vec![primary.to_string()];
+    if kind == kinds::CLOUD_FILE {
+        let is_unknown =
+            text::is_blank(content_type) || text::equals_ignoring_case(content_type, kinds::OCTET_STREAM);
+        let mime = text::to_lower(if is_unknown { kinds::content_type(name) } else { content_type });
+        if mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/") {
+            profiles.push(app.storage.write_profile(kinds::CLOUD_FILE, kinds::media_kind(name), true)?);
+        }
+    }
+    Ok(profiles)
+}
+
+/// Holds all buckets of the profiles.
+#[unconfined]
+pub fn enter_all(app: &App, profiles: &[String], admission: bool) -> Result<Vec<Lease>, Failure> {
+    let mut leases = Vec::new();
+    for profile in distinct_buckets(app, profiles)? {
+        leases.push(enter(app, &profile.id, admission)?);
+    }
+    Ok(leases)
+}
+
+/// Work that writes to buckets over a longer time, which a move has to wait for.
+pub struct Activity {
+    app: Arc<App>,
+    id: String,
+    /// Its lock tells that the work is still alive.
+    lock: Lease,
+}
+
+impl Drop for Activity {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Ok(mut lease) = self.app.open() {
+            let id = [Parameter::Text(&self.id)];
+            let _ = lease.pg().execute(r#"DELETE FROM "StorageWriteActivities" WHERE "Id" = $1"#, &id);
+        }
+        self.lock.pg().rollback();
+    }
+}
+
+#[unconfined]
+pub fn track(app: &Arc<App>, profiles: &[String], file: Option<Id>, admission: bool) -> Result<Activity, Failure> {
+    let _leases = enter_all(app, profiles, admission)?;
+    let id = id::show(id::new());
+    let mut lock = app.open()?;
+    lock.pg().begin();
+    lock.pg().query("SELECT pg_advisory_xact_lock($1)", &[Parameter::Long(activity_key(&id))])?;
+    let mut unique: Vec<String> = Vec::new();
+    for profile in profiles {
+        if !unique.contains(profile) {
+            unique.push(profile.clone());
+        }
+    }
+    let shown = json::show_texts(&unique);
+    app.open()?.pg().execute(
+        r#"INSERT INTO "StorageWriteActivities" ("Id", "ProfileIdsJson", "FileId") VALUES ($1, $2, $3)"#,
+        &[Parameter::Text(&id), Parameter::Text(&shown), Parameter::OptionalId(file)],
+    )?;
+    Ok(Activity { app: app.clone(), id, lock })
+}
+
+/// Forgets the activities whose processes are gone, as nobody holds their locks. Works in a transaction.
+#[unconfined]
+fn prune(pg: &mut Connection) -> Result<(), Failure> {
+    let rows = pg.query(r#"SELECT "Id" FROM "StorageWriteActivities""#, &[])?;
+    for index in 0..rows.len() {
+        let id = rows.row(index).text();
+        let key = [Parameter::Long(activity_key(&id))];
+        if pg.query("SELECT pg_try_advisory_xact_lock($1)", &key)?.scalar_bool() {
+            pg.execute(r#"DELETE FROM "StorageWriteActivities" WHERE "Id" = $1"#, &[Parameter::Text(&id)])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether somebody still uploads the file.
+#[unconfined]
+pub fn is_being_uploaded(app: &App, file: Id) -> Result<bool, Failure> {
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    prune(pg)?;
+    let found = pg
+        .query(r#"SELECT EXISTS (SELECT 1 FROM "StorageWriteActivities" WHERE "FileId" = $1)"#, &[Parameter::Id(file)])?
+        .scalar_bool();
+    pg.commit()?;
+    Ok(found)
+}
+
+#[derive(Drop)]
+struct Cutover {
+    id: String,
+    state: String,
+    source_url: String,
+    source_bucket: String,
+    profiles: Vec<String>,
+    target_url: String,
+    target_bucket: String,
+    target_hash: String,
+    target_region: String,
+    has_path_style: bool,
+    is_r2: bool,
+}
+
+impl Cutover {
+    fn read(row: &mut Row<'_>) -> Cutover {
+        Cutover {
+            id: row.text(),
+            state: row.text(),
+            source_url: row.text(),
+            source_bucket: row.text(),
+            profiles: json::read_texts(&row.text()),
+            target_url: row.text(),
+            target_bucket: row.text(),
+            target_hash: row.text(),
+            target_region: row.text(),
+            has_path_style: row.bool(),
+            is_r2: row.bool(),
+        }
+    }
+
+    fn concerns(&self, profiles: &[String]) -> bool {
+        profiles.iter().any(|profile| self.profiles.contains(profile))
+    }
+}
+
+/// How many uploads still write to the bucket.
+#[unconfined]
+fn active_uploads(app: &App, pg: &mut Connection, cutover: &Cutover) -> Result<usize, Failure> {
+    let sessions = pg.query(
+        r#"SELECT "FileId", "FileType", "StorageProfileId", "FileName", "ContentType" FROM "UploadSessions"
+        WHERE "Status" IN (1, 2) OR "CleanupPending""#,
+        &[],
+    )?;
+    let mut active = Vec::new();
+    for index in 0..sessions.len() {
+        let mut row = sessions.row(index);
+        let file = row.id();
+        let kind = row.int();
+        let (profile, name, content_type) = (row.text(), row.text(), row.text());
+        if cutover.concerns(&upload_profiles(app, kind, &profile, &name, &content_type)?) {
+            active.push(file);
+        }
+    }
+    let profiles: Vec<&str> = cutover.profiles.iter().map(|profile| profile.as_str()).collect();
+    let variants = pg
+        .query(
+            r#"SELECT DISTINCT "PendingVariantFileId" FROM "VideoTranscodeStates"
+            WHERE "PendingVariantFileId" IS NOT NULL AND ("PendingProfileId" IS NULL OR "PendingProfileId" = ANY ($1))"#,
+            &[Parameter::Texts(&profiles)],
+        )?
+        .all_ids();
+    let mut uploads = active.len().saturating_add(variants.len());
+    let activities = pg.query(r#"SELECT "FileId", "ProfileIdsJson" FROM "StorageWriteActivities""#, &[])?;
+    for index in 0..activities.len() {
+        let mut row = activities.row(index);
+        let file = row.optional_id();
+        let is_known = file.is_some_and(|file| active.contains(&file) || variants.contains(&file));
+        if !is_known && cutover.concerns(&json::read_texts(&row.text())) {
+            uploads = uploads.saturating_add(1);
+        }
+    }
+    Ok(uploads)
+}
+
+/// `StorageCutoverStatus`.
+fn show(cutover: &Cutover, state: &str, uploads: usize) -> Message {
+    let mut message = Message::new();
+    message.text(1, &cutover.id);
+    message.text(2, state);
+    message.int(3, i32::try_from(uploads).unwrap_or(i32::MAX));
+    message.text(4, &cutover.source_url);
+    message.text(5, &cutover.source_bucket);
+    for profile in &cutover.profiles {
+        message.element(6, profile);
+    }
+    message.text(7, &cutover.target_url);
+    message.text(8, &cutover.target_bucket);
+    message.text(9, &cutover.target_region);
+    message.bool(10, cutover.has_path_style);
+    message.bool(11, cutover.is_r2);
+    message
+}
+
+#[unconfined]
+fn status(app: &App, pg: &mut Connection, cutover: &Cutover, state: &str) -> Reply {
+    let uploads = active_uploads(app, pg, cutover)?;
+    Ok(show(cutover, state, uploads))
+}
+
+fn endpoint(url: &str, is_r2: bool) -> Result<String, Failure> {
+    uri::normalize_endpoint(url, is_r2).map_err(|message| Failure::Other(message.to_string()))
+}
+
+#[unconfined]
+fn find(pg: &mut Connection, id: &str) -> Result<Option<Cutover>, Failure> {
+    let sql = format!(r#"SELECT {CUTOVER} FROM "StorageCutovers" WHERE "MigrationId" = $1"#);
+    let rows = pg.query(&sql, &[Parameter::Text(id)])?;
+    Ok(rows.first().map(|mut row| Cutover::read(&mut row)))
+}
+
+/// Starts a transaction in which nobody writes to the bucket.
+#[unconfined]
+fn close(pg: &mut Connection, endpoint: &str, bucket: &str) -> Result<(), Failure> {
+    pg.begin();
+    pg.query("SELECT pg_advisory_xact_lock($1)", &[Parameter::Long(bucket_key(endpoint, bucket))])?;
+    Ok(())
+}
+
+/// A cutover that has to exist, read anew after its bucket was closed.
+#[unconfined]
+fn close_existing(pg: &mut Connection, id: &str) -> Result<Cutover, Failure> {
+    let Some(cutover) = find(pg, id)? else { return failure::status(NOT_FOUND, "Переключение не найдено.") };
+    close(pg, &cutover.source_url, &cutover.source_bucket)?;
+    match find(pg, id)? {
+        Some(cutover) => Ok(cutover),
+        None => failure::other("Sequence contains no elements."),
+    }
+}
+
+#[unconfined]
+fn set_state(pg: &mut Connection, id: &str, state: &str) -> Result<(), Failure> {
+    pg.execute(
+        r#"UPDATE "StorageCutovers" SET "State" = $2 WHERE "MigrationId" = $1"#,
+        &[Parameter::Text(id), Parameter::Text(state)],
+    )?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn begin(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let app = call.app;
+    let migration = request.text(1);
+    let mut profiles: Vec<String> = Vec::new();
+    for profile in request.texts(4) {
+        profiles.push(profile.to_string());
+    }
+    let hash = request.text(10);
+    let is_hash = hash.len() == 64 && hash.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit());
+    if id::parse(migration).is_none() || profiles.is_empty() || !is_hash {
+        return failure::status(INVALID_ARGUMENT, "Некорректная миграция.");
+    }
+    let mut is_r2 = false;
+    for known in app.storage.profiles() {
+        if profiles.contains(&known.id) {
+            is_r2 = known.is_r2;
+            break;
+        }
+    }
+    let source_url = endpoint(request.text(2), is_r2)?;
+    let source_bucket = request.text(3);
+    let mut current = Vec::new();
+    for known in app.storage.profiles() {
+        if known.endpoint == source_url && known.bucket.as_str() == source_bucket {
+            current.push(known.id.clone());
+        }
+    }
+    if !profiles.iter().all(|id| current.contains(id)) || !current.iter().all(|id| profiles.contains(id)) {
+        return failure::status(
+            FAILED_PRECONDITION,
+            "Files использует другую конфигурацию исходного бакета. Перезапустите Files до миграции.",
+        );
+    }
+    close(call.pg, &source_url, source_bucket)?;
+    if let Some(cutover) = find(call.pg, migration)? {
+        return status(app, call.pg, &cutover, &cutover.state);
+    }
+    let bucket = [Parameter::Text(&source_url), Parameter::Text(source_bucket)];
+    let is_busy = call
+        .pg
+        .query(
+            r#"SELECT EXISTS (SELECT 1 FROM "StorageCutovers"
+            WHERE "SourceServiceUrl" = $1 AND "SourceBucketName" = $2 AND "State" <> 'applied')"#,
+            &bucket,
+        )?
+        .scalar_bool();
+    if is_busy {
+        return failure::status(ALREADY_EXISTS, "Переключение этого бакета уже выполняется.");
+    }
+    call.pg.execute(
+        r#"DELETE FROM "StorageCutovers" WHERE "SourceServiceUrl" = $1 AND "SourceBucketName" = $2"#,
+        &bucket,
+    )?;
+    let cutover = Cutover {
+        id: migration.to_string(),
+        state: "draining".to_string(),
+        source_url: source_url.clone(),
+        source_bucket: source_bucket.to_string(),
+        profiles,
+        target_url: endpoint(request.text(5), request.bool(9))?,
+        target_bucket: request.text(6).to_string(),
+        target_hash: hash.to_string(),
+        target_region: request.text(7).to_string(),
+        has_path_style: request.bool(8),
+        is_r2: request.bool(9),
+    };
+    let sql = format!(
+        r#"INSERT INTO "StorageCutovers" ({CUTOVER}, "CreatedAt")
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#
+    );
+    call.pg.execute(
+        &sql,
+        &[
+            Parameter::Text(&cutover.id),
+            Parameter::Text(&cutover.state),
+            Parameter::Text(&cutover.source_url),
+            Parameter::Text(&cutover.source_bucket),
+            Parameter::Text(&json::show_texts(&cutover.profiles)),
+            Parameter::Text(&cutover.target_url),
+            Parameter::Text(&cutover.target_bucket),
+            Parameter::Text(&cutover.target_hash),
+            Parameter::Text(&cutover.target_region),
+            Parameter::Bool(cutover.has_path_style),
+            Parameter::Bool(cutover.is_r2),
+            Parameter::Time(clock::now()),
+        ],
+    )?;
+    call.pg.commit()?;
+    status(app, call.pg, &cutover, &cutover.state)
+}
+
+/// Closes the bucket for good once nobody writes to it any more.
+#[unconfined]
+pub fn freeze(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cutover = close_existing(call.pg, request.text(1))?;
+    prune(call.pg)?;
+    let uploads = active_uploads(call.app, call.pg, &cutover)?;
+    if cutover.state.as_str() != "draining" || uploads > 0 {
+        return Ok(show(&cutover, &cutover.state, uploads));
+    }
+    set_state(call.pg, &cutover.id, "frozen")?;
+    call.pg.commit()?;
+    Ok(show(&cutover, "frozen", uploads))
+}
+
+#[unconfined]
+pub fn mark_applying(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cutover = close_existing(call.pg, request.text(1))?;
+    if !matches!(cutover.state.as_str(), "frozen" | "applying") {
+        return failure::status(FAILED_PRECONDITION, "Бакет ещё не заблокирован.");
+    }
+    set_state(call.pg, &cutover.id, "applying")?;
+    call.pg.commit()?;
+    status(call.app, call.pg, &cutover, "applying")
+}
+
+#[unconfined]
+pub fn cancel(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cutover = close_existing(call.pg, request.text(1))?;
+    let shown = status(call.app, call.pg, &cutover, "cancelled")?;
+    call.pg.execute(r#"DELETE FROM "StorageCutovers" WHERE "MigrationId" = $1"#, &[Parameter::Text(&cutover.id)])?;
+    call.pg.commit()?;
+    Ok(shown)
+}
+
+#[unconfined]
+fn all(pg: &mut Connection) -> Result<Vec<Cutover>, Failure> {
+    let rows = pg.query(&format!(r#"SELECT {CUTOVER} FROM "StorageCutovers""#), &[])?;
+    let mut cutovers = Vec::new();
+    for index in 0..rows.len() {
+        cutovers.push(Cutover::read(&mut rows.row(index)));
+    }
+    Ok(cutovers)
+}
+
+#[unconfined]
+pub fn list(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.text(1);
+    let mut response = Message::new();
+    for cutover in &all(call.pg)? {
+        if id.is_empty() || cutover.id.as_str() == id {
+            response.message(1, &status(call.app, call.pg, cutover, &cutover.state)?);
+        }
+    }
+    Ok(response)
+}
+
+/// `S3Endpoint.ConnectionHash`.
+fn connection_hash(profile: &Profile) -> String {
+    let mut shown = "{".to_string();
+    for (name, value) in [
+        ("Endpoint", &profile.endpoint),
+        ("Bucket", &profile.bucket),
+        ("AccessKey", &profile.access_key),
+        ("SecretKey", &profile.secret_key),
+        ("Region", &profile.region),
+    ] {
+        text::push_json(&mut shown, name);
+        shown.push(':');
+        text::push_json(&mut shown, value);
+        shown.push(',');
+    }
+    shown.push_str(&format!("\"ForcePathStyle\":{},\"IsR2\":{}}}", profile.has_path_style, profile.is_r2));
+    crypto::to_hex(&crypto::sha256(shown.as_bytes())).to_ascii_uppercase()
+}
+
+/// At the start: a move whose new address has reached our configuration is over.
+#[unconfined]
+pub fn initialize(app: &App) -> Result<(), Failure> {
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    prune(pg)?;
+    for cutover in &all(pg)? {
+        if cutover.state.as_str() != "applying" {
+            continue;
+        }
+        let mut is_applied = true;
+        for id in &cutover.profiles {
+            let profile = app.storage.profile(id)?;
+            is_applied = is_applied
+                && profile.endpoint == cutover.target_url
+                && profile.bucket == cutover.target_bucket
+                && profile.region == cutover.target_region
+                && profile.has_path_style == cutover.has_path_style
+                && profile.is_r2 == cutover.is_r2
+                && connection_hash(profile) == cutover.target_hash;
+        }
+        if is_applied {
+            set_state(pg, &cutover.id, "applied")?;
+        }
+    }
+    pg.commit()
+}

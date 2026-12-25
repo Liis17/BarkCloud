@@ -1,0 +1,123 @@
+//! Pictures that are chosen for something: avatars, and the covers of videos.
+
+use crate::api::Reply;
+use crate::app::App;
+use crate::clock;
+use crate::exif;
+use crate::failure::{self, Failure};
+use crate::files::{self, File};
+use crate::gate;
+use crate::id::{self, Id};
+use crate::jpeg_writer;
+use crate::kinds;
+use crate::log;
+use crate::media;
+use crate::pg::Parameter;
+use crate::picture::{self, Picture};
+use crate::previews;
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+
+const MAX_SIDE: usize = 1500;
+const QUALITY: i32 = 85;
+const PREVIEW_WIDTH: usize = 64;
+const PREVIEW_QUALITY: i32 = 75;
+
+#[unconfined]
+fn read(app: &App, bytes: &[u8]) -> Result<Picture, Failure> {
+    let Some(mut picture) = media::read_picture(app, bytes) else {
+        return failure::other("Image cannot be loaded.");
+    };
+    picture.extras.exif = exif::without_thumbnail(std::mem::take(&mut picture.extras.exif));
+    Ok(picture)
+}
+
+/// Stores a part of an avatar.
+#[unconfined]
+fn store(app: &App, id: Id, name: String, user: i64, jpeg: &[u8], profile: &str) -> Result<File, Failure> {
+    let etag = {
+        let _lease = gate::enter(app, profile, false)?;
+        app.storage.put(profile, &id::show(id), jpeg, "image/jpeg")?
+    };
+    let now = clock::now();
+    Ok(File {
+        id,
+        uploaders: vec![user],
+        created_at: now,
+        uploaded_at: Some(now),
+        etag: Some(etag),
+        kind: kinds::USER_AVATAR,
+        name: Some(name),
+        size: i64::try_from(jpeg.len()).unwrap_or(0),
+        width: None,
+        height: None,
+        media: kinds::OTHER,
+        device: None,
+        jpeg_view: None,
+        profile: profile.to_string(),
+    })
+}
+
+#[unconfined]
+pub fn upload_avatar(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let app = call.app;
+    let main_profile = app.storage.write_profile(kinds::USER_AVATAR, kinds::PHOTO, false)?;
+    let preview_profile = app.storage.write_profile(kinds::USER_AVATAR, kinds::PHOTO, true)?;
+    let _activity = gate::track(app, &[main_profile.clone(), preview_profile.clone()], None, true)?;
+    let user = request.long(3);
+    let mut avatar = read(app, request.bytes(1))?;
+    if avatar.width > MAX_SIDE || avatar.height > MAX_SIDE {
+        let (width, height) = picture::size_within(avatar.width, avatar.height, MAX_SIDE, MAX_SIDE);
+        avatar = avatar.resize(width, height);
+    }
+    let (width, height) = picture::size_within(avatar.width, avatar.height, PREVIEW_WIDTH, 0);
+    let small = jpeg_writer::write(&avatar.resize(width, height), PREVIEW_QUALITY);
+    let large = jpeg_writer::write(&avatar, QUALITY);
+
+    let main = id::new();
+    let name = id::show(main);
+    let file = store(app, main, format!("{name}.jpg"), user, &large, &main_profile)?;
+    let preview = store(app, id::new(), format!("preview_{name}.jpg"), user, &small, &preview_profile)?;
+    files::push_insert(call.pg, &preview);
+    files::push_insert(call.pg, &file);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    log::info("UploadAvatarServer", &format!("Аватар для пользователя {user} загружен: {name}"));
+    let mut message = Message::new();
+    message.text(1, &app.download_url(main));
+    message.text(2, &app.download_url(preview.id));
+    message.id(3, main);
+    Ok(message)
+}
+
+#[unconfined]
+pub fn set_video_thumbnail(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let app = call.app;
+    let (video, source) = (request.id(1)?, request.id(2)?);
+    let (Some(video), Some(source)) = (files::get(call.pg, video)?, files::get(call.pg, source)?) else {
+        // Here the original throws the exception of `System.IO`.
+        return failure::other("Unable to find the specified file.");
+    };
+    if !video.is_of(call.user) || !source.is_of(call.user) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    if !video.is_ready() || !source.is_ready() {
+        return failure::refuse(failure::FILE_NOT_READY);
+    }
+    if video.media != kinds::VIDEO || source.media != kinds::PHOTO {
+        return failure::refuse(failure::INVALID_THUMBNAIL_SOURCE);
+    }
+    let profile = app.storage.write_profile(video.kind, video.media, true)?;
+    let source_profile = app.storage.read_profile(Some(&source.profile), source.kind, source.media)?;
+    let content = app.storage.get_all(&source_profile, &id::show(source.id))?;
+    let shots = media::frame(read(app, &content)?);
+
+    call.pg.begin();
+    let old = [Parameter::Id(video.id)];
+    let previews =
+        call.pg.query(r#"SELECT "PreviewFileId" FROM "FilePreviews" WHERE "OriginalFileId" = $1"#, &old)?.all_ids();
+    files::release(call.pg, &previews, &[video.id], call.user)?;
+    call.pg.execute(r#"DELETE FROM "FilePreviews" WHERE "OriginalFileId" = $1"#, &old)?;
+    call.pg.commit()?;
+    previews::keep_all(app, &video, &shots, &profile)?;
+    Ok(Message::new())
+}

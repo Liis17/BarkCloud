@@ -1,0 +1,345 @@
+//! Reading PNG pictures.
+
+use crate::bytes::Reader;
+use crate::inflate;
+use crate::picture::{self, Builder, Extras, Picture};
+use crate::zip::Crc;
+
+const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Color profiles and texts that are larger are left out.
+const MAX_EXTRA: usize = 4 * 1024 * 1024;
+
+/// Where the passes of an interlaced picture start, and how far their pixels are apart.
+const PASSES: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+#[derive(Drop)]
+struct Header {
+    width: usize,
+    height: usize,
+    depth: usize,
+    kind: u8,
+    channels: usize,
+    is_interlaced: bool,
+    palette: Vec<[u8; 3]>,
+    /// How opaque the colors of the palette are, or the one color that is transparent.
+    transparency: Vec<u8>,
+}
+
+fn read_header(chunk: &[u8]) -> Option<Header> {
+    let mut reader = Reader::new(chunk);
+    let (width, height) = (reader.u32()? as usize, reader.u32()? as usize);
+    let (depth, kind) = (usize::from(reader.byte()?), reader.byte()?);
+    let (packing, filter, interlacing) = (reader.byte()?, reader.byte()?, reader.byte()?);
+    let is_known = match kind {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
+    let is_sized = width > 0 && height > 0 && width.checked_mul(height)? <= picture::MAX_PIXELS;
+    if !is_known || !is_sized || packing != 0 || filter != 0 || interlacing > 1 {
+        return None;
+    }
+    let channels = match kind {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    };
+    let is_interlaced = interlacing == 1;
+    Some(Header { width, height, depth, kind, channels, is_interlaced, palette: Vec::new(), transparency: Vec::new() })
+}
+
+impl Header {
+    /// The bytes of a row of so many pixels.
+    fn row_size(&self, width: usize) -> usize {
+        (width * self.channels * self.depth).div_ceil(8)
+    }
+}
+
+/// Undoes the filter of a row. `step` is the size of a pixel.
+fn restore(filter: u8, row: &mut [u8], above: &[u8], step: usize) -> Option<()> {
+    match filter {
+        0 => {}
+        1 => {
+            let (start, _) = row.split_at_mut_checked(step.min(row.len()))?;
+            let mut last = [0u8; 8];
+            for (place, byte) in last.iter_mut().zip(start.iter()) {
+                *place = *byte;
+            }
+            for pixel in row.chunks_mut(step).skip(1) {
+                for (byte, last) in pixel.iter_mut().zip(last.iter_mut()) {
+                    *byte = byte.wrapping_add(*last);
+                    *last = *byte;
+                }
+            }
+        }
+        2 => {
+            for (byte, above) in row.iter_mut().zip(above.iter()) {
+                *byte = byte.wrapping_add(*above);
+            }
+        }
+        3 => {
+            let mut last = [0u8; 8];
+            for (pixel, above) in row.chunks_mut(step).zip(above.chunks(step)) {
+                for ((byte, last), above) in pixel.iter_mut().zip(last.iter_mut()).zip(above.iter()) {
+                    *byte = byte.wrapping_add(((u16::from(*last) + u16::from(*above)) / 2) as u8);
+                    *last = *byte;
+                }
+            }
+        }
+        4 => {
+            let (mut last, mut corner) = ([0u8; 8], [0u8; 8]);
+            for (pixel, above) in row.chunks_mut(step).zip(above.chunks(step)) {
+                for ((byte, above), (last, corner)) in
+                    pixel.iter_mut().zip(above.iter()).zip(last.iter_mut().zip(corner.iter_mut()))
+                {
+                    let (a, b, c) = (i32::from(*last), i32::from(*above), i32::from(*corner));
+                    let (to_a, to_b, to_c) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs());
+                    let guess = if to_a <= to_b && to_a <= to_c {
+                        a
+                    } else if to_b <= to_c {
+                        b
+                    } else {
+                        c
+                    };
+                    *byte = byte.wrapping_add(guess as u8);
+                    *corner = *above;
+                    *last = *byte;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A part of a color over white.
+#[inline]
+fn over_white(value: u8, opacity: u8) -> u8 {
+    let (value, opacity) = (u32::from(value), u32::from(opacity));
+    ((value * opacity + 255 * (255 - opacity) + 127) / 255) as u8
+}
+
+/// Shows a row of pixels on a white ground.
+fn show_row(header: &Header, row: &[u8], pixels: &mut [[u8; 3]]) {
+    let transparent = header.transparency.as_slice();
+    if header.depth < 8 {
+        let mask = (1u8 << header.depth) - 1;
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let bit = index * header.depth;
+            let byte = row.get(bit / 8).copied().unwrap_or(0);
+            let value = byte >> (8 - header.depth - bit % 8) & mask;
+            *pixel = if header.kind == 3 {
+                of_palette(header, value)
+            } else if transparent.get(1) == Some(&value) {
+                [255; 3]
+            } else {
+                [value * (255 / mask); 3]
+            };
+        }
+        return;
+    }
+    // Of two bytes, the first one is enough.
+    let wide = header.depth / 8;
+    let step = header.channels * wide;
+    let is_key = |pixel: &[u8]| {
+        if transparent.is_empty() {
+            return false;
+        }
+        if wide == 2 {
+            return pixel == transparent;
+        }
+        pixel.iter().zip(transparent.iter().skip(1).step_by(2)).all(|(byte, key)| *byte == *key)
+    };
+    match header.kind {
+        3 => {
+            for (pixel, byte) in pixels.iter_mut().zip(row.iter()) {
+                *pixel = of_palette(header, *byte);
+            }
+        }
+        2 if wide == 1 && transparent.is_empty() => {
+            for (pixel, bytes) in pixels.iter_mut().zip(row.as_chunks::<3>().0.iter()) {
+                *pixel = *bytes;
+            }
+        }
+        6 if wide == 1 => {
+            for (pixel, [red, green, blue, opacity]) in pixels.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
+                *pixel = if *opacity == 255 {
+                    [*red, *green, *blue]
+                } else {
+                    [*red, *green, *blue].map(|value: u8| over_white(value, *opacity))
+                };
+            }
+        }
+        kind => {
+            for (pixel, bytes) in pixels.iter_mut().zip(row.chunks_exact(step)) {
+                let part = |index: usize| {
+                    let (high, low) = (bytes.get(index * wide).copied(), bytes.get(index * wide + 1).copied());
+                    let high = high.unwrap_or(0);
+                    if wide == 1 {
+                        return high;
+                    }
+                    ((u32::from(high) * 256 + u32::from(low.unwrap_or(0))) * 255 + 32767).wrapping_div(65535) as u8
+                };
+                let is_gray = kind == 0 || kind == 4;
+                let color = if is_gray { [part(0); 3] } else { [part(0), part(1), part(2)] };
+                let opacity = match kind {
+                    4 => part(1),
+                    6 => part(3),
+                    _ if is_key(bytes) => 0,
+                    _ => 255,
+                };
+                *pixel = color.map(|value: u8| over_white(value, opacity));
+            }
+        }
+    }
+}
+
+#[inline]
+fn of_palette(header: &Header, index: u8) -> [u8; 3] {
+    let index = usize::from(index);
+    let color = header.palette.get(index).copied().unwrap_or([0; 3]);
+    match header.transparency.get(index) {
+        Some(opacity) if *opacity < 255 => color.map(|value: u8| over_white(value, *opacity)),
+        _ => color,
+    }
+}
+
+/// Undoes the compression of a profile or a text, which is behind a name.
+fn unpack(chunk: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = Reader::new(chunk);
+    reader.text()?;
+    if reader.byte()? != 0 {
+        return None;
+    }
+    inflate::inflate(reader.rest().get(2..)?, MAX_EXTRA)
+}
+
+/// XMP is in a text with a certain name.
+fn read_xmp(chunk: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = Reader::new(chunk);
+    if reader.text()? != b"XML:com.adobe.xmp" {
+        return None;
+    }
+    let (is_packed, method) = (reader.byte()? == 1, reader.byte()?);
+    reader.text()?;
+    reader.text()?;
+    if is_packed && method == 0 {
+        return inflate::inflate(reader.rest().get(2..)?, MAX_EXTRA);
+    }
+    Some(reader.rest().to_vec())
+}
+
+fn show_whole(header: &Header, mut data: Vec<u8>) -> Option<Picture> {
+    let mut builder = Builder::new(header.width, header.height);
+    let step = (header.channels * header.depth).div_ceil(8);
+    let mut pixels = vec![[0u8; 3]; header.width];
+    if !header.is_interlaced {
+        let size = header.row_size(header.width);
+        let first = vec![0u8; size];
+        let mut rest = data.as_mut_slice();
+        let mut above: &[u8] = &first;
+        for y in 0..header.height {
+            let (now, later) = rest.split_at_mut_checked(size + 1)?;
+            rest = later;
+            let (filter, row) = now.split_first_mut()?;
+            restore(*filter, row, above, step)?;
+            show_row(header, row, &mut pixels);
+            builder.put(y, &pixels);
+            above = row;
+        }
+        return Some(builder.finish());
+    }
+    let mut all = vec![[0u8; 3]; header.width * header.height];
+    let mut rest = data.as_mut_slice();
+    for (left, top, across, down) in PASSES {
+        let width = header.width.saturating_sub(left).div_ceil(across);
+        let height = header.height.saturating_sub(top).div_ceil(down);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let size = header.row_size(width);
+        let mut above = vec![0u8; size];
+        for y in 0..height {
+            let (now, later) = rest.split_at_mut_checked(size + 1)?;
+            rest = later;
+            let (filter, row) = now.split_first_mut()?;
+            restore(*filter, row, &above, step)?;
+            let shown = pixels.get_mut(..width)?;
+            show_row(header, row, shown);
+            let places = all.iter_mut().skip((top + y * down) * header.width + left).step_by(across);
+            for (place, pixel) in places.zip(shown.iter()) {
+                *place = *pixel;
+            }
+            above.copy_from_slice(row);
+        }
+    }
+    for (y, row) in all.chunks_exact(header.width).enumerate() {
+        builder.put(y, row);
+    }
+    Some(builder.finish())
+}
+
+/// Reads a picture, or gives nothing if it is damaged.
+pub fn read(file: &[u8]) -> Option<Picture> {
+    let mut reader = Reader::new(file.strip_prefix(SIGNATURE)?);
+    let crc = Crc::new();
+    let mut header: Option<Header> = None;
+    let mut packed = Vec::new();
+    let mut extras = Extras { exif: Vec::new(), profile: Vec::new(), xmp: Vec::new() };
+    while !reader.is_empty() {
+        let Some(length) = reader.u32() else { break };
+        let start = reader.rest();
+        let (Some(name), Some(chunk), Some(checksum)) = (reader.take(4), reader.take(length as usize), reader.u32())
+        else {
+            break;
+        };
+        // Only the chunks that matter have to be whole.
+        let is_whole = crc.update(0, start.get(..length as usize + 4)?) == checksum;
+        if !is_whole {
+            if matches!(name, b"IHDR" | b"PLTE" | b"IDAT") {
+                return None;
+            }
+            continue;
+        }
+        match (name, &mut header) {
+            (b"IHDR", None) => header = Some(read_header(chunk)?),
+            (b"PLTE", Some(header)) => header.palette = chunk.as_chunks::<3>().0.to_vec(),
+            (b"tRNS", Some(header)) => header.transparency = chunk.to_vec(),
+            (b"IDAT", _) => packed.extend_from_slice(chunk),
+            (b"eXIf", _) => extras.exif = chunk.to_vec(),
+            (b"iCCP", _) => extras.profile = unpack(chunk).unwrap_or(Vec::new()),
+            (b"iTXt", _) => {
+                if let Some(xmp) = read_xmp(chunk) {
+                    extras.xmp = xmp;
+                }
+            }
+            (b"IEND", _) => break,
+            _ => {}
+        }
+    }
+    let header = header?;
+    if header.kind == 3 && header.palette.is_empty() {
+        return None;
+    }
+    let mut size = 0usize;
+    let passes: &[(usize, usize, usize, usize)] = if header.is_interlaced { &PASSES } else { &[(0, 0, 1, 1)] };
+    for (left, top, across, down) in passes {
+        let width = header.width.saturating_sub(*left).div_ceil(*across);
+        let height = header.height.saturating_sub(*top).div_ceil(*down);
+        if width > 0 {
+            size += (header.row_size(width) + 1) * height;
+        }
+    }
+    let (mut data, _) = inflate::inflate_some(packed.get(2..)?, size);
+    drop(packed);
+    // What is missing at the end stays black or transparent.
+    if data.is_empty() {
+        return None;
+    }
+    data.resize(size.max(data.len()), 0);
+    let picture = show_whole(&header, data)?;
+    Some(Picture { extras, ..picture })
+}

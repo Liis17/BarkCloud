@@ -1,0 +1,1144 @@
+//! `SearchApi`: one search over everything, and the names, tags and ratings that users give to files.
+
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{cut, empty};
+use crate::crypto;
+use crate::dynamic;
+use crate::failure::{self, Failure};
+use crate::files::{self, File, Looks};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::metadata::{self, Metadata};
+use crate::pg::{Connection, Parameter, Rows};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::shares::NOT_TRASHED;
+use crate::text;
+use crate::tree;
+use std::collections::HashMap;
+
+const INVALID_ARGUMENT: u8 = 3;
+const NOT_FOUND: u8 = 5;
+const ALREADY_EXISTS: u8 = 6;
+
+const MOST_TAGS: usize = 20;
+const LONGEST_TAG: usize = 50;
+
+// `SearchSection`.
+const PHOTOS: i32 = 1;
+const VIDEOS: i32 = 2;
+const FILES: i32 = 3;
+const TRACKS: i32 = 4;
+const ALBUMS: i32 = 5;
+const PLAYLISTS: i32 = 6;
+const FOLDERS: i32 = 7;
+const SHARED: i32 = 8;
+const TRASH: i32 = 9;
+
+// Text
+
+/// Whether `NormalizationForm.FormKC` leaves the text as it is, for sure.
+fn is_normal(text: &str) -> bool {
+    text.chars().all(|character| {
+        character.is_ascii() || matches!(character, '\u{400}'..='\u{482}' | '\u{48a}'..='\u{52f}')
+    })
+}
+
+/// `SearchText.CollapseWhitespace` of each of the texts. PostgreSQL knows the tables of Unicode.
+#[unconfined]
+fn collapse_all(pg: &mut Connection, texts: &[&str]) -> Result<Vec<String>, Failure> {
+    let strange: Vec<&str> = texts.iter().copied().filter(|text| !is_normal(text)).collect();
+    let mut normalized = Vec::new();
+    if !strange.is_empty() {
+        let rows = pg.query(
+            "SELECT normalize(value, NFKC) FROM unnest($1::text[]) WITH ORDINALITY AS t (value, place) ORDER BY place",
+            &[Parameter::Texts(&strange)],
+        )?;
+        for index in 0..rows.len() {
+            normalized.push(rows.row(index).text());
+        }
+    }
+    let mut others = normalized.iter();
+    let mut collapsed = Vec::new();
+    for text in texts {
+        let text = if is_normal(text) {
+            *text
+        } else {
+            match others.next() {
+                Some(other) => other.as_str(),
+                None => *text,
+            }
+        };
+        let words: Vec<&str> = text.split_whitespace().collect();
+        collapsed.push(words.join(" "));
+    }
+    Ok(collapsed)
+}
+
+#[unconfined]
+fn collapse(pg: &mut Connection, text: &str) -> Result<String, Failure> {
+    Ok(collapse_all(pg, &[text])?.pop().unwrap_or(String::new()))
+}
+
+// Cursors
+
+#[derive(Drop)]
+struct Cursor {
+    rank: i32,
+    similarity: f64,
+    /// `DateTime.Ticks`.
+    ticks: i64,
+    id: String,
+}
+
+const TICKS_IN_2000: i64 = 630_822_816_000_000_000;
+const MOST_TICKS: i64 = 3_155_378_975_999_999_999;
+
+fn to_ticks(micros: i64) -> i64 {
+    micros.saturating_mul(10).saturating_add(TICKS_IN_2000)
+}
+
+impl Cursor {
+    fn parse(text: &str) -> Result<Option<Cursor>, Failure> {
+        if text::is_blank(text) {
+            return Ok(None);
+        }
+        match Cursor::read(text) {
+            Some(cursor) => Ok(Some(cursor)),
+            None => failure::status(INVALID_ARGUMENT, "Некорректный курсор поиска"),
+        }
+    }
+
+    fn read(text: &str) -> Option<Cursor> {
+        let bytes = crypto::from_base64_url(text)?;
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let parts: Vec<&str> = raw.split('|').collect();
+        let [rank, similarity, ticks, _, id] = parts.as_slice() else { return None };
+        let ticks = text::parse_long(ticks)?;
+        if !(0..=MOST_TICKS).contains(&ticks) {
+            return None;
+        }
+        let similarity = similarity.trim().parse::<f64>().ok()?;
+        Some(Cursor { rank: text::parse_int(rank)?, similarity, ticks, id: id.to_string() })
+    }
+
+    fn time(&self) -> i64 {
+        self.ticks.saturating_sub(TICKS_IN_2000).div_euclid(10)
+    }
+
+    fn is_before(&self, hit: &Hit) -> bool {
+        if hit.rank != self.rank {
+            return hit.rank < self.rank;
+        }
+        if hit.similarity != self.similarity {
+            return hit.similarity < self.similarity;
+        }
+        let ticks = to_ticks(hit.at);
+        if ticks != self.ticks {
+            return ticks < self.ticks;
+        }
+        hit.id < self.id
+    }
+}
+
+// Kinds of what is found
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Photo = 1,
+    Video = 2,
+    File = 3,
+    Track = 4,
+    Album = 5,
+    Playlist = 6,
+    Folder = 7,
+    DynamicFolder = 8,
+    SharedFile = 9,
+    SharedFolder = 10,
+    SharedPlaylist = 11,
+    Trash = 12,
+}
+
+impl Kind {
+    fn of(number: i32) -> Option<(Kind, i32)> {
+        Some(match number {
+            1 => (Kind::Photo, PHOTOS),
+            2 => (Kind::Video, VIDEOS),
+            3 => (Kind::File, FILES),
+            4 => (Kind::Track, TRACKS),
+            5 => (Kind::Album, ALBUMS),
+            6 => (Kind::Playlist, PLAYLISTS),
+            7 => (Kind::Folder, FOLDERS),
+            8 => (Kind::DynamicFolder, FOLDERS),
+            9 => (Kind::SharedFile, SHARED),
+            10 => (Kind::SharedFolder, SHARED),
+            11 => (Kind::SharedPlaylist, SHARED),
+            12 => (Kind::Trash, TRASH),
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Photo => "Photo",
+            Kind::Video => "Video",
+            Kind::File => "File",
+            Kind::Track => "Track",
+            Kind::Album => "Album",
+            Kind::Playlist => "Playlist",
+            Kind::Folder => "Folder",
+            Kind::DynamicFolder => "DynamicFolder",
+            Kind::SharedFile => "SharedFile",
+            Kind::SharedFolder => "SharedFolder",
+            Kind::SharedPlaylist => "SharedPlaylist",
+            Kind::Trash => "Trash",
+        }
+    }
+
+    fn is_own_file(self) -> bool {
+        matches!(self, Kind::Photo | Kind::Video | Kind::File | Kind::Track | Kind::Trash)
+    }
+}
+
+#[derive(Drop)]
+struct Hit {
+    kind: Kind,
+    id: String,
+    rank: i32,
+    similarity: f64,
+    at: i64,
+    title: String,
+    subtitle: String,
+    /// What it leads to: the user's own file, or what another one shared.
+    target: Option<Id>,
+    /// The entry of the user's own file.
+    entry: Option<Id>,
+    match_field: String,
+    match_value: String,
+}
+
+// Queries
+
+/// What is looked for. The numbers of the parameters are the same in all queries.
+#[derive(Drop)]
+struct Search<'a> {
+    user: i64,
+    text: &'a str,
+    is_fuzzy: bool,
+    cursor: Option<&'a Cursor>,
+    take: i64,
+    /// The one result that is wanted, instead of a search.
+    resolved: Option<(Kind, &'a str)>,
+    tags: &'a [&'a str],
+    rating: Option<i32>,
+}
+
+/// Where results come from.
+#[derive(Drop)]
+struct Source {
+    kind: Kind,
+    /// A query for `id, hit, at, title, subtitle, target, entry`. `id` is for candidates to refer to.
+    items: String,
+    /// The queries for `id, place, field, ranked, shown`: texts by which to find items.
+    candidates: String,
+}
+
+impl Search<'_> {
+    fn has_text(&self) -> bool {
+        !self.text.is_empty()
+    }
+
+    /// How a text matches: whether it does, its rank and its similarity.
+    fn terms(&self) -> (&'static str, &'static str, &'static str) {
+        if self.is_fuzzy && text::utf16_length(self.text) >= 4 {
+            (
+                "(ranked ILIKE $3 OR word_similarity(ranked, $2) >= 0.45)",
+                "CASE WHEN lower(ranked) = $2 THEN 4 WHEN ranked ILIKE $4 THEN 3 WHEN ranked ILIKE $3 THEN 2 ELSE 1 END",
+                "CASE WHEN ranked ILIKE $3 THEN 1 ELSE word_similarity(ranked, $2) END::float8",
+            )
+        } else {
+            (
+                "ranked ILIKE $3",
+                "CASE WHEN lower(ranked) = $2 THEN 4 WHEN ranked ILIKE $4 THEN 3 ELSE 2 END",
+                "1::float8",
+            )
+        }
+    }
+
+    fn sql(&self, source: &Source) -> String {
+        let mut sql = format!("WITH item AS ({})", source.items);
+        if self.has_text() {
+            let (matches, rank, similarity) = self.terms();
+            sql.push_str(&format!(
+                r#", found AS (SELECT DISTINCT ON (id) id, {rank} AS rank, {similarity} AS similarity, field, shown
+                FROM ({}) c WHERE {matches} ORDER BY id, rank DESC, similarity DESC, place, shown COLLATE "C")
+                SELECT hit, rank, similarity, at, title, subtitle, target, entry, field, coalesce(shown, '')
+                FROM item JOIN found USING (id) WHERE true"#,
+                source.candidates
+            ));
+        } else {
+            sql.push_str(
+                " SELECT hit, 0 AS rank, 0::float8 AS similarity, at, title, subtitle, target, entry, '' AS field, '' FROM item
+                WHERE true",
+            );
+        }
+        if self.resolved.is_some() {
+            sql.push_str(if source.kind.is_own_file() || matches!(source.kind, Kind::SharedFile | Kind::SharedFolder | Kind::SharedPlaylist) {
+                " AND (hit = $10 OR target = $10)"
+            } else {
+                " AND hit = $10"
+            });
+        }
+        if let Some(cursor) = self.cursor {
+            let (rank, similarity) = if self.has_text() { ("rank", "similarity") } else { ("0", "0::float8") };
+            // The identifier of a system folder is after those of all others.
+            if id::parse(&cursor.id).is_some() {
+                sql.push_str(&format!(" AND ({rank}, {similarity}, at, hit) < ($6, $7, $8, $9)"));
+            } else {
+                sql.push_str(&format!(" AND ({rank}, {similarity}, at) <= ($6, $7, $8)"));
+            }
+        }
+        sql.push_str(" ORDER BY rank DESC, similarity DESC, at DESC, hit DESC LIMIT $5");
+        sql
+    }
+
+    fn push(&self, pg: &mut Connection, sql: &str) {
+        let escaped = self.text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+        let (pattern, prefix) = (format!("%{escaped}%"), format!("{escaped}%"));
+        let cursor = self.cursor;
+        pg.push(
+            sql,
+            &[
+                Parameter::Long(self.user),
+                Parameter::Text(self.text),
+                Parameter::Text(&pattern),
+                Parameter::Text(&prefix),
+                Parameter::Long(self.take),
+                Parameter::OptionalInt(cursor.map(|cursor| cursor.rank)),
+                Parameter::OptionalDouble(cursor.map(|cursor| cursor.similarity)),
+                Parameter::OptionalTime(cursor.map(|cursor| cursor.time())),
+                Parameter::OptionalId(cursor.and_then(|cursor| id::parse(&cursor.id))),
+                Parameter::OptionalId(self.resolved.and_then(|(_, id)| id::parse(id))),
+                Parameter::Texts(self.tags),
+                Parameter::OptionalInt(self.rating),
+            ],
+        );
+    }
+
+    fn wants(&self, kind: Kind) -> bool {
+        self.resolved.is_none_or(|(resolved, _)| resolved == kind)
+    }
+
+    /// The user's own files. In the trash they are under the names of their deleted entries.
+    fn own_files(&self, kind: Kind) -> Source {
+        let is_trash = kind == Kind::Trash;
+        let mut condition = match kind {
+            Kind::Photo => r#"f."MediaKind" = 1"#,
+            Kind::Video => r#"f."MediaKind" = 2"#,
+            Kind::Track => r#"f."MediaKind" = 4"#,
+            Kind::Trash => r#"e."IsDeleted""#,
+            _ => r#"f."MediaKind" NOT IN (1, 2, 4)"#,
+        }
+        .to_string();
+        if !is_trash {
+            condition.push_str(r#" AND e."IsDeleted" IS NOT TRUE"#);
+        }
+        if self.resolved.is_some() {
+            condition.push_str(
+                r#" AND (f."Id" = $10 OR f."Id" IN (SELECT "FileId" FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "Id" = $10))"#,
+            );
+        } else if !is_trash {
+            condition.push_str(" AND ");
+            condition.push_str(IS_NOT_HIDDEN);
+        }
+        if !self.tags.is_empty() {
+            condition.push_str(
+                r#" AND (SELECT count(DISTINCT t."NormalizedValue") FROM "FileTags" t
+                WHERE t."OwnerId" = $1 AND t."FileId" = f."Id" AND t."NormalizedValue" = ANY ($11)) = cardinality($11)"#,
+            );
+        }
+        if self.rating.is_some() {
+            condition.push_str(
+                r#" AND EXISTS (SELECT 1 FROM "FileRatings" r WHERE r."OwnerId" = $1 AND r."FileId" = f."Id" AND r."Value" = $12)"#,
+            );
+        }
+        let at = if is_trash { r#"coalesce(e."DeletedAt", e."CreatedAt")"# } else { r#"f."CreatedAt""# };
+        let items = format!(
+            r#"SELECT f."Id" AS id, coalesce(e."Id", f."Id") AS hit, {at} AS at, coalesce(e."Name", f."Filename") AS title,
+                '' AS subtitle, f."Id" AS target, e."Id" AS entry, f."MediaKind" AS media
+            FROM "UploadedFiles" f LEFT JOIN "CloudFileEntries" e ON e."OwnerId" = $1 AND e."FileId" = f."Id"
+            WHERE {} AND f."Uploaders" @> ARRAY[$1]::bigint[] AND f."Type" = 2
+                AND NOT EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."PreviewFileId" = f."Id") AND {condition}"#,
+            files::IS_READY
+        );
+        let mut candidates = r#"SELECT id, 0 AS place, 'name' AS field, title AS ranked, title AS shown FROM item
+            UNION ALL SELECT id, 1, 'alias', a."NormalizedValue", a."Value"
+                FROM item JOIN "FileSearchAliases" a ON a."OwnerId" = $1 AND a."FileId" = id
+            UNION ALL SELECT id, 2, 'tag', t."NormalizedValue", t."Value"
+                FROM item JOIN "FileTags" t ON t."OwnerId" = $1 AND t."FileId" = id"#
+            .to_string();
+        let mut add = |media: i32, fields: &[(i32, &str, &str)]| {
+            for (place, field, column) in fields {
+                candidates.push_str(&format!(
+                    r#" UNION ALL SELECT id, {place}, '{field}', m."{column}", m."{column}"
+                    FROM item JOIN "FileMetadata" m ON m."FileId" = id WHERE media = {media}"#
+                ));
+            }
+        };
+        if matches!(kind, Kind::Track | Kind::Trash) {
+            add(kinds::AUDIO, &[(3, "title", "AudioTitle"), (4, "artist", "AudioArtist"), (5, "album", "AudioAlbum")]);
+        }
+        if matches!(kind, Kind::File | Kind::Trash) {
+            add(
+                kinds::DOCUMENT,
+                &[
+                    (6, "documentTitle", "DocumentTitle"),
+                    (7, "documentAuthor", "DocumentAuthor"),
+                    (8, "documentSubject", "DocumentSubject"),
+                ],
+            );
+        }
+        Source { kind, items, candidates }
+    }
+
+    fn sources(&self, section: i32) -> Vec<Source> {
+        const NAME: &str = "SELECT id, 0 AS place, 'name' AS field, title AS ranked, title AS shown FROM item";
+        const NAME_AND_DESCRIPTION: &str = "SELECT id, 0 AS place, 'name' AS field, title AS ranked, title AS shown FROM item
+            UNION ALL SELECT id, 1, 'description', subtitle, subtitle FROM item";
+        let named = |kind: Kind, table: &str, subtitle: &str, condition: &str, candidates: &str| Source {
+            kind,
+            items: format!(
+                r#"SELECT "Id" AS id, "Id" AS hit, "UpdatedAt" AS at, "Name" AS title, {subtitle} AS subtitle,
+                NULL::uuid AS target, NULL::uuid AS entry FROM "{table}" WHERE "OwnerId" = $1{condition}"#
+            ),
+            candidates: candidates.to_string(),
+        };
+        let shared = |kind: Kind, grants: &str, target: &str, name: &str, table: &str, subtitle: &str, condition: &str| Source {
+            kind,
+            items: format!(
+                r#"SELECT g."Id" AS id, g."Id" AS hit, g."CreatedAt" AS at, f."{name}" AS title, '{subtitle}' AS subtitle,
+                f."Id" AS target, NULL::uuid AS entry FROM "{grants}" g JOIN "{table}" f ON f."Id" = g."{target}"
+                WHERE g."RecipientId" = $1{condition}"#
+            ),
+            candidates: NAME.to_string(),
+        };
+        let mut sources = match section {
+            PHOTOS => vec![self.own_files(Kind::Photo)],
+            VIDEOS => vec![self.own_files(Kind::Video)],
+            FILES => vec![self.own_files(Kind::File)],
+            TRACKS => vec![self.own_files(Kind::Track)],
+            TRASH => vec![self.own_files(Kind::Trash)],
+            ALBUMS => vec![named(Kind::Album, "Albums", r#""Description""#, "", NAME_AND_DESCRIPTION)],
+            PLAYLISTS => vec![named(Kind::Playlist, "MusicPlaylists", r#""Description""#, "", NAME_AND_DESCRIPTION)],
+            FOLDERS => {
+                let visible = if self.resolved.is_some() { "" } else { r#" AND NOT "EffectiveHideFromSearch""# };
+                vec![
+                    named(Kind::Folder, "CloudDirectories", "'Папка'", visible, NAME),
+                    named(Kind::DynamicFolder, "DynamicFolders", "'Умная папка'", "", NAME),
+                ]
+            }
+            SHARED => {
+                let is_live = format!(" AND {} AND {NOT_TRASHED}", files::IS_READY);
+                vec![
+                    shared(Kind::SharedFile, "FileGrants", "FileId", "Filename", "UploadedFiles", "Доступный файл", &is_live),
+                    shared(Kind::SharedFolder, "DirectoryGrants", "DirectoryId", "Name", "CloudDirectories", "Доступная папка", ""),
+                    shared(
+                        Kind::SharedPlaylist,
+                        "MusicPlaylistGrants",
+                        "PlaylistId",
+                        "Name",
+                        "MusicPlaylists",
+                        "Доступный плейлист",
+                        "",
+                    ),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        sources.retain(|source| self.wants(source.kind));
+        if self.resolved.is_some_and(|(_, id)| id::parse(id).is_none()) {
+            sources.clear();
+        }
+        sources
+    }
+
+    /// Queues the queries of a section. Gives the kinds of their results.
+    fn push_section(&self, pg: &mut Connection, section: i32) -> Vec<Kind> {
+        let mut kinds = Vec::new();
+        for source in self.sources(section) {
+            self.push(pg, &self.sql(&source));
+            kinds.push(source.kind);
+        }
+        if section == FOLDERS && self.has_text() && self.wants(Kind::DynamicFolder) {
+            let names: Vec<String> = dynamic::system_names().into_iter().map(|(_, name)| name).collect();
+            let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+            let (matches, rank, similarity) = self.terms();
+            // The other parameters are of the same numbers as in the rest.
+            let sql = format!("SELECT ranked, {rank}, {similarity} FROM unnest($11::text[]) AS ranked WHERE {matches}");
+            let system = Search {
+                user: self.user,
+                text: self.text,
+                is_fuzzy: self.is_fuzzy,
+                cursor: None,
+                take: self.take,
+                resolved: None,
+                tags: &names,
+                rating: None,
+            };
+            system.push(pg, &sql);
+        }
+        kinds
+    }
+
+    /// Takes the answers to what `push_section` queued.
+    fn read_section(&self, section: i32, kinds: &[Kind], answers: &mut dyn Iterator<Item = Rows>) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        for kind in kinds {
+            let Some(rows) = answers.next() else { break };
+            for index in 0..rows.len() {
+                let mut row = rows.row(index);
+                hits.push(Hit {
+                    kind: *kind,
+                    id: id::show(row.id()),
+                    rank: row.int(),
+                    similarity: row.double(),
+                    at: row.long(),
+                    title: row.optional_text().unwrap_or("Файл".to_string()),
+                    subtitle: row.text(),
+                    target: row.optional_id(),
+                    entry: row.optional_id(),
+                    match_field: row.text(),
+                    match_value: row.text(),
+                });
+            }
+        }
+        if section == FOLDERS && self.wants(Kind::DynamicFolder) {
+            let system = |key: &str, name: &str, rank: i32, similarity: f64, field: &str, value: &str| Hit {
+                kind: Kind::DynamicFolder,
+                id: key.to_string(),
+                rank,
+                similarity,
+                at: clock::from_unix(0, 0),
+                title: name.to_string(),
+                subtitle: "Системная умная папка".to_string(),
+                target: None,
+                entry: None,
+                match_field: field.to_string(),
+                match_value: value.to_string(),
+            };
+            let resolved = self.resolved.map(|(_, id)| id);
+            if self.has_text() {
+                let rows = answers.next().unwrap_or(Rows::none());
+                for index in 0..rows.len() {
+                    let mut row = rows.row(index);
+                    let name = row.text();
+                    let (rank, similarity) = (row.int(), row.double());
+                    for (key, other) in dynamic::system_names() {
+                        if other == name {
+                            let hit = system(key, &name, rank, similarity, "name", &name);
+                            if self.cursor.is_none_or(|cursor| cursor.is_before(&hit)) {
+                                hits.push(hit);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(resolved) = resolved {
+                for (key, name) in dynamic::system_names() {
+                    if key == resolved {
+                        hits.push(system(key, &name, 0, 0.0, "", ""));
+                    }
+                }
+            }
+        }
+        hits.sort_by(|one, other| {
+            let by_similarity = other.similarity.partial_cmp(&one.similarity).unwrap_or(std::cmp::Ordering::Equal);
+            other.rank.cmp(&one.rank).then(by_similarity).then(other.at.cmp(&one.at)).then(other.id.cmp(&one.id))
+        });
+        hits.truncate(usize::try_from(self.take).unwrap_or(0));
+        hits
+    }
+}
+
+/// Whether no folder of the owner `$1` hides the file `f` from the search.
+const IS_NOT_HIDDEN: &str = r#"NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
+    WHERE e."OwnerId" = $1 AND e."FileId" = f."Id" AND NOT e."IsDeleted" AND EXISTS (SELECT 1 FROM "CloudDirectories" d
+        WHERE d."OwnerId" = $1 AND d."Id" = e."DirectoryId" AND d."EffectiveHideFromSearch"))"#;
+
+// Results
+
+/// What is shown of the user's own files among the results.
+#[derive(Drop)]
+struct Enrichment {
+    files: HashMap<Id, File>,
+    metadata: HashMap<Id, Metadata>,
+    favorites: Vec<Id>,
+    looks: Looks,
+}
+
+impl Enrichment {
+    #[unconfined]
+    fn load(call: &mut Call<'_>, ids: &[Id]) -> Result<Enrichment, Failure> {
+        if ids.is_empty() {
+            let (files, metadata) = (HashMap::new(), HashMap::new());
+            return Ok(Enrichment { files, metadata, favorites: Vec::new(), looks: Looks::none() });
+        }
+        let files = files::get_ready(call.pg, ids)?;
+        let all: Vec<&File> = files.values().collect();
+        let looks = files::load_looks(call.pg, &all, files::Detail::WithPlaceholders)?;
+        let favorites = call.pg.query(
+            r#"SELECT "FileId" FROM "FavoriteFiles" WHERE "OwnerId" = $1 AND "FileId" = ANY ($2)"#,
+            &[Parameter::Long(call.user), Parameter::Ids(ids)],
+        )?;
+        let metadata = metadata::load(call.pg, ids)?;
+        Ok(Enrichment { files, metadata, favorites: favorites.all_ids(), looks })
+    }
+
+    fn subtitle(&self, hit: &Hit, media: i32) -> String {
+        let metadata = hit.target.and_then(|id| self.metadata.get(&id));
+        if media == kinds::AUDIO {
+            let mut parts = Vec::new();
+            if let Some(metadata) = metadata {
+                for part in [&metadata.audio_artist, &metadata.audio_album] {
+                    if let Some(part) = part && !text::is_blank(part) {
+                        parts.push(part.as_str());
+                    }
+                }
+            }
+            return parts.join(" · ");
+        }
+        if hit.kind == Kind::Trash {
+            return "В корзине".to_string();
+        }
+        match media {
+            kinds::DOCUMENT => match metadata.and_then(|metadata| metadata.title.as_deref()) {
+                Some(title) if !text::is_blank(title) => title.to_string(),
+                _ => "Файл".to_string(),
+            },
+            kinds::OTHER => "Файл".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// `SearchHit`.
+    fn show(&self, call: &Call<'_>, hit: &Hit) -> Message {
+        let mut message = Message::new();
+        message.int(1, hit.kind as i32);
+        message.text(2, &hit.id);
+        message.optional_id(3, hit.target);
+        message.optional_id(4, hit.entry);
+        message.text(5, &hit.title);
+        let file = if hit.kind.is_own_file() { hit.target.and_then(|id| self.files.get(&id)) } else { None };
+        if let Some(file) = file {
+            message.text(6, &self.subtitle(hit, file.media));
+            if let Some(preview) = self.looks.cover(file.id) {
+                message.text(7, &call.app.download_url(preview.file));
+            }
+            message.int(8, file.media);
+            message.bool(9, self.favorites.contains(&file.id));
+        } else {
+            message.text(6, &hit.subtitle);
+        }
+        message.text(10, &hit.match_field);
+        message.text(11, &hit.match_value);
+        message.time(12, hit.at);
+        if let Some(file) = file {
+            message.long(13, file.size);
+            if matches!(file.media, kinds::PHOTO | kinds::VIDEO) {
+                self.looks.put_placeholder(&mut message, 15, file.id);
+            }
+            if let Some(view) = file.jpeg_view {
+                message.text(16, &call.app.download_url(view));
+            }
+        }
+        message
+    }
+}
+
+/// The user's own files among the results.
+fn own_files_of(hits: &[Hit], ids: &mut Vec<Id>) {
+    for hit in hits {
+        if hit.kind.is_own_file() && let Some(id) = hit.target && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Page {
+    section: i32,
+    limit: usize,
+    cursor: Option<Cursor>,
+    hits: Vec<Hit>,
+}
+
+const USUAL_PAGES: [(i32, i32); 9] = [
+    (PHOTOS, 12),
+    (VIDEOS, 12),
+    (FILES, 20),
+    (TRACKS, 20),
+    (ALBUMS, 12),
+    (PLAYLISTS, 12),
+    (FOLDERS, 20),
+    (SHARED, 20),
+    (TRASH, 20),
+];
+
+/// Asks for the pages that `chosen` accepts, all at once.
+#[unconfined]
+fn load_pages(
+    call: &mut Call<'_>,
+    pages: &mut Vec<Page>,
+    query: &str,
+    tags: &[&str],
+    rating: Option<i32>,
+    is_retry: bool,
+) -> Result<(), Failure> {
+    let user = call.user;
+    let search = |page: &Page| -> Option<(bool, i64)> {
+        let is_fuzzy = match &page.cursor {
+            Some(_) if is_retry => return None,
+            Some(cursor) => cursor.rank < 2,
+            None => is_retry,
+        };
+        Some((is_fuzzy, i64::try_from(page.limit).unwrap_or(0).saturating_add(1)))
+    };
+    let mut kinds = Vec::new();
+    for page in pages.iter() {
+        let Some((is_fuzzy, take)) = search(page) else { continue };
+        let cursor = page.cursor.as_ref();
+        let search = Search { user, text: query, is_fuzzy, cursor, take, resolved: None, tags, rating };
+        kinds.push(search.push_section(call.pg, page.section));
+    }
+    let mut answers = call.pg.finish()?.into_iter();
+    let mut all_kinds = kinds.iter();
+    for page in pages.iter_mut() {
+        let Some((is_fuzzy, take)) = search(page) else { continue };
+        let Some(kinds) = all_kinds.next() else { break };
+        let hits = {
+            let cursor = page.cursor.as_ref();
+            let search = Search { user, text: query, is_fuzzy, cursor, take, resolved: None, tags, rating };
+            search.read_section(page.section, kinds, &mut answers)
+        };
+        page.hits = hits;
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn search(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let query = text::to_lower(&collapse(call.pg, request.text(1))?);
+    let length = text::utf16_length(&query);
+    if length > 200 {
+        return failure::status(INVALID_ARGUMENT, "Поисковый запрос не длиннее 200 символов");
+    }
+    let rating = request.optional_int(4);
+    if rating.is_some_and(|rating| !(1..=5).contains(&rating)) {
+        return failure::status(INVALID_ARGUMENT, "Фильтр оценки должен быть от 1 до 5");
+    }
+    let mut tag_ids = Vec::new();
+    for raw in request.texts(3) {
+        let Some(id) = id::parse(raw) else { return failure::status(INVALID_ARGUMENT, "Некорректный id тега") };
+        tag_ids.push(id);
+    }
+    let tag_ids = files::distinct(&tag_ids);
+    if tag_ids.len() > MOST_TAGS {
+        return failure::status(INVALID_ARGUMENT, "Можно выбрать не больше 20 тегов");
+    }
+    let is_filtered = !tag_ids.is_empty() || rating.is_some();
+    let mut tags = Vec::new();
+    if !tag_ids.is_empty() {
+        let rows = call.pg.query(
+            r#"SELECT "NormalizedName" FROM "UserTags" WHERE "OwnerId" = $1 AND "Id" = ANY ($2)"#,
+            &[Parameter::Long(call.user), Parameter::Ids(&tag_ids)],
+        )?;
+        for index in 0..rows.len() {
+            tags.push(rows.row(index).text());
+        }
+    }
+
+    let mut wanted: Vec<(i32, i32, String)> = Vec::new();
+    let requested = request.all(2);
+    if requested.is_empty() {
+        for (section, limit) in USUAL_PAGES {
+            wanted.push((section, limit, String::new()));
+        }
+    }
+    for page in requested {
+        let Some(page) = Arguments::read(page) else { return failure::other("Failed to deserialize a message.") };
+        if page.int(1) != 0 {
+            wanted.push((page.int(1), page.int(2), page.text(3).to_string()));
+        }
+    }
+    if is_filtered {
+        wanted.retain(|page| (PHOTOS..=TRACKS).contains(&page.0));
+    }
+
+    let mut response = Message::new();
+    if tags.len() != tag_ids.len() || length < 2 && (!is_filtered || length > 0) {
+        for (section, _, _) in &wanted {
+            let mut shown = Message::new();
+            shown.int(1, *section);
+            response.message(1, &shown);
+        }
+        response.bool(2, is_filtered);
+        return Ok(response);
+    }
+    let mut pages = Vec::new();
+    for (section, limit, cursor) in &wanted {
+        let limit = if *limit <= 0 { 20 } else { usize::try_from(*limit).unwrap_or(0).min(50) };
+        pages.push(Page { section: *section, limit, cursor: Cursor::parse(cursor)?, hits: Vec::new() });
+    }
+    let tags: Vec<&str> = tags.iter().map(|tag| tag.as_str()).collect();
+    load_pages(call, &mut pages, &query, &tags, rating, false)?;
+    // What is only similar is shown if nothing matches exactly.
+    let has_first = pages.iter().any(|page| page.cursor.is_none());
+    if has_first && !pages.iter().any(|page| page.cursor.is_none() && !page.hits.is_empty()) {
+        load_pages(call, &mut pages, &query, &tags, rating, true)?;
+    }
+
+    let mut ids = Vec::new();
+    let mut have_more = Vec::new();
+    for page in pages.iter_mut() {
+        let limit = page.limit;
+        have_more.push(cut(&mut page.hits, limit));
+        own_files_of(&page.hits, &mut ids);
+    }
+    let enrichment = Enrichment::load(call, &ids)?;
+    for (page, has_more) in pages.iter().zip(have_more) {
+        let mut shown = Message::new();
+        shown.int(1, page.section);
+        for hit in &page.hits {
+            shown.message(2, &enrichment.show(call, hit));
+        }
+        if has_more && let Some(last) = page.hits.last() {
+            let (rank, similarity, ticks) = (last.rank, last.similarity, to_ticks(last.at));
+            let cursor = format!("{rank}|{similarity}|{ticks}|{}|{}", last.kind.name(), last.id);
+            shown.text(3, &crypto::to_base64_url(cursor.as_bytes()));
+        }
+        shown.bool(4, has_more);
+        response.message(1, &shown);
+    }
+    response.bool(2, is_filtered);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn resolve_hit(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.text(2);
+    if text::is_blank(id) {
+        return failure::status(INVALID_ARGUMENT, "Не указан идентификатор результата");
+    }
+    let Some((kind, section)) = Kind::of(request.int(1)) else {
+        return failure::status(INVALID_ARGUMENT, "Неизвестный тип результата");
+    };
+    let search = Search {
+        user: call.user,
+        text: "",
+        is_fuzzy: false,
+        cursor: None,
+        take: 2,
+        resolved: Some((kind, id)),
+        tags: &[],
+        rating: None,
+    };
+    let kinds = search.push_section(call.pg, section);
+    let mut answers = call.pg.finish()?.into_iter();
+    let hits = search.read_section(section, &kinds, &mut answers);
+    let Some(hit) = hits.first() else { return failure::status(NOT_FOUND, "Результат больше недоступен") };
+    let mut ids = Vec::new();
+    own_files_of(&hits, &mut ids);
+    let enrichment = Enrichment::load(call, &ids)?;
+    Ok(enrichment.show(call, hit))
+}
+
+// Names, tags and ratings of files
+
+fn file_id(request: &Arguments<'_>) -> Result<Id, Failure> {
+    match id::parse(request.text(1)) {
+        Some(id) => Ok(id),
+        None => failure::status(INVALID_ARGUMENT, "Некорректный id файла"),
+    }
+}
+
+#[unconfined]
+fn require_own(call: &mut Call<'_>, file: Id) -> Result<(), Failure> {
+    let sql = format!(
+        r#"SELECT EXISTS (SELECT 1 FROM "UploadedFiles" f WHERE f."Id" = $2 AND {} AND f."Uploaders" @> ARRAY[$1]::bigint[])"#,
+        files::IS_READY
+    );
+    if call.pg.query(&sql, &[Parameter::Long(call.user), Parameter::Id(file)])?.scalar_bool() {
+        Ok(())
+    } else {
+        failure::status(NOT_FOUND, "Файл не найден")
+    }
+}
+
+fn show_file_search(alias: &str, tags: &Rows, rating: i32) -> Message {
+    let mut message = Message::new();
+    message.text(1, alias);
+    for index in 0..tags.len() {
+        message.element(2, &tags.row(index).text());
+    }
+    message.int(3, rating);
+    message
+}
+
+#[unconfined]
+pub fn get_file_search_metadata(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let file = file_id(request)?;
+    require_own(call, file)?;
+    let key = [Parameter::Long(call.user), Parameter::Id(file)];
+    call.pg.push(r#"SELECT "Value" FROM "FileSearchAliases" WHERE "OwnerId" = $1 AND "FileId" = $2"#, &key);
+    call.pg.push(r#"SELECT "Value" FROM "FileTags" WHERE "OwnerId" = $1 AND "FileId" = $2 ORDER BY "Value""#, &key);
+    call.pg.push(r#"SELECT "Value" FROM "FileRatings" WHERE "OwnerId" = $1 AND "FileId" = $2"#, &key);
+    let answers = call.pg.finish()?;
+    let [alias, tags, rating] = answers.as_slice() else { return failure::other("Unexpected answer.") };
+    let alias = match alias.first() {
+        Some(mut row) => row.text(),
+        None => String::new(),
+    };
+    Ok(show_file_search(&alias, tags, rating.scalar_int()))
+}
+
+fn push_tags_lock(pg: &mut Connection, user: i64) {
+    let key = format!("barkcloud.user-tags:{user}");
+    pg.push("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[Parameter::Text(&key)]);
+}
+
+#[unconfined]
+pub fn replace_file_search_metadata(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let file = file_id(request)?;
+    let mut raw = vec![request.text(2)];
+    raw.extend(request.texts(3));
+    let mut values = collapse_all(call.pg, &raw)?.into_iter();
+    let alias = values.next().unwrap_or(String::new());
+    if text::utf16_length(&alias) > 120 {
+        return failure::status(INVALID_ARGUMENT, "Алиас не длиннее 120 символов");
+    }
+    let rating = request.optional_int(4);
+    if rating.is_some_and(|rating| !(0..=5).contains(&rating)) {
+        return failure::status(INVALID_ARGUMENT, "Оценка должна быть от 0 до 5");
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        if text::utf16_length(&value) > LONGEST_TAG {
+            return failure::status(INVALID_ARGUMENT, "Тег не длиннее 50 символов");
+        }
+        let key = text::to_lower(&value);
+        if !keys.contains(&key) {
+            keys.push(key);
+            names.push(value);
+        }
+    }
+    if keys.len() > MOST_TAGS {
+        return failure::status(INVALID_ARGUMENT, "Можно указать не больше 20 тегов");
+    }
+    let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+    let keys: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
+
+    let user = call.user;
+    // The last entry is deleted under the same lock, so that nothing is saved after that.
+    tree::lock(call.pg, user)?;
+    require_own(call, file)?;
+    let now = clock::now();
+    let owner = Parameter::Long(user);
+    push_tags_lock(call.pg, user);
+    if alias.is_empty() {
+        call.pg.push(r#"DELETE FROM "FileSearchAliases" WHERE "OwnerId" = $1 AND "FileId" = $2"#, &[owner, Parameter::Id(file)]);
+    } else {
+        call.pg.push(
+            r#"INSERT INTO "FileSearchAliases" ("OwnerId", "FileId", "Value", "NormalizedValue", "UpdatedAt")
+            VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("OwnerId", "FileId") DO UPDATE
+            SET "Value" = EXCLUDED."Value", "NormalizedValue" = EXCLUDED."NormalizedValue", "UpdatedAt" = EXCLUDED."UpdatedAt""#,
+            &[owner, Parameter::Id(file), Parameter::Text(&alias), Parameter::Text(&text::to_lower(&alias)), Parameter::Time(now)],
+        );
+    }
+    // New names go to the user's catalog of tags. The catalog decides how the known ones are written.
+    let ids: Vec<Id> = keys.iter().map(|_| id::new()).collect();
+    call.pg.push(
+        r##"INSERT INTO "UserTags" ("Id", "OwnerId", "Name", "NormalizedName", "Color")
+        SELECT id, $1, name, key, '#6750A4' FROM unnest($2::uuid[], $3::text[], $4::text[]) AS t (id, name, key)
+        ON CONFLICT ("OwnerId", "NormalizedName") DO NOTHING"##,
+        &[owner, Parameter::Ids(&ids), Parameter::Texts(&names), Parameter::Texts(&keys)],
+    );
+    call.pg.push(r#"DELETE FROM "FileTags" WHERE "OwnerId" = $1 AND "FileId" = $2"#, &[owner, Parameter::Id(file)]);
+    call.pg.push(
+        r#"INSERT INTO "FileTags" ("OwnerId", "FileId", "Value", "NormalizedValue", "CreatedAt")
+        SELECT $1, $2, "Name", "NormalizedName", $4 FROM "UserTags" WHERE "OwnerId" = $1 AND "NormalizedName" = ANY ($3)"#,
+        &[owner, Parameter::Id(file), Parameter::Texts(&keys), Parameter::Time(now)],
+    );
+    match rating {
+        Some(0) => {
+            call.pg.push(r#"DELETE FROM "FileRatings" WHERE "OwnerId" = $1 AND "FileId" = $2"#, &[owner, Parameter::Id(file)]);
+        }
+        Some(rating) => {
+            call.pg.push(
+                r#"INSERT INTO "FileRatings" ("OwnerId", "FileId", "Value") VALUES ($1, $2, $3)
+                ON CONFLICT ("OwnerId", "FileId") DO UPDATE SET "Value" = EXCLUDED."Value""#,
+                &[owner, Parameter::Id(file), Parameter::Int(rating)],
+            );
+        }
+        None => {}
+    }
+    call.pg.push(
+        r#"SELECT "Value" FROM "FileRatings" WHERE "OwnerId" = $1 AND "FileId" = $2"#,
+        &[owner, Parameter::Id(file)],
+    );
+    call.pg.push(
+        r#"SELECT "Value" FROM "FileTags" WHERE "OwnerId" = $1 AND "FileId" = $2
+        ORDER BY lower("Value") COLLATE "und-x-icu", array_position($3::text[], "NormalizedValue"::text)"#,
+        &[owner, Parameter::Id(file), Parameter::Texts(&keys)],
+    );
+    let mut answers = call.pg.finish()?;
+    call.pg.commit()?;
+    let tags = answers.pop().unwrap_or(Rows::none());
+    let rating = answers.pop().unwrap_or(Rows::none());
+    Ok(show_file_search(&alias, &tags, rating.scalar_int()))
+}
+
+// The user's tags
+
+fn show_tag(id: Id, name: &str, color: &str) -> Message {
+    let mut message = Message::new();
+    message.id(1, id);
+    message.text(2, name);
+    message.text(3, color);
+    message
+}
+
+#[unconfined]
+pub fn list_user_tags(call: &mut Call<'_>, _: &Arguments<'_>) -> Reply {
+    let rows = call.pg.query(
+        r#"SELECT "Id", "Name", "Color" FROM "UserTags" WHERE "OwnerId" = $1 ORDER BY "Name""#,
+        &[Parameter::Long(call.user)],
+    )?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        response.message(1, &show_tag(row.id(), &row.text(), &row.text()));
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn get_search_filter_options(call: &mut Call<'_>, _: &Arguments<'_>) -> Reply {
+    let sql = format!(
+        r#"WITH counts AS (SELECT t."NormalizedValue" AS name, count(DISTINCT t."FileId") AS files
+            FROM "FileTags" t JOIN "UploadedFiles" f ON f."Id" = t."FileId"
+            WHERE t."OwnerId" = $1 AND {} AND {IS_NOT_HIDDEN} GROUP BY t."NormalizedValue")
+        SELECT "Id", "Name", "Color", coalesce(files, 0) FROM "UserTags" LEFT JOIN counts ON name = "NormalizedName"
+        WHERE "OwnerId" = $1 ORDER BY coalesce(files, 0) DESC, "NormalizedName" COLLATE "C", "Id""#,
+        files::IS_LISTED
+    );
+    let rows = call.pg.query(&sql, &[Parameter::Long(call.user)])?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut tag = show_tag(row.id(), &row.text(), &row.text());
+        tag.long(4, row.long());
+        response.message(1, &tag);
+    }
+    Ok(response)
+}
+
+const TAG_EXISTS: &str = "Тег с таким названием уже существует";
+
+fn tag_exists(failure: Failure) -> Failure {
+    if failure.is_unique_violation() { Failure::Status(ALREADY_EXISTS, TAG_EXISTS.to_string()) } else { failure }
+}
+
+fn tag_id(raw: &str) -> Result<Id, Failure> {
+    match id::parse(raw) {
+        Some(id) => Ok(id),
+        None => failure::status(INVALID_ARGUMENT, "Некорректный id тега"),
+    }
+}
+
+/// The key of a tag of the user.
+#[unconfined]
+fn tag_key(call: &mut Call<'_>, tag: Id) -> Result<String, Failure> {
+    let rows = call.pg.query(
+        r#"SELECT "NormalizedName" FROM "UserTags" WHERE "Id" = $1 AND "OwnerId" = $2"#,
+        &[Parameter::Id(tag), Parameter::Long(call.user)],
+    )?;
+    match rows.first() {
+        Some(mut row) => Ok(row.text()),
+        None => failure::status(NOT_FOUND, "Тег не найден"),
+    }
+}
+
+#[unconfined]
+pub fn save_user_tag(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let name = collapse(call.pg, request.text(2))?;
+    let key = text::to_lower(&name);
+    let length = text::utf16_length(&name);
+    if length == 0 || length > LONGEST_TAG {
+        return failure::status(INVALID_ARGUMENT, "Название тега — от 1 до 50 символов");
+    }
+    let color = request.text(3);
+    let digits = color.strip_prefix("#").unwrap_or("");
+    if digits.len() != 6 || !digits.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return failure::status(INVALID_ARGUMENT, "Цвет должен быть в формате #RRGGBB");
+    }
+    let color = color.to_ascii_uppercase();
+    let owner = Parameter::Long(call.user);
+    call.pg.begin();
+    push_tags_lock(call.pg, call.user);
+    call.pg.finish()?;
+    let known = match request.text(1) {
+        "" => None,
+        raw => {
+            let id = tag_id(raw)?;
+            Some((id, tag_key(call, id)?))
+        }
+    };
+    let id = known.as_ref().map(|known| known.0).unwrap_or(id::new());
+    let is_taken = call.pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "UserTags" WHERE "OwnerId" = $1 AND "NormalizedName" = $2 AND "Id" <> $3)"#,
+        &[owner, Parameter::Text(&key), Parameter::Id(id)],
+    )?;
+    if is_taken.scalar_bool() {
+        return failure::status(ALREADY_EXISTS, TAG_EXISTS);
+    }
+    let values = [owner, Parameter::Id(id), Parameter::Text(&name), Parameter::Text(&key), Parameter::Text(&color)];
+    if let Some((_, old)) = &known {
+        call.pg.push(
+            r#"UPDATE "FileTags" SET "Value" = $3, "NormalizedValue" = $4 WHERE "OwnerId" = $1 AND "NormalizedValue" = $2"#,
+            &[owner, Parameter::Text(old), Parameter::Text(&name), Parameter::Text(&key)],
+        );
+        call.pg.push(
+            r#"UPDATE "UserTags" SET "Name" = $3, "NormalizedName" = $4, "Color" = $5 WHERE "OwnerId" = $1 AND "Id" = $2"#,
+            &values,
+        );
+    } else {
+        call.pg.push(
+            r#"INSERT INTO "UserTags" ("OwnerId", "Id", "Name", "NormalizedName", "Color") VALUES ($1, $2, $3, $4, $5)"#,
+            &values,
+        );
+    }
+    call.pg.finish().map_err(tag_exists)?;
+    call.pg.commit().map_err(tag_exists)?;
+    Ok(show_tag(id, &name, &color))
+}
+
+#[unconfined]
+pub fn delete_user_tag(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = tag_id(request.text(1))?;
+    let owner = Parameter::Long(call.user);
+    call.pg.begin();
+    push_tags_lock(call.pg, call.user);
+    call.pg.finish()?;
+    let key = tag_key(call, id)?;
+    call.pg.push(
+        r#"DELETE FROM "FileTags" WHERE "OwnerId" = $1 AND "NormalizedValue" = $2"#,
+        &[owner, Parameter::Text(&key)],
+    );
+    call.pg.push(r#"DELETE FROM "UserTags" WHERE "OwnerId" = $1 AND "Id" = $2"#, &[owner, Parameter::Id(id)]);
+    call.pg.commit()?;
+    empty()
+}

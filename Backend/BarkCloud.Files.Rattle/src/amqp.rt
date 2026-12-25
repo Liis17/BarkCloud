@@ -1,0 +1,546 @@
+//! A client of AMQP 0-9-1, as RabbitMQ speaks it.
+//!
+//! One thread sets a connection up and then reads from it. Any thread may write.
+
+use crate::bytes::{self, Reader};
+use crate::failure::Failure;
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const METHOD: u8 = 1;
+const HEADER: u8 = 2;
+const BODY: u8 = 3;
+const HEARTBEAT: u8 = 8;
+const END: u8 = 0xce;
+/// In seconds.
+const HEARTBEAT_INTERVAL: u16 = 60;
+const MAX_FRAME: u32 = 131_072;
+const MAX_BODY: u64 = 64 * 1024 * 1024;
+
+/// The channel that everything is published on.
+const PUBLISHING: u16 = 1;
+
+const PERSISTENT: u8 = 2;
+const CONTENT_TYPE: u16 = 0x8000;
+const HEADERS: u16 = 0x2000;
+const DELIVERY_MODE: u16 = 0x1000;
+const MESSAGE_ID: u16 = 0x0080;
+
+#[derive(Drop)]
+pub struct Settings {
+    pub host: String,
+    pub port: u16,
+    pub virtual_host: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// A message to publish.
+#[derive(Drop)]
+pub struct Outgoing {
+    pub exchange: String,
+    pub content_type: String,
+    pub message_id: String,
+    pub headers: Vec<(String, Value)>,
+    pub body: String,
+}
+
+/// The value of a header.
+#[derive(Drop, Clone)]
+pub enum Value {
+    Text(String),
+    Long(i64),
+}
+
+#[derive(Drop)]
+pub struct Delivery {
+    pub channel: u16,
+    tag: u64,
+    pub body: Vec<u8>,
+}
+
+/// What was published and not confirmed yet.
+#[derive(Drop)]
+struct Published {
+    last: u64,
+    awaited: BTreeSet<u64>,
+    has_failed: bool,
+    is_closed: bool,
+}
+
+pub struct Link {
+    writer: Mutex<TcpStream>,
+    frame_size: usize,
+    published: Mutex<Published>,
+    confirmed: Condvar,
+    /// Held by whoever publishes, until everything is confirmed.
+    turn: Mutex<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self);
+}
+
+fn lost(what: &str) -> Failure {
+    Failure::Lost(format!("Connection to RabbitMQ failed: {what}"))
+}
+
+fn put_short(out: &mut Vec<u8>, text: &str) {
+    let text = text.as_bytes();
+    let text = text.get(..text.len().min(255)).unwrap_or(&[]);
+    out.push(u8::try_from(text.len()).unwrap_or(0));
+    out.extend_from_slice(text);
+}
+
+fn put_long(out: &mut Vec<u8>, text: &[u8]) {
+    out.extend_from_slice(&bytes::length_of(text).to_be_bytes());
+    out.extend_from_slice(text);
+}
+
+fn put_table(out: &mut Vec<u8>, fields: &[(String, Value)]) {
+    let mut table = Vec::new();
+    for (name, value) in fields {
+        put_short(&mut table, name);
+        match value {
+            Value::Text(text) => {
+                table.push(b'S');
+                put_long(&mut table, text.as_bytes());
+            }
+            Value::Long(number) => {
+                table.push(b'l');
+                table.extend_from_slice(&number.to_be_bytes());
+            }
+        }
+    }
+    put_long(out, &table);
+}
+
+fn put_frame(out: &mut Vec<u8>, kind: u8, channel: u16, payload: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(&channel.to_be_bytes());
+    out.extend_from_slice(&bytes::length_of(payload).to_be_bytes());
+    out.extend_from_slice(payload);
+    out.push(END);
+}
+
+fn method(class: u16, number: u16) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&class.to_be_bytes());
+    payload.extend_from_slice(&number.to_be_bytes());
+    payload
+}
+
+#[derive(Drop)]
+struct Frame {
+    kind: u8,
+    channel: u16,
+    payload: Vec<u8>,
+}
+
+impl Frame {
+    /// The class and the number of its method, and the arguments.
+    fn method(&self) -> Option<(u16, u16, Reader<'_>)> {
+        let mut reader = Reader::new(&self.payload);
+        if self.kind != METHOD {
+            return None;
+        }
+        Some((reader.u16()?, reader.u16()?, reader))
+    }
+}
+
+/// The reading side of a connection.
+#[derive(Drop)]
+pub struct Input {
+    socket: TcpStream,
+    pub link: Arc<Link>,
+}
+
+#[unconfined]
+fn read_frame(socket: &mut TcpStream, most: u32) -> Result<Frame, Failure> {
+    let mut head = [0u8; 7];
+    if let Err(error) = socket.read_exact(&mut head) {
+        return Err(lost(&error.to_string()));
+    }
+    let mut reader = Reader::new(&head);
+    let (Some(kind), Some(channel), Some(size)) = (reader.byte(), reader.u16(), reader.u32()) else {
+        return Err(lost("reading a frame"));
+    };
+    if size > most {
+        return Err(lost("a frame is too long"));
+    }
+    let mut payload = Vec::new();
+    payload.resize(usize::try_from(size).unwrap_or(0).saturating_add(1), 0u8);
+    if let Err(error) = socket.read_exact(&mut payload) {
+        return Err(lost(&error.to_string()));
+    }
+    if payload.pop() != Some(END) {
+        return Err(lost("a frame is malformed"));
+    }
+    Ok(Frame { kind, channel, payload })
+}
+
+/// Why the server closes the connection or a channel.
+fn reason(mut arguments: Reader<'_>) -> Failure {
+    let code = arguments.u16().unwrap_or(0);
+    let length = usize::from(arguments.byte().unwrap_or(0));
+    let text = arguments.take(length).unwrap_or(&[]);
+    lost(&format!("{code} {}", String::from_utf8_lossy(text)))
+}
+
+/// Waits for the answer to a method.
+#[unconfined]
+fn expect(socket: &mut TcpStream, class: u16, number: u16) -> Result<Frame, Failure> {
+    loop {
+        let frame = read_frame(socket, MAX_FRAME)?;
+        match frame.method() {
+            Some((10, 50, arguments)) => return Err(reason(arguments)),
+            Some((20, 40, arguments)) => return Err(reason(arguments)),
+            Some((found_class, found_number, _)) if found_class == class && found_number == number => {}
+            _ => continue,
+        }
+        return Ok(frame);
+    }
+}
+
+impl Input {
+    #[unconfined]
+    pub fn open(settings: &Settings) -> Result<Input, Failure> {
+        let mut socket = match TcpStream::connect((settings.host.as_str(), settings.port)) {
+            Ok(socket) => socket,
+            Err(error) => return Err(lost(&error.to_string())),
+        };
+        let _ = socket.set_nodelay(true);
+        let silence = u64::from(HEARTBEAT_INTERVAL).saturating_mul(2);
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(silence)));
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(30)));
+        if socket.write_all(b"AMQP\x00\x00\x09\x01").is_err() {
+            return Err(lost("writing"));
+        }
+        expect(&mut socket, 10, 10)?;
+
+        let mut start = method(10, 11);
+        put_table(&mut start, &[("product".to_string(), Value::Text("BarkCloud.Files".to_string()))]);
+        put_short(&mut start, "PLAIN");
+        put_long(&mut start, format!("\0{}\0{}", settings.username, settings.password).as_bytes());
+        put_short(&mut start, "en_US");
+        send(&mut socket, 0, &start)?;
+        let tune = expect(&mut socket, 10, 30)?;
+        let mut frame_size = MAX_FRAME;
+        if let Some((_, _, mut arguments)) = tune.method() {
+            arguments.u16();
+            if let Some(size) = arguments.u32() && size > 0 {
+                frame_size = frame_size.min(size);
+            }
+        }
+        let mut tuned = method(10, 31);
+        tuned.extend_from_slice(&2047u16.to_be_bytes());
+        tuned.extend_from_slice(&frame_size.to_be_bytes());
+        tuned.extend_from_slice(&HEARTBEAT_INTERVAL.to_be_bytes());
+        send(&mut socket, 0, &tuned)?;
+        let mut open = method(10, 40);
+        put_short(&mut open, &settings.virtual_host);
+        put_short(&mut open, "");
+        open.push(0);
+        send(&mut socket, 0, &open)?;
+        expect(&mut socket, 10, 41)?;
+
+        let writer = match socket.try_clone() {
+            Ok(writer) => writer,
+            Err(error) => return Err(lost(&error.to_string())),
+        };
+        let link = Arc::new(Link {
+            writer: Mutex::new(writer),
+            frame_size: usize::try_from(frame_size).unwrap_or(4096),
+            published: Mutex::new(Published {
+                last: 0,
+                awaited: BTreeSet::new(),
+                has_failed: false,
+                is_closed: false,
+            }),
+            confirmed: Condvar::new(),
+            turn: Mutex::new(()),
+        });
+        let mut input = Input { socket, link };
+        input.open_channel(PUBLISHING)?;
+        let mut confirm = method(85, 10);
+        confirm.push(0);
+        input.ask(PUBLISHING, &confirm, 11)?;
+        Ok(input)
+    }
+
+    /// Calls a method, and waits for the one of the same class that answers it.
+    #[unconfined]
+    fn ask(&mut self, channel: u16, payload: &[u8], answer: u16) -> Result<(), Failure> {
+        send(&mut self.socket, channel, payload)?;
+        let class = Reader::new(payload).u16().unwrap_or(0);
+        expect(&mut self.socket, class, answer)?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn open_channel(&mut self, channel: u16) -> Result<(), Failure> {
+        let mut open = method(20, 10);
+        put_short(&mut open, "");
+        self.ask(channel, &open, 11)
+    }
+
+    /// Makes a durable exchange that sends everything to everyone bound to it.
+    #[unconfined]
+    pub fn declare_exchange(&mut self, name: &str) -> Result<(), Failure> {
+        let mut declare = method(40, 10);
+        declare.extend_from_slice(&[0, 0]);
+        put_short(&mut declare, name);
+        put_short(&mut declare, "fanout");
+        declare.push(2);
+        put_table(&mut declare, &[]);
+        self.ask(PUBLISHING, &declare, 11)
+    }
+
+    #[unconfined]
+    pub fn bind_exchange(&mut self, destination: &str, source: &str) -> Result<(), Failure> {
+        self.bind(method(40, 30), 31, destination, source)
+    }
+
+    #[unconfined]
+    fn bind(&mut self, mut bind: Vec<u8>, answer: u16, destination: &str, source: &str) -> Result<(), Failure> {
+        bind.extend_from_slice(&[0, 0]);
+        put_short(&mut bind, destination);
+        put_short(&mut bind, source);
+        put_short(&mut bind, "");
+        bind.push(0);
+        put_table(&mut bind, &[]);
+        self.ask(PUBLISHING, &bind, answer)
+    }
+
+    /// Makes a durable queue, and the exchange of the same name that leads to it.
+    #[unconfined]
+    pub fn declare_queue(&mut self, name: &str) -> Result<(), Failure> {
+        self.declare_exchange(name)?;
+        let mut declare = method(50, 10);
+        declare.extend_from_slice(&[0, 0]);
+        put_short(&mut declare, name);
+        declare.push(2);
+        put_table(&mut declare, &[]);
+        self.ask(PUBLISHING, &declare, 11)?;
+        self.bind(method(50, 20), 21, name, name)
+    }
+
+    /// Starts to receive from a queue on a new channel, up to `count` unanswered messages at a time.
+    #[unconfined]
+    pub fn consume(&mut self, channel: u16, queue: &str, count: u16) -> Result<(), Failure> {
+        self.open_channel(channel)?;
+        let mut limit = method(60, 10);
+        limit.extend_from_slice(&[0, 0, 0, 0]);
+        limit.extend_from_slice(&count.to_be_bytes());
+        limit.push(0);
+        self.ask(channel, &limit, 11)?;
+        let mut consume = method(60, 20);
+        consume.extend_from_slice(&[0, 0]);
+        put_short(&mut consume, queue);
+        put_short(&mut consume, "");
+        consume.push(0);
+        put_table(&mut consume, &[]);
+        // A delivery may come right after the answer, and is read later.
+        self.ask(channel, &consume, 21)
+    }
+
+    /// Reads until the connection ends, which it tells why, and hands every delivery over.
+    #[unconfined]
+    pub fn run<F: FnMut(Delivery) + Drop>(&mut self, mut deliver: F) -> Failure {
+        let failure = loop {
+            match self.step(&mut deliver) {
+                Ok(()) => {}
+                Err(failure) => break failure,
+            }
+        };
+        self.link.close();
+        failure
+    }
+
+    #[unconfined]
+    fn step<F: FnMut(Delivery)>(&mut self, deliver: &mut F) -> Result<(), Failure> {
+        let frame = read_frame(&mut self.socket, MAX_FRAME)?;
+        let Some((class, number, mut arguments)) = frame.method() else { return Ok(()) };
+        match (class, number) {
+            (60, 60) => {
+                let length = usize::from(arguments.byte().unwrap_or(0));
+                arguments.take(length);
+                let tag = arguments.i64().unwrap_or(0).cast_unsigned();
+                let body = self.content()?;
+                deliver(Delivery { channel: frame.channel, tag, body });
+            }
+            // A message that nobody wanted comes back.
+            (60, 50) => {
+                self.content()?;
+            }
+            (60, 80) | (60, 120) => {
+                let tag = arguments.i64().unwrap_or(0).cast_unsigned();
+                let is_multiple = arguments.byte().unwrap_or(0) & 1 != 0;
+                self.link.confirm(tag, is_multiple, number == 80);
+            }
+            (10, 50) => {
+                let _ = send(&mut self.socket, 0, &method(10, 51));
+                return Err(reason(arguments));
+            }
+            (20, 40) => return Err(reason(arguments)),
+            (60, 30) => return Err(lost("the server cancelled a consumer")),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The body that follows a method.
+    #[unconfined]
+    fn content(&mut self) -> Result<Vec<u8>, Failure> {
+        let mut body = Vec::new();
+        let mut size = None;
+        loop {
+            if size.is_some_and(|size: u64| u64::try_from(body.len()).unwrap_or(u64::MAX) >= size) {
+                return Ok(body);
+            }
+            let frame = read_frame(&mut self.socket, MAX_FRAME)?;
+            match frame.kind {
+                HEADER => {
+                    let mut reader = Reader::new(&frame.payload);
+                    reader.u32();
+                    let length = reader.i64().unwrap_or(0).cast_unsigned();
+                    if length > MAX_BODY {
+                        return Err(lost("a message is too long"));
+                    }
+                    size = Some(length);
+                }
+                BODY => body.extend_from_slice(&frame.payload),
+                HEARTBEAT => {}
+                _ => return Err(lost("a message is malformed")),
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn send(socket: &mut TcpStream, channel: u16, payload: &[u8]) -> Result<(), Failure> {
+    let mut out = Vec::new();
+    put_frame(&mut out, METHOD, channel, payload);
+    match socket.write_all(&out) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(lost(&error.to_string())),
+    }
+}
+
+impl Link {
+    #[unconfined]
+    fn write(&self, out: &[u8]) -> Result<(), Failure> {
+        let written = self.writer.lock().write_all(out);
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.close();
+                Err(lost(&error.to_string()))
+            }
+        }
+    }
+
+    #[unconfined]
+    pub fn beat(&self) {
+        let mut out = Vec::new();
+        put_frame(&mut out, HEARTBEAT, 0, &[]);
+        let _ = self.write(&out);
+    }
+
+    #[unconfined]
+    pub fn close(&self) {
+        let _ = self.writer.lock().shutdown(Shutdown::Both);
+        self.published.lock().is_closed = true;
+        self.confirmed.notify_all();
+    }
+
+    #[unconfined]
+    pub fn is_closed(&self) -> bool {
+        self.published.lock().is_closed
+    }
+
+    #[unconfined]
+    fn confirm(&self, tag: u64, is_multiple: bool, is_taken: bool) {
+        let mut published = self.published.lock();
+        if is_multiple {
+            while let Some(first) = published.awaited.first().copied() && first <= tag {
+                published.awaited.remove(&first);
+            }
+        } else {
+            published.awaited.remove(&tag);
+        }
+        published.has_failed = published.has_failed || !is_taken;
+        published.unlock();
+        self.confirmed.notify_all();
+    }
+
+    /// Takes a message off its queue.
+    #[unconfined]
+    pub fn acknowledge(&self, delivery: &Delivery) {
+        let mut acknowledge = method(60, 80);
+        acknowledge.extend_from_slice(&delivery.tag.to_be_bytes());
+        acknowledge.push(0);
+        let mut out = Vec::new();
+        put_frame(&mut out, METHOD, delivery.channel, &acknowledge);
+        let _ = self.write(&out);
+    }
+
+    /// Publishes messages, and waits until the server has them all.
+    #[unconfined]
+    pub fn publish(&self, messages: &[Outgoing]) -> Result<(), Failure> {
+        let _turn = self.turn.lock();
+        let mut out = Vec::new();
+        for message in messages {
+            self.put_message(&mut out, message);
+        }
+        {
+            let mut published = self.published.lock();
+            published.has_failed = false;
+            for _ in messages {
+                published.last = published.last.saturating_add(1);
+                let tag = published.last;
+                published.awaited.insert(tag);
+            }
+        }
+        self.write(&out)?;
+        loop {
+            let published = self.published.lock();
+            if published.is_closed {
+                return Err(lost("waiting for a confirmation"));
+            }
+            if published.awaited.is_empty() {
+                return if published.has_failed { Err(lost("a message was refused")) } else { Ok(()) };
+            }
+            let listener = self.confirmed.listen();
+            published.unlock();
+            listener.wait();
+        }
+    }
+
+    fn put_message(&self, out: &mut Vec<u8>, message: &Outgoing) {
+        let mut publish = method(60, 40);
+        publish.extend_from_slice(&[0, 0]);
+        put_short(&mut publish, &message.exchange);
+        put_short(&mut publish, "");
+        publish.push(0);
+        put_frame(out, METHOD, PUBLISHING, &publish);
+
+        let body = message.body.as_bytes();
+        let mut header = Vec::new();
+        header.extend_from_slice(&[0, 60, 0, 0]);
+        header.extend_from_slice(&u64::try_from(body.len()).unwrap_or(0).to_be_bytes());
+        header.extend_from_slice(&(CONTENT_TYPE | HEADERS | DELIVERY_MODE | MESSAGE_ID).to_be_bytes());
+        put_short(&mut header, &message.content_type);
+        put_table(&mut header, &message.headers);
+        header.push(PERSISTENT);
+        put_short(&mut header, &message.message_id);
+        put_frame(out, HEADER, PUBLISHING, &header);
+        // The rest of a frame takes eight bytes.
+        for part in body.chunks(self.frame_size.saturating_sub(8).max(1)) {
+            put_frame(out, BODY, PUBLISHING, part);
+        }
+    }
+}

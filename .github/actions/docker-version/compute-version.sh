@@ -8,13 +8,15 @@ if [ "$GITHUB_REF_TYPE" != "branch" ]; then
   exit 1
 fi
 
+SOURCE_REPO="${IMAGE}-dev"
+if [[ "$IMAGE" == *-rattle ]]; then
+  SOURCE_REPO="${IMAGE%-rattle}-dev-rattle"
+fi
 case "$GITHUB_REF_NAME" in
   dev)
-    SOURCE_REPO="${IMAGE}-dev"
-    REPO="${IMAGE}-dev"
+    REPO="$SOURCE_REPO"
     ;;
   master)
-    SOURCE_REPO="${IMAGE}-dev"
     REPO="$IMAGE"
     ;;
   *)
@@ -136,7 +138,12 @@ echo "Источник: $SOURCE_REPO (${LAST:-<нет>}), публикация: 
 
 {
   echo "version=$VERSION"
-  echo "tags=$REGISTRY/$REPO:$VERSION,$REGISTRY/$REPO:latest"
+  tags="$REGISTRY/$REPO:$VERSION,$REGISTRY/$REPO:latest"
+  if [[ "$GITHUB_REF_NAME" == master && "$IMAGE" == *-rattle ]]; then
+    alias_repo="${IMAGE%-rattle}-master-rattle"
+    tags+=",$REGISTRY/$alias_repo:$VERSION,$REGISTRY/$alias_repo:latest"
+  fi
+  echo "tags=$tags"
   echo "tag_version=$REGISTRY/$REPO:$VERSION"
   if [ "$GITHUB_REF_NAME" != "dev" ]; then
     echo "source_image=$REGISTRY/$SOURCE_REPO@$LATEST_DIGEST"

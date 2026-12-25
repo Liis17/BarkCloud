@@ -1,0 +1,192 @@
+//! Files on their own, outside of any folder: whether they are there, what is in them and where they can be loaded.
+
+use crate::api::Reply;
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::files::{self, Detail, File};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::metadata;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::text;
+use std::collections::HashMap;
+
+const MAX_HASHES: usize = 500;
+
+/// A hash in lowercase, if it is one.
+fn read_hash(text: &str) -> Option<String> {
+    // The original's pattern ends with `$`, which a line's end may follow.
+    let hash = text.strip_suffix('\n').unwrap_or(text);
+    let is_hash = hash.len() == 64 && hash.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit());
+    if is_hash { Some(text::to_lower(text)) } else { None }
+}
+
+#[unconfined]
+pub fn check_file_hash(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut message = Message::new();
+    let Some(hash) = read_hash(request.text(1)) else { return Ok(message) };
+    let rows = call.pg.query(
+        r#"SELECT e."FileId", e."Id", e."Name", e."DirectoryId", coalesce(d."Name", '')
+        FROM "FileHashes" h JOIN "CloudFileEntries" e ON e."FileId" = h."FileId" AND e."OwnerId" = $2 AND NOT e."IsDeleted"
+        LEFT JOIN "CloudDirectories" d ON d."Id" = e."DirectoryId" WHERE h."Hash" = $1"#,
+        &[Parameter::Text(&hash), Parameter::Long(call.user)],
+    )?;
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let file = row.id();
+        if index == 0 {
+            message.id(1, file);
+            message.bool(2, true);
+        }
+        let mut location = Message::new();
+        location.id(1, row.id());
+        location.text(2, &row.text());
+        let directory = row.id();
+        if directory != id::EMPTY {
+            location.id(3, directory);
+            location.text(4, &row.text());
+        }
+        message.message(3, &location);
+    }
+    Ok(message)
+}
+
+#[unconfined]
+pub fn check_file_hashes(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut hashes = Vec::new();
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    for given in request.texts(1) {
+        if let Some(hash) = read_hash(given) && seen.insert(hash.clone(), ()).is_none() {
+            hashes.push(hash);
+            if hashes.len() >= MAX_HASHES {
+                break;
+            }
+        }
+    }
+    let mut found: HashMap<String, Vec<Id>> = HashMap::new();
+    if !hashes.is_empty() {
+        let wanted: Vec<&str> = hashes.iter().map(|hash| hash.as_str()).collect();
+        let is_ready = files::IS_READY;
+        let sql = format!(
+            r#"SELECT h."Hash", h."FileId", EXISTS (SELECT 1 FROM "UploadedFiles" f WHERE f."Id" = h."FileId"
+                AND {is_ready} AND f."Uploaders" @> ARRAY[$2]::bigint[])
+            FROM "FileHashes" h WHERE h."Hash" = ANY ($1) AND EXISTS (SELECT 1 FROM "CloudFileEntries" e
+                WHERE e."OwnerId" = $2 AND e."FileId" = h."FileId" AND NOT e."IsDeleted")
+            ORDER BY h."FileId""#
+        );
+        let rows = call.pg.query(&sql, &[Parameter::Texts(&wanted), Parameter::Long(call.user)])?;
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let files = found.entry(row.text()).or_insert(Vec::new());
+            let file = row.id();
+            if row.bool() {
+                files.push(file);
+            }
+        }
+    }
+    let mut message = Message::new();
+    for hash in &hashes {
+        let mut result = Message::new();
+        result.text(1, hash);
+        if let Some(files) = found.get(hash) {
+            result.bool(2, true);
+            for file in files {
+                result.element(3, &id::show(*file));
+            }
+        }
+        message.message(1, &result);
+    }
+    Ok(message)
+}
+
+/// A whole file of a user.
+#[unconfined]
+fn get_own(pg: &mut Connection, file: Id, user: i64) -> Result<File, Failure> {
+    let Some(file) = files::get(pg, file)? else { return failure::refuse(failure::FILE_NOT_FOUND) };
+    if !file.is_of(user) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    if !file.is_ready() {
+        return failure::refuse(failure::FILE_NOT_READY);
+    }
+    Ok(file)
+}
+
+#[unconfined]
+pub fn get_file_metadata(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let file = get_own(call.pg, request.id(1)?, call.user)?;
+    let mut message = Message::new();
+    if let Some(metadata) = metadata::load(call.pg, &[file.id])?.get(&file.id) {
+        message.bool(1, true);
+        message.message(2, &metadata.show());
+    }
+    Ok(message)
+}
+
+#[unconfined]
+pub fn get_file_data(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let file = match get_own(call.pg, request.id(1)?, request.long(2)) {
+        Ok(file) => file,
+        // Here the original throws the exception of `System.IO`.
+        Err(failure) if failure.is(failure::FILE_NOT_FOUND) => {
+            return failure::other("Unable to find the specified file.");
+        }
+        Err(failure) => return Err(failure),
+    };
+    let looks = files::load_looks(call.pg, &[&file], Detail::WithPlaceholders)?;
+    let mut message = Message::new();
+    message.message(1, &files::show(call.app, &file, &looks));
+    Ok(message)
+}
+
+#[unconfined]
+pub fn get_temp_download_url(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    call.app.metrics.increment("files_downloaded");
+    let found = files::list_ready(call.pg, &request.ids(1)?)?;
+    if found.iter().any(|file| !file.is_of(call.user)) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    let found: Vec<&File> = found.iter().collect();
+    let links = files::make_links(call.app, call.pg, &found, None)?;
+    let mut message = Message::new();
+    for file in &found {
+        if let Some(links) = links.get(&file.id) {
+            let mut shown = Message::new();
+            shown.id(1, file.id);
+            shown.text(2, &links.original);
+            links.put_qualities(&mut shown, 4);
+            message.message(1, &shown);
+        }
+    }
+    Ok(message)
+}
+
+/// Nothing can be uploaded to this address any more, but old clients still ask for one.
+#[unconfined]
+pub fn get_upload_url(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let kind = request.int(1);
+    let file = File {
+        id: id::new(),
+        uploaders: vec![call.user],
+        created_at: clock::now(),
+        uploaded_at: None,
+        etag: None,
+        kind,
+        name: None,
+        size: 0,
+        width: None,
+        height: None,
+        media: kinds::OTHER,
+        device: call.device.clone(),
+        jpeg_view: None,
+        profile: call.app.storage.write_profile(kind, kinds::OTHER, false)?,
+    };
+    files::push_insert(call.pg, &file);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    let mut message = Message::new();
+    message.text(1, &format!("{}/upload/{}", call.app.base_url, id::show(file.id)));
+    message.id(2, file.id);
+    Ok(message)
+}

@@ -1,0 +1,281 @@
+//! gRPC over the HTTP/2 connections: the queue of calls, the threads that answer them, and their statuses.
+
+use crate::api::{self, Policy};
+use crate::app::App;
+use crate::crypto;
+use crate::failure::Failure;
+use crate::hpack::{self, Request};
+use crate::http2::{self, Client, Response};
+use crate::log;
+use crate::pg::Connection;
+use crate::proto::Arguments;
+use std::collections::VecDeque;
+use std::str;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const PREFIX_SIZE: usize = 5;
+/// How many calls are answered at a time.
+const WORKERS: usize = 32;
+const STACK_SIZE: usize = 1_048_576;
+
+const UNKNOWN: u8 = 2;
+const RESOURCE_EXHAUSTED: u8 = 8;
+const FAILED_PRECONDITION: u8 = 9;
+const UNIMPLEMENTED: u8 = 12;
+const INTERNAL: u8 = 13;
+
+/// A request that came whole.
+#[derive(Drop)]
+pub struct Job {
+    pub client: Arc<Client>,
+    pub stream: u32,
+    pub request: Request,
+    pub body: Vec<u8>,
+    pub is_too_long: bool,
+}
+
+#[derive(Drop)]
+pub struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+}
+
+/// What a handler has to work with.
+pub struct Call<'a> {
+    pub app: &'a Arc<App>,
+    pub pg: &'a mut Connection,
+    /// Zero for a service.
+    pub user: i64,
+    pub device: Option<String>,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self);
+}
+
+impl Queue {
+    pub fn new() -> Queue {
+        Queue { jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    }
+
+    #[unconfined]
+    fn next(&self) -> Job {
+        loop {
+            let mut jobs = self.jobs.lock();
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            let listener = self.changed.listen();
+            jobs.unlock();
+            listener.wait();
+        }
+    }
+}
+
+/// Takes a request from a connection's reader, which doesn't wait for the answer.
+#[unconfined]
+pub fn accept(app: &App, job: Job) {
+    app.queue.jobs.lock().push_back(job);
+    app.queue.changed.notify_one();
+}
+
+/// An error status, and its trailers besides the message.
+#[derive(Drop)]
+struct Refusal {
+    status: u8,
+    message: String,
+    trailers: Vec<(&'static str, String)>,
+}
+
+/// Either an answer of gRPC, or a status of HTTP that came before it.
+#[derive(Drop)]
+enum Outcome {
+    Answered(Vec<u8>),
+    Refused(Refusal),
+    /// What it adds to `www-authenticate`.
+    Unauthorized(&'static str),
+    Forbidden,
+}
+
+fn refused(status: u8, message: &str) -> Outcome {
+    Outcome::Refused(Refusal { status, message: message.to_string(), trailers: Vec::new() })
+}
+
+/// `grpc-message` is ASCII, with the other bytes percent-encoded.
+fn percent_encode(message: &str) -> String {
+    let mut encoded = String::new();
+    for byte in message.as_bytes() {
+        if matches!(*byte, b' '..=b'~') && *byte != b'%' {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    encoded
+}
+
+#[unconfined]
+fn respond_with_status(job: &Job, status: u16, headers: &[(&str, &str)]) {
+    let mut head = http2::response_head(status);
+    for (name, value) in headers {
+        hpack::encode(&mut head, *name, *value);
+    }
+    job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+}
+
+/// The bytes of the only message in a request.
+fn message_in(job: &Job) -> Result<&[u8], Outcome> {
+    if job.is_too_long {
+        return Err(refused(RESOURCE_EXHAUSTED, "Received message exceeds the maximum configured message size."));
+    }
+    let Some((prefix, message)) = job.body.split_at_checked(PREFIX_SIZE) else {
+        return Err(refused(INTERNAL, "Incomplete message."));
+    };
+    let [is_compressed, a, b, c, d] = prefix else { return Err(refused(INTERNAL, "Incomplete message.")) };
+    if *is_compressed != 0 {
+        return Err(refused(UNIMPLEMENTED, "Compressed messages are not supported."));
+    }
+    let length = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX);
+    match message.get(..length) {
+        Some(message) => Ok(message),
+        None => Err(refused(INTERNAL, "Incomplete message.")),
+    }
+}
+
+/// `RequestContextInterceptor`, of which only the device's name is used later.
+fn device_name(request: &Request) -> Result<Option<String>, Failure> {
+    let mut device = None;
+    for name in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
+        let value = request.get(name).unwrap_or("");
+        if value.is_empty() {
+            continue;
+        }
+        let bytes = if value.len() % 4 == 0 { crypto::from_base64(value) } else { None };
+        let Some(bytes) = bytes else {
+            let message = "The input is not a valid Base-64 string as it contains a non-base 64 character, more than \
+                           two padding characters, or an illegal character among the padding characters.";
+            return Err(Failure::Other(message.to_string()));
+        };
+        if name == "x-device-name" {
+            device = Some(String::from_utf8_lossy(&bytes).to_string());
+        }
+    }
+    Ok(device)
+}
+
+#[unconfined]
+fn answer(app: &Arc<App>, job: &Job) {
+    let path = job.request.path();
+    if !job.request.get("content-type").is_some_and(|kind| kind.starts_with("application/grpc")) {
+        respond_with_status(job, if api::has_service(path) { 415 } else { 404 }, &[]);
+        return;
+    }
+    if job.request.get(":method") != Some("POST") {
+        respond_with_status(job, 405, &[]);
+        return;
+    }
+
+    let mut head = http2::response_head(200);
+    hpack::encode(&mut head, "content-type", "application/grpc");
+    match call(app, job, path) {
+        Outcome::Answered(body) => {
+            let mut tail = Vec::new();
+            hpack::encode(&mut tail, "grpc-status", "0");
+            job.client.respond(job.stream, Response { head, body, tail });
+        }
+        Outcome::Refused(refusal) => {
+            hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
+            hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
+            for (name, value) in &refusal.trailers {
+                hpack::encode(&mut head, *name, value);
+            }
+            job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+        }
+        Outcome::Unauthorized(challenge) => respond_with_status(job, 401, &[("www-authenticate", challenge)]),
+        Outcome::Forbidden => respond_with_status(job, 403, &[]),
+    }
+}
+
+#[unconfined]
+fn call(app: &Arc<App>, job: &Job, path: &str) -> Outcome {
+    let Some(method) = api::find(path) else {
+        let is_known = api::has_service(path);
+        return refused(UNIMPLEMENTED, if is_known { "Method is unimplemented." } else { "Service is unimplemented." });
+    };
+    let token = match job.request.get("x-auth-token") {
+        Some(token) => Some(token),
+        None => job.request.get("authorization").and_then(|value| value.strip_prefix("Bearer ")),
+    };
+    let Some(token) = token else { return Outcome::Unauthorized("Bearer") };
+    let Some(claims) = app.verifier.verify(token.trim()) else {
+        return Outcome::Unauthorized("Bearer error=\"invalid_token\"");
+    };
+    if app.access.is_revoked(&claims) {
+        return Outcome::Unauthorized("Bearer error=\"invalid_token\"");
+    }
+    let is_allowed = match method.policy {
+        Policy::User => claims.is_user,
+        Policy::Service(permission) => claims.permits(permission),
+    };
+    if !is_allowed {
+        return Outcome::Forbidden;
+    }
+
+    let message = match message_in(job) {
+        Ok(message) => message,
+        Err(outcome) => return outcome,
+    };
+    let Some(arguments) = Arguments::read(message) else {
+        return refused(INTERNAL, "Bad gRPC request: the message is malformed.");
+    };
+    app.metrics.increment("grpc_requests_total");
+    let start = Instant::now();
+    let result = match (device_name(&job.request), app.open()) {
+        (Ok(device), Ok(mut lease)) => {
+            let user = if claims.is_user { claims.user_id.unwrap_or(0) } else { 0 };
+            let mut call = Call { app, pg: lease.pg(), user, device };
+            (method.run)(&mut call, &arguments)
+        }
+        (Err(failure), _) => Err(failure),
+        (_, Err(failure)) => Err(failure),
+    };
+    let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+    app.metrics.add("grpc_request_duration_ms_total", elapsed);
+    let failure = match result {
+        Ok(message) => return Outcome::Answered(message.into_framed()),
+        Err(failure) => failure,
+    };
+
+    let message = failure.message();
+    let code = failure.code().to_string();
+    let mut trailers = Vec::new();
+    trailers.push(("x-error-code", code.clone()));
+    let is_business = matches!(&failure, Failure::Refused(_) | Failure::Detailed(_, _, _));
+    if let Failure::Detailed(_, _, more) = failure {
+        for trailer in more {
+            trailers.push(trailer);
+        }
+    }
+    if is_business {
+        app.metrics.increment("grpc_requests_failed");
+        log::warning("ServerExceptionInterceptor", &format!("Бизнес-ошибка при вызове {path}: {code} - {message}"));
+    } else {
+        app.metrics.increment("grpc_requests_errors");
+        log::error("ServerExceptionInterceptor", &format!("КРИТИЧЕСКАЯ ОШИБКА при вызове {path}. {message}"));
+    }
+    let status = if is_business { FAILED_PRECONDITION } else { UNKNOWN };
+    Outcome::Refused(Refusal { status, message, trailers })
+}
+
+#[unconfined]
+pub fn start_workers(app: &Arc<App>) {
+    for _ in 0..WORKERS {
+        let app = app.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+            let job = app.queue.next();
+            answer(&app, &job);
+        });
+    }
+}

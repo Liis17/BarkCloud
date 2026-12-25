@@ -4,7 +4,7 @@ Parent: [[Index]] · See also: [[Backend/Configuration]]
 
 ## Назначение
 
-Проверка языка Rattle на одном микросервисе: порт `BarkCloud.Configuration` с тем же gRPC API, таблицами и переменными окружения. В compose, CI и релизы не входит; рабочий сервис — [[Backend/Configuration]].
+Проверка языка Rattle на одном микросервисе: порт `BarkCloud.Configuration` с тем же gRPC API, таблицами и переменными окружения. В Compose по умолчанию работает [[Backend/Configuration]]. Отдельный образ публикует [[Platform/CI#Образы Rattle|CI]].
 
 ## Источники
 

@@ -1,0 +1,605 @@
+//! The folders of users and the entries of files in them.
+
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{Connection, Parameter, Row, Rows};
+use crate::proto::Message;
+use std::collections::HashMap;
+
+/// The root has no row, and entries in it name this folder.
+pub const ROOT: Id = id::EMPTY;
+/// How long an entry stays in the trash.
+pub const RETENTION: i64 = 14 * clock::DAY;
+
+const DIRECTORY: &str = r#""Id", "OwnerId", "ParentId", "Name", "InheritVisibility", "HideFromGallery", "HideFromSearch", "EffectiveHideFromGallery", "EffectiveHideFromSearch", "SubtreeSizeBytes", "SizeVersion", "IconKey", "IconColor", "CreatedAt", "UpdatedAt""#;
+pub const ENTRY: &str = r#""Id", "OwnerId", "DirectoryId", "FileId", "Name", "CreatedAt", "IsDeleted", "DeletedAt", "PurgeAt""#;
+
+#[derive(Drop, Clone)]
+pub struct Directory {
+    pub id: Id,
+    pub owner: i64,
+    pub parent: Option<Id>,
+    pub name: String,
+    pub inherits: bool,
+    pub hides_from_gallery: bool,
+    pub hides_from_search: bool,
+    /// With what is inherited from the parent.
+    pub is_out_of_gallery: bool,
+    pub is_out_of_search: bool,
+    pub size: Option<i64>,
+    pub size_version: i64,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Directory {
+    fn read(row: &mut Row<'_>) -> Directory {
+        Directory {
+            id: row.id(),
+            owner: row.long(),
+            parent: row.optional_id(),
+            name: row.text(),
+            inherits: row.bool(),
+            hides_from_gallery: row.bool(),
+            hides_from_search: row.bool(),
+            is_out_of_gallery: row.bool(),
+            is_out_of_search: row.bool(),
+            size: row.optional_long(),
+            size_version: row.long(),
+            icon: row.optional_text(),
+            color: row.optional_text(),
+            created_at: row.long(),
+            updated_at: row.long(),
+        }
+    }
+
+    /// `DirectoryInfo`.
+    pub fn show(&self) -> Message {
+        let mut message = Message::new();
+        message.id(1, self.id);
+        message.optional_id(2, self.parent);
+        message.text(3, &self.name);
+        message.time(4, self.created_at);
+        message.time(5, self.updated_at);
+        message.text(6, self.icon.as_deref().unwrap_or(""));
+        message.text(7, self.color.as_deref().unwrap_or(""));
+        message
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct Entry {
+    pub id: Id,
+    pub owner: i64,
+    pub directory: Id,
+    pub file: Id,
+    pub name: String,
+    pub created_at: i64,
+    pub is_deleted: bool,
+    pub deleted_at: Option<i64>,
+    pub purge_at: Option<i64>,
+}
+
+impl Entry {
+    pub fn read(row: &mut Row<'_>) -> Entry {
+        Entry {
+            id: row.id(),
+            owner: row.long(),
+            directory: row.id(),
+            file: row.id(),
+            name: row.text(),
+            created_at: row.long(),
+            is_deleted: row.bool(),
+            deleted_at: row.optional_long(),
+            purge_at: row.optional_long(),
+        }
+    }
+
+    /// `FileEntryInfo`.
+    pub fn show(&self) -> Message {
+        let mut message = Message::new();
+        message.id(1, self.id);
+        if self.directory != ROOT {
+            message.id(2, self.directory);
+        }
+        message.id(3, self.file);
+        message.text(4, &self.name);
+        message.time(5, self.created_at);
+        message
+    }
+}
+
+fn read_directories(rows: &Rows) -> Vec<Directory> {
+    let mut directories = Vec::with_capacity(rows.len());
+    for index in 0..rows.len() {
+        directories.push(Directory::read(&mut rows.row(index)));
+    }
+    directories
+}
+
+pub fn read_entries(rows: &Rows) -> Vec<Entry> {
+    let mut entries = Vec::with_capacity(rows.len());
+    for index in 0..rows.len() {
+        entries.push(Entry::read(&mut rows.row(index)));
+    }
+    entries
+}
+
+/// Queues the wait for everybody else who changes this owner's folders.
+pub fn push_lock(pg: &mut Connection, owner: i64) {
+    let key = format!("cloud-tree:{owner}");
+    pg.push("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[Parameter::Text(&key)]);
+}
+
+/// Starts a transaction that alone changes the owner's folders.
+#[unconfined]
+pub fn lock(pg: &mut Connection, owner: i64) -> Result<(), Failure> {
+    pg.begin();
+    push_lock(pg, owner);
+    pg.finish()?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn directory(pg: &mut Connection, id: Id) -> Result<Option<Directory>, Failure> {
+    let sql = format!(r#"SELECT {DIRECTORY} FROM "CloudDirectories" WHERE "Id" = $1"#);
+    let rows = pg.query(&sql, &[Parameter::Id(id)])?;
+    Ok(rows.first().map(|mut row| Directory::read(&mut row)))
+}
+
+/// A folder that has to exist and to be the owner's.
+#[unconfined]
+pub fn own_directory(pg: &mut Connection, id: Id, owner: i64) -> Result<Directory, Failure> {
+    match directory(pg, id)? {
+        None => failure::refuse(failure::DIRECTORY_NOT_FOUND),
+        Some(directory) if directory.owner != owner => failure::refuse(failure::CLOUD_ACCESS_DENIED),
+        Some(directory) => Ok(directory),
+    }
+}
+
+#[unconfined]
+pub fn has_directory_named(pg: &mut Connection, owner: i64, parent: Option<Id>, name: &str) -> Result<bool, Failure> {
+    let rows = pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "CloudDirectories"
+        WHERE "OwnerId" = $1 AND "ParentId" IS NOT DISTINCT FROM $2 AND "Name" = $3)"#,
+        &[Parameter::Long(owner), Parameter::OptionalId(parent), Parameter::Text(name)],
+    )?;
+    Ok(rows.scalar_bool())
+}
+
+/// Whether two folders of one name met despite our checks.
+pub fn name_conflict(failure: Failure) -> Failure {
+    if failure.violates(&["IX_CloudDirectories_OwnerId_Name", "IX_CloudDirectories_OwnerId_ParentId_Name"]) {
+        return Failure::Refused(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    failure.while_saving()
+}
+
+#[unconfined]
+pub fn insert_directory(pg: &mut Connection, directory: &Directory, system: i32) -> Result<(), Failure> {
+    pg.execute(
+        r#"INSERT INTO "CloudDirectories" ("Id", "OwnerId", "ParentId", "Name", "SystemKind", "InheritVisibility",
+            "HideFromGallery", "HideFromSearch", "EffectiveHideFromGallery", "EffectiveHideFromSearch",
+            "SizeVersion", "CreatedAt", "UpdatedAt")
+        VALUES ($1, $2, $3, $4, $5, $6, false, false, $7, $8, 0, $9, $10)"#,
+        &[
+            Parameter::Id(directory.id),
+            Parameter::Long(directory.owner),
+            Parameter::OptionalId(directory.parent),
+            Parameter::Text(&directory.name),
+            Parameter::Int(system),
+            Parameter::Bool(directory.inherits),
+            Parameter::Bool(directory.is_out_of_gallery),
+            Parameter::Bool(directory.is_out_of_search),
+            Parameter::Time(directory.created_at),
+            Parameter::Time(directory.updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn new_directory(owner: i64, parent: Option<&Directory>, name: &str) -> Directory {
+    let now = clock::now();
+    Directory {
+        id: id::new(),
+        owner,
+        parent: parent.map(|parent| parent.id),
+        name: name.to_string(),
+        inherits: true,
+        hides_from_gallery: false,
+        hides_from_search: false,
+        is_out_of_gallery: parent.is_some_and(|parent| parent.is_out_of_gallery),
+        is_out_of_search: parent.is_some_and(|parent| parent.is_out_of_search),
+        size: None,
+        size_version: 0,
+        icon: None,
+        color: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// The folder for a kind of media, and its usual name.
+pub fn system_folder(media: i32) -> (i32, &'static str) {
+    match media {
+        kinds::PHOTO => (kinds::PHOTOS, "Фото"),
+        kinds::VIDEO => (kinds::VIDEOS, "Видео"),
+        kinds::AUDIO => (kinds::MUSIC, "Музыка"),
+        _ => (kinds::OTHER_DOCUMENTS, "Другие документы"),
+    }
+}
+
+fn is_system_conflict(failure: &Failure) -> bool {
+    failure.violates(&["IX_CloudDirectories_OwnerId_Name", "IX_CloudDirectories_OwnerId_SystemKind"])
+}
+
+/// Finds the owner's folder for a kind of media, and otherwise makes one from a folder with its name or anew.
+/// Works inside a transaction.
+#[unconfined]
+pub fn ensure_system_directory(pg: &mut Connection, owner: i64, media: i32) -> Result<Id, Failure> {
+    let (system, usual_name) = system_folder(media);
+    loop {
+        let found = pg.query(
+            r#"SELECT "Id" FROM "CloudDirectories" WHERE "OwnerId" = $1 AND "SystemKind" = $2 LIMIT 1"#,
+            &[Parameter::Long(owner), Parameter::Int(system)],
+        )?;
+        if let Some(mut row) = found.first() {
+            return Ok(row.id());
+        }
+        let named = pg.query(
+            r#"SELECT "Id", "SystemKind" FROM "CloudDirectories"
+            WHERE "OwnerId" = $1 AND "ParentId" IS NULL AND "Name" = $2 LIMIT 1"#,
+            &[Parameter::Long(owner), Parameter::Text(usual_name)],
+        )?;
+        let named = named.first().map(|mut row| (row.id(), row.int()));
+
+        pg.run_script("SAVEPOINT ensure_system_directory")?;
+        let result = match named {
+            Some((id, kinds::PLAIN)) => pg
+                .execute(
+                    r#"UPDATE "CloudDirectories" SET "SystemKind" = $3, "UpdatedAt" = $5
+                    WHERE "Id" = $1 AND "OwnerId" = $2 AND "ParentId" IS NULL AND "Name" = $4 AND "SystemKind" = 0"#,
+                    &[
+                        Parameter::Id(id),
+                        Parameter::Long(owner),
+                        Parameter::Int(system),
+                        Parameter::Text(usual_name),
+                        Parameter::Time(clock::now()),
+                    ],
+                )
+                .map(|updated| if updated == 1 { Some(id) } else { None }),
+            _ => {
+                let mut name = usual_name.to_string();
+                if named.is_some() {
+                    name = unique_name(usual_name, |name| has_directory_named(pg, owner, None, name))?;
+                }
+                let directory = new_directory(owner, None, &name);
+                insert_directory(pg, &directory, system).map(|()| Some(directory.id))
+            }
+        };
+        match result {
+            Ok(id) => {
+                pg.run_script("RELEASE SAVEPOINT ensure_system_directory")?;
+                if let Some(id) = id {
+                    return Ok(id);
+                }
+            }
+            // Somebody else has made it meanwhile.
+            Err(failure) if is_system_conflict(&failure) => {
+                pg.run_script("ROLLBACK TO SAVEPOINT ensure_system_directory")?;
+            }
+            Err(failure) => return Err(failure.while_saving()),
+        }
+    }
+}
+
+/// `UniqueNameResolver`: adds ` (1)`, ` (2)`.. before the extension until the name is free.
+#[unconfined]
+pub fn unique_name<F: FnMut(&str) -> Result<bool, Failure> + Drop>(name: &str, mut is_taken: F) -> Result<String, Failure> {
+    if !is_taken(name)? {
+        return Ok(name.to_string());
+    }
+    let (stem, extension) = split_name(name);
+    for number in 1..1000 {
+        let candidate = format!("{stem} ({number}){extension}");
+        if !is_taken(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{stem} ({}){extension}", id::show_plain(id::new())))
+}
+
+/// Splits a name before its last dot, unless that is the first character.
+pub fn split_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(place) if place > 0 => name.split_at_checked(place).unwrap_or((name, "")),
+        _ => (name, ""),
+    }
+}
+
+#[unconfined]
+pub fn subdirectories(pg: &mut Connection, owner: i64, parent: Option<Id>) -> Result<Vec<Directory>, Failure> {
+    let sql = format!(
+        r#"SELECT {DIRECTORY} FROM "CloudDirectories"
+        WHERE "OwnerId" = $1 AND "ParentId" IS NOT DISTINCT FROM $2 ORDER BY "Name""#
+    );
+    Ok(read_directories(&pg.query(&sql, &[Parameter::Long(owner), Parameter::OptionalId(parent)])?))
+}
+
+/// A folder with all below it, parents before children. Empty if the folder isn't the owner's.
+#[unconfined]
+pub fn subtree(pg: &mut Connection, owner: i64, root: Id) -> Result<Vec<Directory>, Failure> {
+    let sql = format!(r#"SELECT {DIRECTORY} FROM "CloudDirectories" WHERE "Id" = $1 AND "OwnerId" = $2"#);
+    let mut all = read_directories(&pg.query(&sql, &[Parameter::Id(root), Parameter::Long(owner)])?);
+    let mut seen = HashMap::new();
+    let mut level: Vec<Id> = all.iter().map(|directory| directory.id).collect();
+    for id in &level {
+        seen.insert(*id, ());
+    }
+    let sql = format!(r#"SELECT {DIRECTORY} FROM "CloudDirectories" WHERE "OwnerId" = $1 AND "ParentId" = ANY ($2)"#);
+    while !level.is_empty() {
+        let children = read_directories(&pg.query(&sql, &[Parameter::Long(owner), Parameter::Ids(&level)])?);
+        level = Vec::new();
+        for child in children {
+            // What has been seen already tells of a cycle in damaged data.
+            if seen.insert(child.id, ()).is_none() {
+                level.push(child.id);
+                all.push(child);
+            }
+        }
+    }
+    Ok(all)
+}
+
+pub fn ids_of(directories: &[Directory]) -> Vec<Id> {
+    directories.iter().map(|directory| directory.id).collect()
+}
+
+/// How many live files lie in the folders, and how many bytes they have.
+#[unconfined]
+pub fn live_stats(pg: &mut Connection, owner: i64, directories: &[Id]) -> Result<(i64, i64), Failure> {
+    let rows = pg.query(
+        r#"SELECT count(*), coalesce(sum(f."Size"), 0)::bigint FROM "CloudFileEntries" e
+        JOIN "UploadedFiles" f ON f."Id" = e."FileId"
+        WHERE e."OwnerId" = $1 AND NOT e."IsDeleted" AND e."DirectoryId" = ANY ($2)"#,
+        &[Parameter::Long(owner), Parameter::Ids(directories)],
+    )?;
+    let mut row = rows.row(0);
+    Ok((row.long(), row.long()))
+}
+
+/// The sizes of folders with all below them: remembered ones, or counted anew and then remembered.
+#[unconfined]
+pub fn sizes(pg: &mut Connection, owner: i64, directories: &[Directory]) -> Result<HashMap<Id, i64>, Failure> {
+    let mut sizes = HashMap::new();
+    let mut stale = Vec::new();
+    let mut versions = Vec::new();
+    for directory in directories {
+        match directory.size {
+            Some(size) => {
+                sizes.insert(directory.id, size);
+            }
+            None => {
+                stale.push(directory.id);
+                versions.push(directory.size_version);
+            }
+        }
+    }
+    if stale.is_empty() {
+        return Ok(sizes);
+    }
+    let rows = pg.query(
+        r#"WITH RECURSIVE tree (top, id) AS (
+            SELECT t.id, t.id FROM unnest($2) AS t (id)
+            UNION
+            SELECT tree.top, d."Id" FROM tree JOIN "CloudDirectories" d ON d."ParentId" = tree.id AND d."OwnerId" = $1
+        ), live AS (
+            SELECT e."DirectoryId" AS id, sum(f."Size")::bigint AS size
+            FROM "CloudFileEntries" e JOIN "UploadedFiles" f ON f."Id" = e."FileId"
+            WHERE e."OwnerId" = $1 AND NOT e."IsDeleted" AND e."DirectoryId" IN (SELECT id FROM tree)
+            GROUP BY e."DirectoryId"
+        )
+        SELECT tree.top, coalesce(sum(live.size), 0)::bigint FROM tree LEFT JOIN live ON live.id = tree.id GROUP BY tree.top"#,
+        &[Parameter::Long(owner), Parameter::Ids(&stale)],
+    )?;
+    let mut totals = Vec::new();
+    for id in &stale {
+        let mut total = 0;
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            if row.id() == *id {
+                total = row.long();
+            }
+        }
+        totals.push(total);
+        sizes.insert(*id, total);
+    }
+    // A folder that changed since its version was read keeps its size unknown.
+    pg.execute(
+        r#"UPDATE "CloudDirectories" d SET "SubtreeSizeBytes" = t.size
+        FROM unnest($1, $2, $3) AS t (id, version, size) WHERE d."Id" = t.id AND d."SizeVersion" = t.version"#,
+        &[Parameter::Ids(&stale), Parameter::Longs(&versions), Parameter::Longs(&totals)],
+    )?;
+    Ok(sizes)
+}
+
+/// Queues forgetting the sizes of folders and of all above them, as something in them changes.
+pub fn push_touch(pg: &mut Connection, directories: &[Id]) {
+    let mut touched = Vec::new();
+    for id in directories {
+        if *id != ROOT && !touched.contains(id) {
+            touched.push(*id);
+        }
+    }
+    if touched.is_empty() {
+        return;
+    }
+    pg.push(
+        r#"WITH RECURSIVE up (id) AS (
+            SELECT t.id FROM unnest($1) AS t (id)
+            UNION
+            SELECT d."ParentId" FROM up JOIN "CloudDirectories" d ON d."Id" = up.id WHERE d."ParentId" IS NOT NULL
+        )
+        UPDATE "CloudDirectories" SET "SubtreeSizeBytes" = NULL, "SizeVersion" = "SizeVersion" + 1
+        WHERE "Id" IN (SELECT id FROM up)"#,
+        &[Parameter::Ids(&touched)],
+    );
+}
+
+/// The paths of folders from the root.
+#[unconfined]
+pub fn paths(pg: &mut Connection, owner: i64, directories: &[Id]) -> Result<HashMap<Id, String>, Failure> {
+    let rows = pg.query(
+        r#"WITH RECURSIVE up (id, parent, name) AS (
+            SELECT "Id", "ParentId", "Name" FROM "CloudDirectories" WHERE "OwnerId" = $1 AND "Id" = ANY ($2)
+            UNION
+            SELECT d."Id", d."ParentId", d."Name" FROM up JOIN "CloudDirectories" d ON d."Id" = up.parent AND d."OwnerId" = $1
+        )
+        SELECT id, parent, name FROM up"#,
+        &[Parameter::Long(owner), Parameter::Ids(directories)],
+    )?;
+    let mut known = HashMap::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let id = row.id();
+        known.insert(id, (row.optional_id(), row.text()));
+    }
+    let mut paths = HashMap::new();
+    for directory in directories {
+        let mut path = String::new();
+        let mut current = if *directory == ROOT { None } else { Some(*directory) };
+        let mut steps = 0usize;
+        while let Some(id) = current && steps < known.len() && let Some((parent, name)) = known.get(&id) {
+            path = format!("/{name}{path}");
+            current = *parent;
+            steps = steps.wrapping_add(1);
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        paths.insert(*directory, path);
+    }
+    Ok(paths)
+}
+
+#[unconfined]
+pub fn entry(pg: &mut Connection, id: Id) -> Result<Option<Entry>, Failure> {
+    let sql = format!(r#"SELECT {ENTRY} FROM "CloudFileEntries" WHERE "Id" = $1"#);
+    let rows = pg.query(&sql, &[Parameter::Id(id)])?;
+    Ok(rows.first().map(|mut row| Entry::read(&mut row)))
+}
+
+/// An entry that has to exist, to be the owner's and not to be in the trash.
+#[unconfined]
+pub fn own_entry(pg: &mut Connection, id: Id, owner: i64) -> Result<Entry, Failure> {
+    match entry(pg, id)? {
+        None => failure::refuse(failure::FILE_ENTRY_NOT_FOUND),
+        Some(entry) if entry.owner != owner => failure::refuse(failure::CLOUD_ACCESS_DENIED),
+        Some(entry) if entry.is_deleted => failure::refuse(failure::FILE_ENTRY_NOT_FOUND),
+        Some(entry) => Ok(entry),
+    }
+}
+
+#[unconfined]
+pub fn live_entries_by_ids(pg: &mut Connection, owner: i64, ids: &[Id]) -> Result<Vec<Entry>, Failure> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        r#"SELECT {ENTRY} FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "Id" = ANY ($2) AND NOT "IsDeleted""#
+    );
+    Ok(read_entries(&pg.query(&sql, &[Parameter::Long(owner), Parameter::Ids(ids)])?))
+}
+
+#[unconfined]
+pub fn live_entries_in(pg: &mut Connection, owner: i64, directories: &[Id]) -> Result<Vec<Entry>, Failure> {
+    let sql = format!(
+        r#"SELECT {ENTRY} FROM "CloudFileEntries"
+        WHERE "OwnerId" = $1 AND "DirectoryId" = ANY ($2) AND NOT "IsDeleted" ORDER BY "Name""#
+    );
+    Ok(read_entries(&pg.query(&sql, &[Parameter::Long(owner), Parameter::Ids(directories)])?))
+}
+
+/// The live entries of files, the newest first.
+#[unconfined]
+pub fn live_entries_of(pg: &mut Connection, owner: i64, files: &[Id]) -> Result<Vec<Entry>, Failure> {
+    let sql = format!(
+        r#"SELECT {ENTRY} FROM "CloudFileEntries"
+        WHERE "OwnerId" = $1 AND "FileId" = ANY ($2) AND NOT "IsDeleted" ORDER BY "CreatedAt" DESC"#
+    );
+    Ok(read_entries(&pg.query(&sql, &[Parameter::Long(owner), Parameter::Ids(files)])?))
+}
+
+#[unconfined]
+pub fn has_entry_named(pg: &mut Connection, owner: i64, directory: Id, name: &str) -> Result<bool, Failure> {
+    let rows = pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "CloudFileEntries"
+        WHERE "OwnerId" = $1 AND "DirectoryId" = $2 AND "Name" = $3 AND NOT "IsDeleted")"#,
+        &[Parameter::Long(owner), Parameter::Id(directory), Parameter::Text(name)],
+    )?;
+    Ok(rows.scalar_bool())
+}
+
+#[unconfined]
+pub fn is_attached(pg: &mut Connection, owner: i64, file: Id) -> Result<bool, Failure> {
+    let rows = pg.query(
+        r#"SELECT EXISTS (SELECT 1 FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "FileId" = $2 AND NOT "IsDeleted")"#,
+        &[Parameter::Long(owner), Parameter::Id(file)],
+    )?;
+    Ok(rows.scalar_bool())
+}
+
+#[unconfined]
+pub fn insert_entry(pg: &mut Connection, entry: &Entry) -> Result<(), Failure> {
+    pg.push(
+        r#"INSERT INTO "CloudFileEntries"
+            ("Id", "OwnerId", "DirectoryId", "FileId", "Name", "CreatedAt", "IsDeleted", "DeletedAt", "PurgeAt")
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+        &[
+            Parameter::Id(entry.id),
+            Parameter::Long(entry.owner),
+            Parameter::Id(entry.directory),
+            Parameter::Id(entry.file),
+            Parameter::Text(&entry.name),
+            Parameter::Time(entry.created_at),
+            Parameter::Bool(entry.is_deleted),
+            Parameter::OptionalTime(entry.deleted_at),
+            Parameter::OptionalTime(entry.purge_at),
+        ],
+    );
+    if !entry.is_deleted {
+        push_touch(pg, &[entry.directory]);
+    }
+    pg.finish().map_err(|failure| failure.while_saving())?;
+    Ok(())
+}
+
+/// Moves live entries to the trash. They are changed as the database is.
+#[unconfined]
+pub fn trash(pg: &mut Connection, entries: &mut [Entry]) -> Result<(), Failure> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let now = clock::now();
+    let purge_at = now.saturating_add(RETENTION);
+    let mut ids = Vec::new();
+    let mut directories = Vec::new();
+    for entry in entries {
+        entry.is_deleted = true;
+        entry.deleted_at = Some(now);
+        entry.purge_at = Some(purge_at);
+        ids.push(entry.id);
+        directories.push(entry.directory);
+    }
+    pg.push(
+        r#"UPDATE "CloudFileEntries" SET "IsDeleted" = true, "DeletedAt" = $2, "PurgeAt" = $3 WHERE "Id" = ANY ($1)"#,
+        &[Parameter::Ids(&ids), Parameter::Time(now), Parameter::Time(purge_at)],
+    );
+    push_touch(pg, &directories);
+    pg.finish().map_err(|failure| failure.while_saving())?;
+    Ok(())
+}

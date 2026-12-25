@@ -1,0 +1,432 @@
+//! The endpoints over HTTP/1.1: files are downloaded here, and parts of uploads come in.
+
+use crate::app::App;
+use crate::failure::{self, Failure};
+use crate::files;
+use crate::http::{COPY_SIZE, Head, Reply, Stream};
+use crate::id::{self, Id};
+use crate::json::Json;
+use crate::kinds;
+use crate::log;
+use crate::pg::Parameter;
+use crate::s3;
+use crate::text;
+use crate::uploads::{self, Coming};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const SOURCE: &str = "FilesController";
+const STACK_SIZE: usize = 262_144;
+const IDLE: Duration = Duration::from_secs(130);
+/// How much of a body that nobody wants is read so that the connection can live on.
+const MAX_UNREAD: i64 = 1_048_576;
+
+/// A request whose body has not been read yet.
+#[derive(Drop)]
+struct Request {
+    method: String,
+    path: String,
+    head: Head,
+    /// How much of the body is still to come.
+    left: i64,
+    /// Whether the client waits for our word before it sends the body.
+    is_waiting: bool,
+    is_last: bool,
+}
+
+/// What a request leads to besides a file.
+#[derive(Drop)]
+struct Answer {
+    status: u16,
+    content_type: &'static str,
+    headers: String,
+    body: String,
+}
+
+fn empty(status: u16) -> Answer {
+    Answer { status, content_type: "", headers: String::new(), body: String::new() }
+}
+
+fn as_json(status: u16, fields: Vec<(String, Json)>) -> Answer {
+    Answer {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: String::new(),
+        body: Json::Object(fields).show(),
+    }
+}
+
+fn error(status: u16, message: &str, code: Option<&str>) -> Answer {
+    let mut fields = vec![("error".to_string(), Json::Text(message.to_string()))];
+    if let Some(code) = code {
+        fields.push(("code".to_string(), Json::Text(code.to_string())));
+    }
+    as_json(status, fields)
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        415 => "Unsupported Media Type",
+        418 => "I'm a teapot",
+        _ => "Internal Server Error",
+    }
+}
+
+impl Request {
+    fn read(head: Head) -> Option<Request> {
+        let mut words = head.first.split(' ');
+        let method = words.next()?.to_string();
+        let path = words.next()?.split('?').next().unwrap_or("").to_string();
+        let version = words.next()?;
+        if !version.starts_with("HTTP/1.") {
+            return None;
+        }
+        let connection = head.get("connection").unwrap_or("").to_ascii_lowercase();
+        let is_last = if version == "HTTP/1.0" { connection != "keep-alive" } else { connection.contains("close") };
+        let is_waiting = head.get("expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue"));
+        // The end of a body of chunks isn't looked for, as no endpoint takes one.
+        let left = if head.is_chunked() { i64::MAX } else { head.length().unwrap_or(0) };
+        Some(Request { method, path, head, left, is_waiting, is_last })
+    }
+
+    #[unconfined]
+    fn take(&mut self, stream: &mut Stream, space: &mut [u8]) -> usize {
+        if self.is_waiting {
+            self.is_waiting = false;
+            stream.send(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        let count = usize::try_from(self.left).unwrap_or(usize::MAX).min(space.len());
+        let taken = match space.get_mut(..count) {
+            Some(space) if count > 0 => stream.take(space),
+            _ => 0,
+        };
+        self.left = self.left.saturating_sub(i64::try_from(taken).unwrap_or(0));
+        taken
+    }
+}
+
+/// `bytes 0-99/200`, where all numbers have to be known.
+fn read_content_range(value: &str) -> Option<(i64, i64, i64)> {
+    let (unit, range) = value.trim().split_once(" ")?;
+    if unit.is_empty() {
+        return None;
+    }
+    let (range, total) = range.split_once("/")?;
+    let (start, end) = range.split_once("-")?;
+    let (start, end) = (text::parse_digits(start.trim())?, text::parse_digits(end.trim())?);
+    let total = text::parse_digits(total.trim())?;
+    if start > end || end >= total { None } else { Some((start, end, total)) }
+}
+
+#[unconfined]
+fn receive_part(app: &App, stream: &mut Stream, request: &mut Request, session: Id, number: i32) -> Answer {
+    let content_type = request.head.get("content-type").unwrap_or("").to_ascii_lowercase();
+    if !content_type.starts_with(kinds::OCTET_STREAM) {
+        return error(415, "Части принимаются только как application/octet-stream.", None);
+    }
+    let range = read_content_range(request.head.get("content-range").unwrap_or(""));
+    let length = if request.head.is_chunked() { None } else { request.head.length() };
+    let (Some((start, end, total)), Some(length)) = (range, length) else {
+        return error(400, "Требуется корректный Content-Range.", None);
+    };
+    let token = request.head.get("x-upload-token").unwrap_or("").to_string();
+    let coming = Coming { session, token, number, start, end, total, length };
+    match uploads::take_part(app, &coming, |space: &mut [u8]| request.take(stream, space)) {
+        Ok(size) => {
+            app.metrics.increment("upload_parts_total");
+            app.metrics.add("upload_part_bytes_total", size);
+            as_json(
+                200,
+                vec![
+                    ("partNumber".to_string(), Json::Number(number.to_string())),
+                    ("size".to_string(), Json::Number(size.to_string())),
+                ],
+            )
+        }
+        Err(failure) => {
+            let status = if failure.is(failure::UPLOAD_SESSION_NOT_FOUND) {
+                404
+            } else if failure.is(failure::UPLOAD_TOKEN_INVALID) {
+                401
+            } else if matches!(&failure, Failure::Refused(_) | Failure::Detailed(_, _, _)) {
+                409
+            } else {
+                log::error(SOURCE, &format!("Не удалось принять часть upload-сессии. {}", failure.message()));
+                return empty(500);
+            };
+            error(status, &failure.message(), Some(failure.code()))
+        }
+    }
+}
+
+/// The one range `bytes=from-[to]` that a client asks for. Any others are ignored.
+fn read_range(value: &str) -> Option<(i64, Option<i64>)> {
+    let (unit, range) = value.trim().split_once("=")?;
+    let (start, end) = range.split_once("-")?;
+    if unit.trim().is_empty() {
+        return None;
+    }
+    let start = text::parse_digits(start.trim())?;
+    if end.trim().is_empty() {
+        return Some((start, None));
+    }
+    let end = text::parse_digits(end.trim())?;
+    if start > end { None } else { Some((start, Some(end))) }
+}
+
+/// A file that is about to be sent.
+#[derive(Drop)]
+struct Download {
+    reply: Reply,
+    name: String,
+    content_type: &'static str,
+    size: i64,
+    /// Where a part of the file starts, and how long the file is.
+    range: Option<(i64, i64)>,
+}
+
+/// The file that an address leads to: a picture of a user or a preview by its own identifier, any other by a
+/// temporary one. The error has whether the file is only not ready.
+#[unconfined]
+fn find(app: &App, id: Id) -> Result<files::File, (bool, String)> {
+    let fail = |failure: Failure| (false, failure.message());
+    let nothing = || (false, "Файл не найден".to_string());
+    let mut lease = app.open().map_err(fail)?;
+    let pg = lease.pg();
+    let columns = files::COLUMNS;
+    // One query for all three cases. A link is never looked at if there is a file with its identifier.
+    let sql = format!(
+        r#"SELECT {columns}, false, EXISTS (SELECT 1 FROM "FilePreviews" p WHERE p."PreviewFileId" = f."Id"),
+            coalesce((SELECT o."UploadedAt" IS NOT NULL AND coalesce(o."Etag", '') <> '' FROM "FilePreviews" p
+                JOIN "UploadedFiles" o ON o."Id" = p."OriginalFileId" WHERE p."PreviewFileId" = f."Id"
+                ORDER BY o."UploadedAt" IS NOT NULL AND coalesce(o."Etag", '') <> '' DESC LIMIT 1), false)
+        FROM "UploadedFiles" f WHERE f."Id" = $1
+        UNION ALL
+        SELECT {columns}, true, false, false FROM "TempFiles" t JOIN "UploadedFiles" f ON f."Id" = t."OriginalFileId"
+        WHERE t."Id" = $1 AND t."ExpiresAt" > $2"#
+    );
+    let rows = pg.query(&sql, &[Parameter::Id(id), Parameter::Time(crate::clock::now())]).map_err(fail)?;
+    let Some(mut row) = rows.first() else { return Err(nothing()) };
+    let file = files::File::read(&mut row);
+    let (is_link, is_preview, has_original) = (row.bool(), row.bool(), row.bool());
+    if is_preview && !has_original {
+        return Err((true, "Оригинал файла ещё не готов".to_string()));
+    }
+    if !is_link && !is_preview && file.kind != kinds::USER_AVATAR {
+        return Err(nothing());
+    }
+    if !file.is_ready() {
+        return Err((true, "Файл ещё не был загружен".to_string()));
+    }
+    Ok(file)
+}
+
+#[unconfined]
+fn open(app: &App, id: Id, range: Option<(i64, Option<i64>)>) -> Result<Download, (bool, String)> {
+    let file = find(app, id)?;
+    let fail = |failure: Failure| (false, failure.message());
+    let stored = file.name();
+    let profile = app.storage.read_profile(Some(&file.profile), file.kind, file.media).map_err(fail)?;
+    let key = id::show(file.id);
+    let mut name = s3::file_name(stored).to_string();
+    if text::is_blank(&name) {
+        name = format!("{key}{}", text::to_lower(kinds::extension(stored)));
+    }
+    let content_type = kinds::content_type(stored);
+    if let Some((start, end)) = range {
+        let last = file.size.saturating_sub(1);
+        let end = end.unwrap_or(last).min(last);
+        if start <= end {
+            let reply = app.storage.get(&profile, &key, Some((start, end))).map_err(fail)?;
+            let size = reply.head.length().unwrap_or(0);
+            return Ok(Download { reply, name, content_type, size, range: Some((start, file.size)) });
+        }
+    }
+    let reply = app.storage.get(&profile, &key, None).map_err(fail)?;
+    let size = reply.head.length().unwrap_or(file.size);
+    Ok(Download { reply, name, content_type, size, range: None })
+}
+
+fn is_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// `ContentDispositionHeaderValue.SetHttpFileName`.
+fn disposition(name: &str) -> String {
+    let mut plain = String::new();
+    for character in name.chars() {
+        let is_shown = matches!(character, ' '..='~');
+        for _ in 0..character.len_utf16() {
+            plain.push(if is_shown { character } else { '_' });
+        }
+    }
+    if !plain.as_bytes().iter().all(|byte| is_token(*byte)) {
+        plain = format!("\"{}\"", plain.replace("\\", "\\\\").replace("\"", "\\\""));
+    }
+    let mut encoded = String::new();
+    for byte in name.as_bytes() {
+        if is_token(*byte) && !b"%'*".contains(byte) {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    format!("attachment; filename={plain}; filename*=UTF-8''{encoded}")
+}
+
+/// Sends a file. Gives whether all of it has arrived.
+#[unconfined]
+fn send_file(app: &App, stream: &mut Stream, download: Download, is_last: bool) -> bool {
+    let Download { mut reply, name, content_type, size, range } = download;
+    let status = if range.is_some() { 206 } else { 200 };
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Length: {size}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Disposition: {}\r\n",
+        reason(status),
+        disposition(&name)
+    );
+    if let Some((start, total)) = range {
+        let end = start.saturating_add(size).saturating_sub(1);
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    head.push_str(if is_last { "Connection: close\r\n\r\n" } else { "\r\n" });
+    // The head goes out together with the first bytes.
+    let mut space = vec![0u8; COPY_SIZE.min(usize::try_from(size).unwrap_or(0).max(1)).saturating_add(head.len())];
+    let mut start = head.len();
+    if let Some(place) = space.get_mut(..start) {
+        place.copy_from_slice(head.as_bytes());
+    }
+    loop {
+        let count = match space.get_mut(start..) {
+            Some(place) => match reply.read(place) {
+                Ok(count) => count,
+                Err(failure) => {
+                    log::warning(SOURCE, &format!("Скачивание файла прервано. {}", failure.message()));
+                    return false;
+                }
+            },
+            None => 0,
+        };
+        let filled = start.saturating_add(count);
+        if filled > 0 && !stream.send(space.get(..filled).unwrap_or(&[])) {
+            return false;
+        }
+        if count == 0 {
+            app.storage.finish(reply);
+            return true;
+        }
+        start = 0;
+    }
+}
+
+#[unconfined]
+fn send(stream: &mut Stream, answer: &Answer, is_last: bool) -> bool {
+    let mut head = format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\n", answer.status, reason(answer.status), answer.body.len());
+    if !answer.content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {}\r\n", answer.content_type));
+    }
+    head.push_str(&answer.headers);
+    head.push_str(if is_last { "Connection: close\r\n\r\n" } else { "\r\n" });
+    head.push_str(&answer.body);
+    stream.send(head.as_bytes())
+}
+
+/// Answers a request. Gives whether another one can follow.
+#[unconfined]
+fn answer(app: &App, stream: &mut Stream, request: &mut Request) -> bool {
+    let path = request.path.trim_matches('/').to_string();
+    let parts: Vec<&str> = path.split('/').collect();
+    let first = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+    let is = |method: &str| request.method.as_str() == method;
+    let answer = match (first.as_str(), parts.get(1..).unwrap_or(&[])) {
+        ("download", [file]) if is("GET") => {
+            let range = read_range(request.head.get("range").unwrap_or(""));
+            match open(app, id::parse(file).unwrap_or(id::EMPTY), range) {
+                Ok(download) => {
+                    let is_last = request.is_last || request.left > 0;
+                    return send_file(app, stream, download, is_last) && !is_last;
+                }
+                Err((is_early, message)) => Answer {
+                    status: 404,
+                    content_type: "text/plain; charset=utf-8",
+                    headers: String::new(),
+                    body: if is_early { message } else { format!("Ошибка при скачивании файла: {message}") },
+                },
+            }
+        }
+        ("file-upload", [session, middle, number]) if middle.eq_ignore_ascii_case("parts") => {
+            match (id::parse(session), text::parse_int(number)) {
+                (Some(_), Some(_)) if !is("PUT") => {
+                    Answer { headers: "Allow: PUT\r\n".to_string(), ..empty(405) }
+                }
+                (Some(session), Some(number)) => receive_part(app, stream, request, session, number),
+                _ => empty(404),
+            }
+        }
+        ("upload", [file]) if is("POST") && id::parse(file).is_some() => {
+            request.is_last = true;
+            error(
+                418,
+                "Загрузка через этот адрес больше не поддерживается, используйте Upload 2.0 (CreateUploadSession).",
+                Some("legacy_upload_removed"),
+            )
+        }
+        _ => empty(404),
+    };
+    let is_last = request.is_last || request.left > MAX_UNREAD || (request.is_waiting && request.left > 0);
+    if !send(stream, &answer, is_last) {
+        return false;
+    }
+    // Were the connection closed at once, the client might lose our answer.
+    if is_last {
+        let _ = stream.socket.shutdown(std::net::Shutdown::Write);
+        let _ = stream.socket.set_read_timeout(Some(Duration::from_secs(5)));
+    }
+    let mut space = vec![0u8; if request.left > 0 { 65_536 } else { 0 }];
+    let mut wasted = 0i64;
+    while request.left > 0 && wasted < 16 * MAX_UNREAD {
+        request.is_waiting = false;
+        let count = request.take(stream, &mut space);
+        if count == 0 {
+            return false;
+        }
+        wasted = wasted.saturating_add(i64::try_from(count).unwrap_or(0));
+    }
+    !is_last
+}
+
+#[unconfined]
+fn serve(app: &App, socket: TcpStream) {
+    let _ = socket.set_nodelay(true);
+    let _ = socket.set_read_timeout(Some(IDLE));
+    let _ = socket.set_write_timeout(Some(IDLE));
+    let mut stream = Stream::new(socket);
+    while let Some(head) = stream.head() {
+        let Some(mut request) = Request::read(head) else { return };
+        if !answer(app, &mut stream, &mut request) {
+            return;
+        }
+    }
+}
+
+#[unconfined]
+pub fn listen(listener: TcpListener, app: &Arc<App>) {
+    let app = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let app = app.clone();
+                thread::spawn_detached_with_stack(STACK_SIZE, move || serve(&app, socket));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    });
+}

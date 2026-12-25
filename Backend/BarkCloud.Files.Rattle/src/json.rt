@@ -1,0 +1,321 @@
+//! JSON, as far as messages, tokens and stored settings need it.
+
+use crate::text;
+
+#[derive(Drop, Clone)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// As it was written.
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+static NULL: Json = Json::Null;
+const MAX_DEPTH: usize = 64;
+
+#[derive(Drop)]
+struct Parser<'a> {
+    text: &'a str,
+    place: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.place).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.place = self.place.wrapping_add(1);
+        }
+    }
+
+    fn accept(&mut self, byte: u8) -> bool {
+        self.skip_space();
+        let is_next = self.peek() == Some(byte);
+        if is_next {
+            self.place = self.place.wrapping_add(1);
+        }
+        is_next
+    }
+
+    fn accept_word(&mut self, word: &str) -> Option<()> {
+        let rest = self.text.get(self.place..)?;
+        if !rest.starts_with(word) {
+            return None;
+        }
+        self.place = self.place.wrapping_add(word.len());
+        Some(())
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.skip_space();
+        match self.peek()? {
+            b'{' => {
+                self.place = self.place.wrapping_add(1);
+                let mut fields = Vec::new();
+                if self.accept(b'}') {
+                    return Some(Json::Object(fields));
+                }
+                loop {
+                    self.skip_space();
+                    let name = self.string()?;
+                    if !self.accept(b':') {
+                        return None;
+                    }
+                    fields.push((name, self.value(depth.wrapping_add(1))?));
+                    if self.accept(b'}') {
+                        return Some(Json::Object(fields));
+                    }
+                    if !self.accept(b',') {
+                        return None;
+                    }
+                }
+            }
+            b'[' => {
+                self.place = self.place.wrapping_add(1);
+                let mut items = Vec::new();
+                if self.accept(b']') {
+                    return Some(Json::List(items));
+                }
+                loop {
+                    items.push(self.value(depth.wrapping_add(1))?);
+                    if self.accept(b']') {
+                        return Some(Json::List(items));
+                    }
+                    if !self.accept(b',') {
+                        return None;
+                    }
+                }
+            }
+            b'"' => Some(Json::Text(self.string()?)),
+            b't' => {
+                self.accept_word("true")?;
+                Some(Json::Bool(true))
+            }
+            b'f' => {
+                self.accept_word("false")?;
+                Some(Json::Bool(false))
+            }
+            b'n' => {
+                self.accept_word("null")?;
+                Some(Json::Null)
+            }
+            _ => {
+                let start = self.place;
+                while matches!(self.peek(), Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')) {
+                    self.place = self.place.wrapping_add(1);
+                }
+                let number = self.text.get(start..self.place)?;
+                number.parse::<f64>().ok()?;
+                Some(Json::Number(number.to_string()))
+            }
+        }
+    }
+
+    fn unit(&mut self) -> Option<u32> {
+        let mut unit = 0u32;
+        for _ in 0..4 {
+            unit = unit.wrapping_mul(16).wrapping_add(char::from(self.peek()?).to_digit(16)?);
+            self.place = self.place.wrapping_add(1);
+        }
+        Some(unit)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.place = self.place.wrapping_add(1);
+        let mut found = String::new();
+        loop {
+            let start = self.place;
+            while !matches!(self.peek()?, b'"' | b'\\') {
+                self.place = self.place.wrapping_add(1);
+            }
+            found.push_str(self.text.get(start..self.place)?);
+            let is_end = self.peek()? == b'"';
+            self.place = self.place.wrapping_add(1);
+            if is_end {
+                return Some(found);
+            }
+            let escaped = self.peek()?;
+            self.place = self.place.wrapping_add(1);
+            match escaped {
+                b'n' => found.push('\n'),
+                b't' => found.push('\t'),
+                b'r' => found.push('\r'),
+                b'b' => found.push('\u{8}'),
+                b'f' => found.push('\u{c}'),
+                b'u' => {
+                    let mut code = self.unit()?;
+                    if (0xd800..0xdc00).contains(&code) && self.accept_word("\\u").is_some() {
+                        let second = self.unit()?;
+                        code = 0x10000u32
+                            .wrapping_add((code & 0x3ff).wrapping_shl(10))
+                            .wrapping_add(second & 0x3ff);
+                    }
+                    found.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                }
+                b'"' | b'\\' | b'/' => found.push(char::from(escaped)),
+                _ => return None,
+            }
+        }
+    }
+}
+
+impl Json {
+    /// Writes it without spaces.
+    pub fn show(&self) -> String {
+        let mut out = String::new();
+        self.push(&mut out);
+        out
+    }
+
+    fn push(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Json::Number(number) => out.push_str(number),
+            Json::Text(text) => text::push_json(out, text),
+            Json::List(items) => {
+                let mut mark = '[';
+                for item in items {
+                    out.push(mark);
+                    item.push(out);
+                    mark = ',';
+                }
+                out.push_str(if mark == ',' { "]" } else { "[]" });
+            }
+            Json::Object(fields) => {
+                let mut mark = '{';
+                for (name, value) in fields {
+                    out.push(mark);
+                    text::push_json(out, name);
+                    out.push(':');
+                    value.push(out);
+                    mark = ',';
+                }
+                out.push_str(if mark == ',' { "}" } else { "{}" });
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Json> {
+        let mut parser = Parser { text, place: 0 };
+        let value = parser.value(0)?;
+        parser.skip_space();
+        if parser.place == text.len() { Some(value) } else { None }
+    }
+
+    /// The field of an object, or null. As in the original, the case of a name doesn't matter.
+    pub fn get(&self, name: &str) -> &Json {
+        if let Json::Object(fields) = self {
+            for (field, value) in fields {
+                if field.eq_ignore_ascii_case(name) {
+                    return value;
+                }
+            }
+        }
+        &NULL
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Json::Null)
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Json::Text(text) => text.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn optional_text(&self) -> Option<String> {
+        match self {
+            Json::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn long(&self) -> Option<i64> {
+        match self {
+            Json::Number(number) => match number.parse::<i64>() {
+                Ok(number) => Some(number),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn int(&self) -> Option<i32> {
+        i32::try_from(self.long()?).ok()
+    }
+
+    pub fn double(&self) -> Option<f64> {
+        match self {
+            Json::Number(number) => number.parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn items(&self) -> &[Json] {
+        match self {
+            Json::List(items) => items.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn fields(&self) -> &[(String, Json)] {
+        match self {
+            Json::Object(fields) => fields.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// The text of a claim, which may be a number too.
+    pub fn as_claim(&self) -> Option<String> {
+        match self {
+            Json::Text(text) => Some(text.clone()),
+            Json::Number(number) => Some(number.clone()),
+            Json::Bool(value) => Some(if *value { "true".to_string() } else { "false".to_string() }),
+            _ => None,
+        }
+    }
+}
+
+/// A list of texts, as `System.Text.Json` writes it.
+pub fn show_texts(texts: &[String]) -> String {
+    let mut out = "[".to_string();
+    for text in texts {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        text::push_json(&mut out, text);
+    }
+    out.push(']');
+    out
+}
+
+pub fn read_texts(json: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(list) = Json::parse(json) {
+        for item in list.items() {
+            found.push(item.text().to_string());
+        }
+    }
+    found
+}

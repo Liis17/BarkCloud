@@ -1,0 +1,926 @@
+//! Messages between services, with the envelopes, exchanges and queues of MassTransit, its transactional outbox,
+//! and the schedule that Quartz keeps in our database.
+
+use crate::amqp::{Delivery, Input, Link, Outgoing, Settings, Value};
+use crate::app::App;
+use crate::clock;
+use crate::config::{Config, variable};
+use crate::failure::Failure;
+use crate::id::{self, Id};
+use crate::json::Json;
+use crate::log;
+use crate::pg::{Connection, Parameter};
+use crate::pipeline;
+use crate::text;
+use crate::workers;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+const SOURCE: &str = "Bus";
+const STACK_SIZE: usize = 1_048_576;
+const CONTENT_TYPE: &str = "application/vnd.masstransit+json";
+
+const UPLOADS: &str = "process-uploaded-file";
+const DELETED_USERS: &str = "user-deleted-files";
+const SCHEDULER: &str = "files-upload-scheduler";
+const UPLOADED_FILE: &str = "BarkCloud.Shared.Queue.Files:ProcessUploadedFile";
+const DELETED_USER: &str = "BarkCloud.Shared.Queue.Users:UserDeleted";
+const SCHEDULE: &str = "MassTransit.Scheduling:ScheduleMessage";
+const UNSCHEDULE: &str = "MassTransit.Scheduling:CancelScheduledMessage";
+const URN: &str = "urn:message:";
+
+const UPLOADS_CHANNEL: u16 = 2;
+const USERS_CHANNEL: u16 = 3;
+const SCHEDULER_CHANNEL: u16 = 4;
+/// How many files are processed at a time.
+const UPLOAD_WORKERS: u16 = 2;
+/// When a file is tried again, in seconds.
+const RETRIES: [i64; 4] = [10, 60, 300, 900];
+/// How often work that nobody told us of is looked for, in seconds.
+const POLL: u64 = 10;
+const BATCH: usize = 32;
+
+#[derive(Drop)]
+struct Job {
+    link: Arc<Link>,
+    delivery: Delivery,
+}
+
+/// Threads wait here for jobs.
+#[derive(Drop)]
+struct Jobs {
+    waiting: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+}
+
+impl Jobs {
+    fn new() -> Jobs {
+        Jobs { waiting: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    }
+
+    #[unconfined]
+    fn add(&self, job: Job) {
+        self.waiting.lock().push_back(job);
+        self.changed.notify_one();
+    }
+
+    #[unconfined]
+    fn next(&self) -> Job {
+        loop {
+            let mut waiting = self.waiting.lock();
+            if let Some(job) = waiting.pop_front() {
+                return job;
+            }
+            let listener = self.changed.listen();
+            waiting.unlock();
+            listener.wait();
+        }
+    }
+}
+
+/// Tells a thread that there may be something to do.
+#[derive(Drop)]
+struct Signal {
+    is_set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn new() -> Signal {
+        Signal { is_set: Mutex::new(false), changed: Condvar::new() }
+    }
+
+    #[unconfined]
+    fn set(&self) {
+        *self.is_set.lock() = true;
+        self.changed.notify_all();
+    }
+
+    #[unconfined]
+    fn wait(&self) {
+        loop {
+            let mut is_set = self.is_set.lock();
+            if *is_set {
+                *is_set = false;
+                return;
+            }
+            let listener = self.changed.listen();
+            is_set.unlock();
+            listener.wait();
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Bus {
+    settings: Settings,
+    /// `rabbitmq://host/vhost`.
+    address: String,
+    /// The address that we give as ours.
+    source: String,
+    link: Mutex<Option<Arc<Link>>>,
+    uploads: Jobs,
+    others: Jobs,
+    outbox: Signal,
+    schedule: Signal,
+}
+
+impl Bus {
+    pub fn new(config: &Config) -> Bus {
+        let settings = Settings {
+            host: config.text("RabbitMQ:Host"),
+            port: 5672,
+            virtual_host: config.text("RabbitMQ:VirtualHost"),
+            username: config.text("RabbitMQ:Username"),
+            password: config.text("RabbitMQ:Password"),
+        };
+        let host = text::trim_slashes(&settings.virtual_host);
+        let address =
+            if host.is_empty() { format!("rabbitmq://{}", settings.host) } else { format!("rabbitmq://{}/{host}", settings.host) };
+        let source = format!("{address}/bark-files-bus-{}?temporary=true", id::show_plain(id::new()));
+        Bus {
+            settings,
+            address,
+            source,
+            link: Mutex::new(None),
+            uploads: Jobs::new(),
+            others: Jobs::new(),
+            outbox: Signal::new(),
+            schedule: Signal::new(),
+        }
+    }
+
+    /// Has the outbox delivered soon.
+    #[unconfined]
+    pub fn deliver(&self) {
+        self.outbox.set();
+    }
+
+    #[unconfined]
+    fn link(&self) -> Option<Arc<Link>> {
+        match &*self.link.lock() {
+            Some(link) if !link.is_closed() => Some(link.clone()),
+            _ => None,
+        }
+    }
+}
+
+// Envelopes
+
+fn text_or_null(text: Option<&str>) -> Json {
+    match text {
+        Some(text) => Json::Text(text.to_string()),
+        None => Json::Null,
+    }
+}
+
+fn field(name: &str, value: Json) -> (String, Json) {
+    (name.to_string(), value)
+}
+
+fn host() -> Json {
+    Json::Object(vec![
+        field("machineName", Json::Text(variable("HOSTNAME").unwrap_or("files".to_string()))),
+        field("processName", Json::Text("BarkCloud.Files".to_string())),
+        field("processId", Json::Number("1".to_string())),
+        field("assembly", Json::Text("BarkCloud.Files".to_string())),
+        field("assemblyVersion", Json::Text("1.0.0.0".to_string())),
+        field("frameworkVersion", Json::Text("10.0.0".to_string())),
+        field("massTransitVersion", Json::Text("8.5.2.0".to_string())),
+        field("operatingSystemVersion", Json::Text("Unix".to_string())),
+    ])
+}
+
+/// What an envelope says besides its message.
+#[derive(Clone, Copy)]
+struct Envelope<'a> {
+    id: Id,
+    conversation: &'a str,
+    source: &'a str,
+    destination: Option<&'a str>,
+    kind: &'a str,
+}
+
+fn wrap(envelope: Envelope<'_>, message: Json, headers: Vec<(String, Json)>) -> Json {
+    Json::Object(vec![
+        field("messageId", Json::Text(id::show(envelope.id))),
+        field("requestId", Json::Null),
+        field("correlationId", Json::Null),
+        field("conversationId", Json::Text(envelope.conversation.to_string())),
+        field("initiatorId", Json::Null),
+        field("sourceAddress", Json::Text(envelope.source.to_string())),
+        field("destinationAddress", text_or_null(envelope.destination)),
+        field("responseAddress", Json::Null),
+        field("faultAddress", Json::Null),
+        field("messageType", Json::List(vec![Json::Text(format!("{URN}{}", envelope.kind))])),
+        field("message", message),
+        field("expirationTime", Json::Null),
+        field("sentTime", Json::Text(clock::iso(clock::now()))),
+        field("headers", Json::Object(headers)),
+        field("host", host()),
+    ])
+}
+
+/// The headers of an envelope as those of the transport.
+fn as_values(headers: &[(String, Json)]) -> Vec<(String, Value)> {
+    let mut values = Vec::new();
+    for (name, value) in headers {
+        match value {
+            Json::Text(text) => values.push((name.clone(), Value::Text(text.clone()))),
+            Json::Number(_) => values.push((name.clone(), Value::Long(value.long().unwrap_or(0)))),
+            _ => {}
+        }
+    }
+    values
+}
+
+/// The exchange that an address such as `rabbitmq://host/vhost/name?bind=true` or `queue:name` leads to.
+fn exchange_of(address: &str) -> &str {
+    let path = address.split('?').next().unwrap_or("");
+    let name = path.rsplit('/').next().unwrap_or("");
+    for scheme in ["queue:", "exchange:", "topic:"] {
+        if let Some(name) = name.strip_prefix(scheme) {
+            return name;
+        }
+    }
+    name
+}
+
+// The outbox
+
+/// Puts a message into the outbox, in the transaction in which the session is changed.
+#[unconfined]
+pub fn enqueue_upload(app: &App, pg: &mut Connection, session: Id) -> Result<(), Failure> {
+    let bus = &app.bus;
+    let message = Json::Object(vec![field("sessionId", Json::Text(id::show(session)))]);
+    let (key, outbox, conversation) = (id::new(), id::new(), id::new());
+    let destination = format!("{}/{UPLOADED_FILE}", bus.address);
+    let envelope = Envelope {
+        id: key,
+        conversation: &id::show(conversation),
+        source: &bus.source,
+        destination: Some(&destination),
+        kind: UPLOADED_FILE,
+    };
+    let body = wrap(envelope, message, Vec::new()).show();
+    let now = clock::now();
+    pg.push(
+        r#"INSERT INTO "OutboxState" ("OutboxId", "LockId", "Created")
+        VALUES ($1, '00000000-0000-0000-0000-000000000000', $2)"#,
+        &[Parameter::Id(outbox), Parameter::Time(now)],
+    );
+    pg.push(
+        r#"INSERT INTO "OutboxMessage" ("SentTime", "Headers", "Properties", "OutboxId", "MessageId", "ContentType",
+            "MessageType", "Body", "ConversationId", "SourceAddress", "DestinationAddress")
+        VALUES ($1, '{}', $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+        &[
+            Parameter::Time(now),
+            Parameter::Text(&format!("{{\"RMQ-Exchange\":\"{UPLOADED_FILE}\"}}")),
+            Parameter::Id(outbox),
+            Parameter::Id(key),
+            Parameter::Text(CONTENT_TYPE),
+            Parameter::Text(&format!("{URN}{UPLOADED_FILE}")),
+            Parameter::Text(&body),
+            Parameter::Id(conversation),
+            Parameter::Text(&bus.source),
+            Parameter::Text(&destination),
+        ],
+    );
+    pg.finish()?;
+    Ok(())
+}
+
+/// Delivers some of what lies in the outbox. Gives how many transactions it was from.
+#[unconfined]
+fn empty_outbox(app: &App, link: &Link) -> Result<usize, Failure> {
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.begin();
+    let sql = format!(r#"SELECT "OutboxId" FROM "OutboxState" ORDER BY "Created" LIMIT {BATCH} FOR UPDATE SKIP LOCKED"#);
+    let found = pg.query(&sql, &[])?.all_ids();
+    if found.is_empty() {
+        pg.commit()?;
+        return Ok(0);
+    }
+    let of_found = [Parameter::Ids(&found)];
+    let rows = pg.query(
+        r#"SELECT "MessageId", "ContentType", "Headers", "DestinationAddress", "Body" FROM "OutboxMessage"
+        WHERE "OutboxId" = ANY ($1) ORDER BY "SequenceNumber""#,
+        &of_found,
+    )?;
+    let mut messages = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let message_id = id::show(row.id());
+        let content_type = row.text();
+        let headers = match Json::parse(&row.text()) {
+            Some(headers) => as_values(headers.fields()),
+            None => Vec::new(),
+        };
+        let destination = row.text();
+        messages.push(Outgoing {
+            exchange: exchange_of(&destination).to_string(),
+            content_type,
+            message_id,
+            headers,
+            body: row.text(),
+        });
+    }
+    if !messages.is_empty() {
+        link.publish(&messages)?;
+    }
+    pg.push(r#"DELETE FROM "OutboxMessage" WHERE "OutboxId" = ANY ($1)"#, &of_found);
+    pg.push(r#"DELETE FROM "OutboxState" WHERE "OutboxId" = ANY ($1)"#, &of_found);
+    pg.finish()?;
+    pg.commit()?;
+    Ok(found.len())
+}
+
+#[unconfined]
+fn deliver_outbox(app: &Arc<App>) {
+    loop {
+        app.bus.outbox.wait();
+        while let Some(link) = app.bus.link() {
+            match empty_outbox(app, &link) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(failure) => {
+                    log::error(SOURCE, &format!("Не удалось доставить сообщения из outbox. {}", failure.message()));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// The schedule
+
+const SCHEDULER_NAME: &str = "BarkCloud.Files.UploadScheduler";
+/// How long a scheduler of the original may be silent before its work is taken over, in ticks.
+const SILENCE: i64 = 60 * TICKS;
+/// A second in the ticks of .NET.
+const TICKS: i64 = 10_000_000;
+/// The start of our time in ticks.
+const EPOCH_TICKS: i64 = 630_822_816_000_000_000;
+
+fn to_ticks(micros: i64) -> i64 {
+    micros.saturating_mul(10).saturating_add(EPOCH_TICKS)
+}
+
+fn from_ticks(ticks: i64) -> i64 {
+    ticks.saturating_sub(EPOCH_TICKS) / 10
+}
+
+/// Reads `2026-12-25T05:53:01.0262032Z`.
+fn read_time(text: &str) -> Option<i64> {
+    let (date, time) = text.trim_end_matches('Z').split_once("T")?;
+    let mut numbers = Vec::new();
+    let (time, fraction) = time.split_once(".").unwrap_or((time, ""));
+    for part in date.split('-').chain(time.split(':')) {
+        numbers.push(text::parse_digits(part)?);
+    }
+    let [year, month, day, hour, minute, second] = numbers.as_slice() else { return None };
+    let mut fraction = fraction.to_string();
+    while fraction.len() < 6 {
+        fraction.push('0');
+    }
+    let micros = text::parse_digits(fraction.get(..6)?)?;
+    Some(clock::from_parts(*year, *month, *day, *hour, *minute, *second)?.saturating_add(micros))
+}
+
+/// Has a message sent later: keeps it as a trigger of Quartz with the job of MassTransit.
+#[unconfined]
+fn schedule(app: &App, envelope: &Json) -> Result<bool, Failure> {
+    let request = envelope.get("message");
+    let Some(token) = id::parse(request.get("correlationId").text()) else { return Ok(false) };
+    let Some(at) = read_time(request.get("scheduledTime").text()) else { return Ok(false) };
+    let destination = request.get("destination").text();
+    if destination.is_empty() {
+        return Ok(false);
+    }
+    let kinds = request.get("payloadType").items();
+    let mut kind = String::new();
+    for name in kinds {
+        if !kind.is_empty() {
+            kind.push(';');
+        }
+        kind.push_str(name.text());
+    }
+    let token = id::show_plain(token);
+    let conversation = envelope.get("conversationId").text();
+    let source = envelope.get("sourceAddress").text();
+    let message = envelope.get("messageId").text();
+    // The message as it will be sent, except for its destination.
+    let mut body = Vec::new();
+    for (name, value) in envelope.fields() {
+        let value = match name.as_str() {
+            "destinationAddress" => Json::Null,
+            "messageType" => request.get("payloadType").clone(),
+            "message" => request.get("payload").clone(),
+            _ => value.clone(),
+        };
+        body.push((name.clone(), value));
+    }
+    let data = Json::Object(vec![
+        field("Destination", Json::Text(destination.to_string())),
+        field("Body", Json::Text(Json::Object(body).show())),
+        field("ContentType", Json::Text(CONTENT_TYPE.to_string())),
+        field("MessageType", Json::Text(kind)),
+        field("MessageId", Json::Text(message.to_string())),
+        field("ConversationId", Json::Text(conversation.to_string())),
+        field("SourceAddress", Json::Text(source.to_string())),
+        field("TokenId", Json::Text(token.clone())),
+        field("HeadersAsJson", Json::Text(envelope.get("headers").show())),
+    ])
+    .show();
+
+    let ticks = to_ticks(at);
+    let trigger = [Parameter::Text(SCHEDULER_NAME), Parameter::Text(&token)];
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    lock_schedule(pg)?;
+    pg.push(
+        "INSERT INTO files_quartz.qrtz_job_details (sched_name, job_name, job_group, description, job_class_name,
+            is_durable, is_nonconcurrent, is_update_data, requests_recovery)
+        VALUES ($1, 'MassTransitScheduleMessageJob', 'DEFAULT', 'MassTransit Scheduled Message Job',
+            'MassTransit.QuartzIntegration.ScheduledMessageJob, MassTransit.QuartzIntegration', true, false, false, true)
+        ON CONFLICT DO NOTHING",
+        &[Parameter::Text(SCHEDULER_NAME)],
+    );
+    pg.push(DELETE_TRIGGER, &trigger);
+    pg.push(
+        "INSERT INTO files_quartz.qrtz_triggers (sched_name, trigger_name, trigger_group, job_name, job_group,
+            next_fire_time, priority, trigger_state, trigger_type, start_time, misfire_instr, job_data)
+        VALUES ($1, $2, 'DEFAULT', 'MassTransitScheduleMessageJob', 'DEFAULT', $3, 5, 'WAITING', 'SIMPLE', $3, 1, $4)",
+        &[
+            Parameter::Text(SCHEDULER_NAME),
+            Parameter::Text(&token),
+            Parameter::Long(ticks),
+            Parameter::Bytes(data.as_bytes()),
+        ],
+    );
+    pg.push(
+        "INSERT INTO files_quartz.qrtz_simple_triggers
+            (sched_name, trigger_name, trigger_group, repeat_count, repeat_interval, times_triggered)
+        VALUES ($1, $2, 'DEFAULT', 0, 0, 0)",
+        &trigger,
+    );
+    pg.finish()?;
+    pg.commit()?;
+    app.bus.schedule.set();
+    Ok(true)
+}
+
+const DELETE_TRIGGER: &str =
+    "DELETE FROM files_quartz.qrtz_triggers WHERE sched_name = $1 AND trigger_name = $2 AND trigger_group = 'DEFAULT'";
+
+#[unconfined]
+fn unschedule(app: &App, envelope: &Json) -> Result<bool, Failure> {
+    let Some(token) = id::parse(envelope.get("message").get("tokenId").text()) else { return Ok(false) };
+    let token = id::show_plain(token);
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    lock_schedule(pg)?;
+    pg.execute(DELETE_TRIGGER, &[Parameter::Text(SCHEDULER_NAME), Parameter::Text(&token)])?;
+    pg.commit()?;
+    Ok(true)
+}
+
+/// Starts a transaction in which no other scheduler touches the triggers.
+#[unconfined]
+fn lock_schedule(pg: &mut Connection) -> Result<(), Failure> {
+    let name = [Parameter::Text(SCHEDULER_NAME)];
+    pg.execute(
+        "INSERT INTO files_quartz.qrtz_locks (sched_name, lock_name) VALUES ($1, 'TRIGGER_ACCESS') ON CONFLICT DO NOTHING",
+        &name,
+    )?;
+    pg.begin();
+    pg.query(
+        "SELECT 1 FROM files_quartz.qrtz_locks WHERE sched_name = $1 AND lock_name = 'TRIGGER_ACCESS' FOR UPDATE",
+        &name,
+    )?;
+    Ok(())
+}
+
+/// Takes over what a scheduler of the original has begun and can't end any more.
+const RECOVER: &str = "WITH dead AS (
+        DELETE FROM files_quartz.qrtz_fired_triggers f WHERE f.sched_name = $1 AND NOT EXISTS (
+            SELECT 1 FROM files_quartz.qrtz_scheduler_state s
+            WHERE s.sched_name = $1 AND s.instance_name = f.instance_name AND s.last_checkin_time > $2)
+        RETURNING f.trigger_name, f.trigger_group, f.sched_time)
+    UPDATE files_quartz.qrtz_triggers t SET trigger_state = 'WAITING', next_fire_time = dead.sched_time FROM dead
+    WHERE t.sched_name = $1 AND t.trigger_name = dead.trigger_name AND t.trigger_group = dead.trigger_group";
+
+/// A scheduled message with the headers that it gets when it is sent.
+fn read_scheduled(name: &str, group: &str, ticks: i64, data: &[u8]) -> Option<Outgoing> {
+    let data = Json::parse(&String::from_utf8_lossy(data))?;
+    let destination = data.get("Destination").text();
+    let body = Json::parse(data.get("Body").text())?;
+    let mut headers = Vec::new();
+    for (header, value) in body.get("headers").fields() {
+        headers.push((header.clone(), value.clone()));
+    }
+    headers.push(field("MT-Quartz-Sent", Json::Text(clock::iso(clock::now()))));
+    headers.push(field("MT-Quartz-Scheduled", Json::Text(clock::iso(from_ticks(ticks)))));
+    headers.push(field("MT-Scheduling-TokenId", data.get("TokenId").clone()));
+    headers.push(field("MT-Quartz-ScheduleId", Json::Text(name.to_string())));
+    headers.push(field("MT-Quartz-ScheduleGroup", Json::Text(group.to_string())));
+    let transport = as_values(&headers);
+    let mut fields = Vec::new();
+    for (name, value) in body.fields() {
+        let value = match name.as_str() {
+            "destinationAddress" => Json::Text(destination.to_string()),
+            "headers" => Json::Object(headers.clone()),
+            _ => value.clone(),
+        };
+        fields.push((name.clone(), value));
+    }
+    Some(Outgoing {
+        exchange: exchange_of(destination).to_string(),
+        content_type: data.get("ContentType").text().to_string(),
+        message_id: data.get("MessageId").text().to_string(),
+        headers: transport,
+        body: Json::Object(fields).show(),
+    })
+}
+
+/// Sends what is due, and gives when the next one will be, in ticks.
+#[unconfined]
+fn send_scheduled(app: &App, link: &Link) -> Result<Option<i64>, Failure> {
+    let now = to_ticks(clock::now());
+    let scheduler = [Parameter::Text(SCHEDULER_NAME), Parameter::Long(now)];
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    lock_schedule(pg)?;
+    pg.execute(RECOVER, &[Parameter::Text(SCHEDULER_NAME), Parameter::Long(now.saturating_sub(SILENCE))])?;
+    let due = pg.query(
+        "SELECT trigger_name, trigger_group, next_fire_time, job_data FROM files_quartz.qrtz_triggers
+        WHERE sched_name = $1 AND trigger_state = 'WAITING' AND next_fire_time <= $2 ORDER BY next_fire_time LIMIT 100",
+        &scheduler,
+    )?;
+    let mut messages = Vec::new();
+    for index in 0..due.len() {
+        let mut row = due.row(index);
+        let (name, group) = (row.text(), row.text());
+        let ticks = row.long();
+        match read_scheduled(&name, &group, ticks, &row.bytes()) {
+            Some(message) => messages.push(message),
+            None => log::error(SOURCE, &format!("Отложенное сообщение {name} повреждено и будет удалено")),
+        }
+        let trigger = [Parameter::Text(SCHEDULER_NAME), Parameter::Text(&name), Parameter::Text(&group)];
+        pg.execute(
+            "DELETE FROM files_quartz.qrtz_triggers WHERE sched_name = $1 AND trigger_name = $2 AND trigger_group = $3",
+            &trigger,
+        )?;
+    }
+    if !messages.is_empty() {
+        link.publish(&messages)?;
+    }
+    let next = pg.query(
+        "SELECT coalesce(min(next_fire_time), 0) FROM files_quartz.qrtz_triggers
+        WHERE sched_name = $1 AND trigger_state = 'WAITING'",
+        &[Parameter::Text(SCHEDULER_NAME)],
+    )?;
+    pg.commit()?;
+    let next = next.scalar_long();
+    Ok(if next > 0 { Some(next) } else { None })
+}
+
+/// The time at which the scheduler has to look again, in ticks. Shared with the thread that wakes it.
+#[derive(Drop)]
+struct Alarm {
+    at: Mutex<i64>,
+}
+
+#[unconfined]
+fn run_schedule(app: &Arc<App>, alarm: &Alarm) {
+    loop {
+        app.bus.schedule.wait();
+        let Some(link) = app.bus.link() else { continue };
+        match send_scheduled(app, &link) {
+            Ok(next) => *alarm.at.lock() = next.unwrap_or(i64::MAX),
+            Err(failure) => {
+                log::error(SOURCE, &format!("Не удалось отправить отложенные сообщения. {}", failure.message()));
+            }
+        }
+    }
+}
+
+/// Wakes the others: at their time, and now and then in case they have missed something.
+#[unconfined]
+fn tick(app: &Arc<App>, alarm: &Alarm) {
+    let mut seconds = 0u64;
+    loop {
+        workers::sleep(1);
+        seconds = seconds.wrapping_add(1);
+        if seconds % POLL == 0 {
+            app.bus.outbox.set();
+            if let Some(link) = app.bus.link() {
+                link.beat();
+            }
+        }
+        let is_due = {
+            let mut at = alarm.at.lock();
+            let is_due = to_ticks(clock::now()) >= *at;
+            if is_due {
+                *at = i64::MAX;
+            }
+            is_due
+        };
+        if is_due || seconds % (3 * POLL) == 0 {
+            app.bus.schedule.set();
+        }
+    }
+}
+
+// What comes in
+
+/// What becomes of a message.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Done,
+    /// Nobody here understands it.
+    Skipped,
+    /// It has failed for good.
+    Failed,
+}
+
+/// Puts a message that couldn't be handled where the original does.
+#[unconfined]
+fn set_aside(link: &Link, queue: &str, delivery: &Delivery, why: Option<&str>) -> Result<(), Failure> {
+    let suffix = if why.is_some() { "error" } else { "skipped" };
+    let mut headers = vec![(
+        "MT-Reason".to_string(),
+        Value::Text(if why.is_some() { "fault".to_string() } else { "dead-letter".to_string() }),
+    )];
+    if let Some(why) = why {
+        headers.push(("MT-Fault-Message".to_string(), Value::Text(why.to_string())));
+    }
+    link.publish(&[Outgoing {
+        exchange: format!("{queue}_{suffix}"),
+        content_type: CONTENT_TYPE.to_string(),
+        message_id: id::show(id::new()),
+        headers,
+        body: String::from_utf8_lossy(&delivery.body).to_string(),
+    }])
+}
+
+fn is_of(envelope: &Json, kind: &str) -> bool {
+    let name = format!("{URN}{kind}");
+    envelope.get("messageType").items().iter().any(|item| item.text() == name.as_str())
+}
+
+/// Sends a message to the scheduler, so that it comes again later.
+#[unconfined]
+fn retry_later(app: &App, link: &Link, envelope: &Json, count: i64, seconds: i64) -> Result<(), Failure> {
+    let bus = &app.bus;
+    let message = Json::Object(vec![
+        field("correlationId", Json::Text(id::show(id::new()))),
+        field(
+            "scheduledTime",
+            Json::Text(clock::iso(clock::now().saturating_add(seconds.saturating_mul(clock::SECOND)))),
+        ),
+        field("payloadType", Json::List(vec![Json::Text(format!("{URN}{UPLOADED_FILE}"))])),
+        field("destination", Json::Text(format!("{}/{UPLOADS}", bus.address))),
+        field("payload", envelope.get("message").clone()),
+    ]);
+    let original = match envelope.get("headers").get("MT-OriginalMessageId") {
+        Json::Text(original) => original.clone(),
+        _ => envelope.get("messageId").text().to_string(),
+    };
+    let headers = vec![
+        field("MT-OriginalMessageId", Json::Text(original)),
+        field("MT-Redelivery-Count", Json::Number(count.to_string())),
+    ];
+    let destination = format!("{}/{SCHEDULER}?bind=true", bus.address);
+    let key = id::new();
+    let transport = as_values(&headers);
+    let wrapped = wrap(
+        Envelope {
+            id: key,
+            conversation: envelope.get("conversationId").text(),
+            source: &bus.source,
+            destination: Some(&destination),
+            kind: SCHEDULE,
+        },
+        message,
+        headers,
+    );
+    link.publish(&[Outgoing {
+        exchange: SCHEDULER.to_string(),
+        content_type: CONTENT_TYPE.to_string(),
+        message_id: id::show(key),
+        headers: transport,
+        body: wrapped.show(),
+    }])
+}
+
+#[unconfined]
+fn handle_upload(app: &Arc<App>, link: &Link, envelope: &Json) -> Result<Outcome, Failure> {
+    if !is_of(envelope, UPLOADED_FILE) {
+        return Ok(Outcome::Skipped);
+    }
+    let session = id::parse(envelope.get("message").get("sessionId").text()).unwrap_or(id::EMPTY);
+    app.metrics.increment("upload_processing_received");
+    let failure = match pipeline::process_next(app, session) {
+        Ok(name) => {
+            app.metrics.increment(name);
+            return Ok(Outcome::Done);
+        }
+        Err(failure) => failure,
+    };
+    app.metrics.increment("upload_processing_retry");
+    let count = match envelope.get("headers").get("MT-Redelivery-Count") {
+        Json::Text(text) => text::parse_digits(text).unwrap_or(0),
+        number => number.long().unwrap_or(0),
+    };
+    let delay = usize::try_from(count).ok().and_then(|count| RETRIES.get(count).copied());
+    match delay {
+        Some(seconds) => {
+            retry_later(app, link, envelope, count.saturating_add(1), seconds)?;
+            Ok(Outcome::Done)
+        }
+        None => {
+            log::error(SOURCE, &format!("Обработка сообщения о файле не удалась. {}", failure.message()));
+            Ok(Outcome::Failed)
+        }
+    }
+}
+
+#[unconfined]
+fn handle_deleted_user(app: &App, envelope: &Json) -> Result<Outcome, Failure> {
+    if !is_of(envelope, DELETED_USER) {
+        return Ok(Outcome::Skipped);
+    }
+    let user = envelope.get("message").get("userId").long().unwrap_or(0);
+    app.metrics.increment("rabbitmq_events_consumed");
+    app.metrics.increment("user_deleted_received");
+    match forget_user(app, user) {
+        Ok(()) => {
+            app.metrics.increment("accounts_cleaned_files");
+            log::info("UserDeletedConsumer", &format!("Данные Files для пользователя {user} очищены"));
+            Ok(Outcome::Done)
+        }
+        Err(failure) => {
+            let why = failure.message();
+            log::error("UserDeletedConsumer", &format!("Не удалось очистить данные пользователя {user}. {why}"));
+            Ok(Outcome::Failed)
+        }
+    }
+}
+
+/// Deletes what a user had. Files that nobody owns any more go with the orphans.
+#[unconfined]
+fn forget_user(app: &App, user: i64) -> Result<(), Failure> {
+    let user = [Parameter::Long(user)];
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.execute(
+        r#"UPDATE "UploadedFiles" SET "Uploaders" = array_remove("Uploaders", $1) WHERE "Uploaders" @> ARRAY[$1]::bigint[]"#,
+        &user,
+    )?;
+    for table in [
+        "CloudFileEntries",
+        "CloudDirectories",
+        "AlbumItems",
+        "Albums",
+        "MusicPlaylistItems",
+        "MusicPlaylists",
+        "MusicPlaylistShareLinks",
+        "FavoriteFiles",
+        "FileSearchAliases",
+        "FileTags",
+        "FileRatings",
+        "UserTags",
+        "ShareLinks",
+        "FolderShareLinks",
+    ] {
+        pg.execute(&format!(r#"DELETE FROM "{table}" WHERE "OwnerId" = $1"#), &user)?;
+    }
+    for table in ["MusicPlaylistGrants", "FileGrants", "DirectoryGrants"] {
+        pg.execute(&format!(r#"DELETE FROM "{table}" WHERE "OwnerId" = $1 OR "RecipientId" = $1"#), &user)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn handle_schedule(app: &App, envelope: &Json) -> Result<Outcome, Failure> {
+    let is_done = if is_of(envelope, SCHEDULE) {
+        schedule(app, envelope)?
+    } else if is_of(envelope, UNSCHEDULE) {
+        unschedule(app, envelope)?
+    } else {
+        false
+    };
+    Ok(if is_done { Outcome::Done } else { Outcome::Skipped })
+}
+
+#[unconfined]
+fn handle(app: &Arc<App>, job: &Job) {
+    let Job { link, delivery } = job;
+    if link.is_closed() {
+        // The server gives the message to somebody again.
+        return;
+    }
+    let queue = match delivery.channel {
+        UPLOADS_CHANNEL => UPLOADS,
+        USERS_CHANNEL => DELETED_USERS,
+        _ => SCHEDULER,
+    };
+    let envelope = Json::parse(&String::from_utf8_lossy(&delivery.body)).unwrap_or(Json::Null);
+    let result = match delivery.channel {
+        UPLOADS_CHANNEL => handle_upload(app, link, &envelope),
+        USERS_CHANNEL => handle_deleted_user(app, &envelope),
+        _ => handle_schedule(app, &envelope),
+    };
+    let result = match result {
+        Ok(Outcome::Done) => Ok(()),
+        Ok(Outcome::Skipped) => set_aside(link, queue, delivery, None),
+        Ok(Outcome::Failed) => set_aside(link, queue, delivery, Some("The message couldn't be handled.")),
+        Err(failure) => Err(failure),
+    };
+    match result {
+        Ok(()) => link.acknowledge(delivery),
+        Err(failure) => {
+            // The message stays unanswered, so it comes back over the next connection.
+            log::error(SOURCE, &format!("Не удалось обработать сообщение из {queue}. {}", failure.message()));
+            workers::sleep(1);
+            link.close();
+        }
+    }
+}
+
+// The connection
+
+#[unconfined]
+fn connect(bus: &Bus) -> Result<Input, Failure> {
+    let mut input = Input::open(&bus.settings)?;
+    for queue in [UPLOADS, DELETED_USERS, SCHEDULER] {
+        input.declare_queue(queue)?;
+        for suffix in ["error", "skipped"] {
+            input.declare_queue(&format!("{queue}_{suffix}"))?;
+        }
+    }
+    for (kind, queue) in
+        [(UPLOADED_FILE, UPLOADS), (DELETED_USER, DELETED_USERS), (SCHEDULE, SCHEDULER), (UNSCHEDULE, SCHEDULER)]
+    {
+        input.declare_exchange(kind)?;
+        input.bind_exchange(queue, kind)?;
+    }
+    input.consume(UPLOADS_CHANNEL, UPLOADS, UPLOAD_WORKERS)?;
+    input.consume(USERS_CHANNEL, DELETED_USERS, 16)?;
+    input.consume(SCHEDULER_CHANNEL, SCHEDULER, 16)?;
+    Ok(input)
+}
+
+#[unconfined]
+fn stay_connected(app: &Arc<App>) {
+    let bus = &app.bus;
+    loop {
+        match connect(bus) {
+            Ok(mut input) => {
+                log::info(SOURCE, &format!("Bus started: {}", bus.address));
+                let link = input.link.clone();
+                *bus.link.lock() = Some(link.clone());
+                bus.outbox.set();
+                bus.schedule.set();
+                let failure = input.run(|delivery: Delivery| {
+                    let jobs = if delivery.channel == UPLOADS_CHANNEL { &bus.uploads } else { &bus.others };
+                    jobs.add(Job { link: link.clone(), delivery });
+                });
+                *bus.link.lock() = None;
+                log::warning(SOURCE, &failure.message());
+            }
+            Err(failure) => log::warning(SOURCE, &failure.message()),
+        }
+        workers::sleep(5);
+    }
+}
+
+#[unconfined]
+pub fn start(app: &Arc<App>) {
+    let alarm = Arc::new(Alarm { at: Mutex::new(i64::MAX) });
+    workers::once(app, stay_connected);
+    workers::once(app, deliver_outbox);
+    {
+        let (app, alarm) = (app.clone(), alarm.clone());
+        thread::spawn_detached_with_stack(STACK_SIZE, move || run_schedule(&app, &alarm));
+    }
+    {
+        let app = app.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || tick(&app, &alarm));
+    }
+    for _ in 0..UPLOAD_WORKERS {
+        let app = app.clone();
+        thread::spawn_detached_with_stack(8 * STACK_SIZE, move || loop {
+            let job = app.bus.uploads.next();
+            handle(&app, &job);
+        });
+    }
+    let app = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+        let job = app.bus.others.next();
+        handle(&app, &job);
+    });
+}

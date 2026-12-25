@@ -1,0 +1,197 @@
+//! The client's side of unary gRPC calls, each over a connection of its own.
+
+use crate::bytes::Reader;
+use crate::failure::Failure;
+use crate::hpack::{self, Decoder, Request};
+use crate::http2::{self, HEADER_SIZE};
+use crate::proto::Message;
+use crate::uri::Uri;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+const READ_SIZE: usize = 16_384;
+const STREAM: u32 = 1;
+const WINDOW: u32 = 0x4000_0000;
+
+pub const DEADLINE_EXCEEDED: u8 = 4;
+pub const UNAVAILABLE: u8 = 14;
+
+/// An address from the settings, such as `http://cloud-users:7009`.
+#[derive(Drop, Clone)]
+pub struct Target {
+    pub address: String,
+}
+
+impl Target {
+    pub fn parse(url: &str) -> Result<Target, String> {
+        match Uri::parse(url) {
+            Ok(uri) if uri.is_plain() => Ok(Target { address: uri.address() }),
+            Ok(_) => Err(format!("Адрес {url} не поддерживается: нужен http://.")),
+            Err(message) => Err(message.to_string()),
+        }
+    }
+}
+
+fn failed(status: u8, message: &str) -> Failure {
+    Failure::Status(status, message.to_string())
+}
+
+/// Calls a method and gives the bytes of its response. A `Failure::Status` has gRPC's status.
+#[unconfined]
+pub fn call(
+    target: &Target,
+    path: &str,
+    metadata: &[(&str, &str)],
+    message: Message,
+    timeout: Duration,
+) -> Result<Vec<u8>, Failure> {
+    let start = Instant::now();
+    let mut socket = match TcpStream::connect(target.address.as_str()) {
+        Ok(socket) => socket,
+        Err(error) => {
+            return Err(failed(UNAVAILABLE, &format!("Error connecting to {}: {error}", target.address)));
+        }
+    };
+    let _ = socket.set_nodelay(true);
+    let _ = socket.set_write_timeout(Some(timeout));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(http2::PREFACE.as_bytes());
+    // No push, and a window that any response fits in.
+    let mut settings = Vec::new();
+    settings.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 4]);
+    settings.extend_from_slice(&WINDOW.to_be_bytes());
+    http2::put_frame_header(&mut out, settings.len(), http2::SETTINGS, 0, 0);
+    out.extend_from_slice(&settings);
+    http2::put_frame_header(&mut out, 4, http2::WINDOW_UPDATE, 0, 0);
+    out.extend_from_slice(&WINDOW.to_be_bytes());
+
+    let mut block = Vec::new();
+    hpack::encode(&mut block, ":method", "POST");
+    hpack::encode(&mut block, ":scheme", "http");
+    hpack::encode(&mut block, ":authority", &target.address);
+    hpack::encode(&mut block, ":path", path);
+    hpack::encode(&mut block, "te", "trailers");
+    hpack::encode(&mut block, "content-type", "application/grpc");
+    for (name, value) in metadata {
+        hpack::encode(&mut block, *name, *value);
+    }
+    http2::put_frame_header(&mut out, block.len(), http2::HEADERS, http2::END_HEADERS, STREAM);
+    out.extend_from_slice(&block);
+    let body = message.into_framed();
+    http2::put_frame_header(&mut out, body.len(), http2::DATA, http2::END_STREAM, STREAM);
+    out.extend_from_slice(&body);
+    if socket.write_all(&out).is_err() {
+        return Err(failed(UNAVAILABLE, "Error sending the request."));
+    }
+
+    let mut decoder = Decoder::new();
+    let mut input = Vec::new();
+    let mut fields = Request::new();
+    let mut content = Vec::new();
+    let mut block = Vec::new();
+    loop {
+        let mut read = 0usize;
+        while let Some((kind, flags, id, payload)) = frame_at(&input, read) {
+            read = read.saturating_add(HEADER_SIZE).saturating_add(payload.len());
+            let mut is_end = false;
+            if kind == http2::SETTINGS && flags & http2::ACK == 0 {
+                let mut answer = Vec::new();
+                http2::put_frame_header(&mut answer, 0, http2::SETTINGS, http2::ACK, 0);
+                let _ = socket.write_all(&answer);
+            } else if kind == http2::PING && flags & http2::ACK == 0 {
+                let mut answer = Vec::new();
+                http2::put_frame_header(&mut answer, payload.len(), http2::PING, http2::ACK, 0);
+                answer.extend_from_slice(payload);
+                let _ = socket.write_all(&answer);
+            } else if kind == http2::GO_AWAY {
+                return Err(failed(UNAVAILABLE, "The server closed the connection."));
+            } else if id == STREAM && kind == http2::RESET {
+                return Err(failed(UNAVAILABLE, "The server reset the stream."));
+            } else if id == STREAM && kind == http2::DATA {
+                if let Some(data) = http2::unpad(payload, flags, false) {
+                    content.extend_from_slice(data);
+                }
+                is_end = flags & http2::END_STREAM != 0;
+            } else if id == STREAM && (kind == http2::HEADERS || kind == http2::CONTINUATION) {
+                if let Some(part) = http2::unpad(payload, if kind == http2::HEADERS { flags } else { 0 }, true) {
+                    block.extend_from_slice(part);
+                }
+                if flags & http2::END_HEADERS != 0 {
+                    if decoder.decode(&block, &mut fields).is_none() {
+                        return Err(failed(UNAVAILABLE, "The response is malformed."));
+                    }
+                    block.clear();
+                    is_end = fields.get("grpc-status").is_some();
+                }
+            }
+            if is_end {
+                return finish(&fields, &content);
+            }
+        }
+        input.drain(..read);
+
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(failed(DEADLINE_EXCEEDED, "Deadline Exceeded"));
+        }
+        let _ = socket.set_read_timeout(Some(left));
+        let filled = input.len();
+        input.resize(filled.saturating_add(READ_SIZE), 0u8);
+        let received = match input.get_mut(filled..) {
+            Some(space) => socket.read(space).unwrap_or(0),
+            None => 0,
+        };
+        input.truncate(filled.saturating_add(received));
+        if received == 0 {
+            let is_late = start.elapsed() >= timeout;
+            return Err(if is_late {
+                failed(DEADLINE_EXCEEDED, "Deadline Exceeded")
+            } else {
+                failed(UNAVAILABLE, "The server closed the connection.")
+            });
+        }
+    }
+}
+
+/// A whole frame that starts at `start`: its kind, flags, stream and payload.
+fn frame_at(input: &[u8], start: usize) -> Option<(u8, u8, u32, &[u8])> {
+    let mut reader = Reader::new(input.get(start..)?);
+    let [a, b, c, kind] = reader.u32()?.to_be_bytes();
+    let flags = reader.byte()?;
+    let id = reader.u32()?;
+    let payload = reader.take(usize::try_from(u32::from_be_bytes([0, a, b, c])).ok()?)?;
+    Some((kind, flags, id, payload))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::new();
+    let mut index = 0usize;
+    while let Some(byte) = bytes.get(index) {
+        let escaped = text.get(index.saturating_add(1)..index.saturating_add(3));
+        if *byte == b'%' && let Some(digits) = escaped && let Ok(value) = u8::from_str_radix(digits, 16) {
+            decoded.push(value);
+            index = index.saturating_add(3);
+        } else {
+            decoded.push(*byte);
+            index = index.saturating_add(1);
+        }
+    }
+    String::from_utf8_lossy(&decoded).to_string()
+}
+
+fn finish(fields: &Request, content: &[u8]) -> Result<Vec<u8>, Failure> {
+    let status = match fields.get("grpc-status") {
+        Some(status) => status.parse::<u8>().unwrap_or(2),
+        None => 2,
+    };
+    if status != 0 {
+        return Err(Failure::Status(status, percent_decode(fields.get("grpc-message").unwrap_or(""))));
+    }
+    match content.get(5..) {
+        Some(message) => Ok(message.to_vec()),
+        None => Err(failed(13, "The response has no message.")),
+    }
+}

@@ -1,0 +1,55 @@
+//! What every part of the service uses.
+
+use crate::access::Access;
+use crate::bus::Bus;
+use crate::config::Config;
+use crate::db::{Database, Lease};
+use crate::failure::Failure;
+use crate::id::{self, Id};
+use crate::jwt::Verifier;
+use crate::metrics::Metrics;
+use crate::s3::Storage;
+use crate::service::Queue;
+use crate::stats::Stats;
+use crate::text;
+use std::sync::Arc;
+
+#[derive(Drop)]
+pub struct App {
+    pub config: Config,
+    pub metrics: Arc<Metrics>,
+    pub database: Arc<Database>,
+    pub storage: Storage,
+    pub verifier: Verifier,
+    pub access: Access,
+    pub queue: Queue,
+    pub bus: Bus,
+    pub stats: Stats,
+    /// Where clients find our HTTP endpoints.
+    pub base_url: String,
+}
+
+/// `FileUrlHelper.GetPublicBaseUrl`.
+pub fn base_url(config: &Config) -> String {
+    let external = config.text("ExternalEndpoint:Host");
+    if !text::is_blank(&external) {
+        return format!("{}/web", text::trim_slashes(&external));
+    }
+    let port = config.text("RunSettings:Http1Port");
+    let host = config.text("RunSettings:Host");
+    if !text::is_blank(&host) {
+        return format!("{}:{port}", text::trim_slashes(&host));
+    }
+    format!("http://localhost:{port}")
+}
+
+impl App {
+    #[unconfined]
+    pub fn open(&self) -> Result<Lease, Failure> {
+        Database::open(&self.database)
+    }
+
+    pub fn download_url(&self, id: Id) -> String {
+        format!("{}/download/{}", self.base_url, id::show(id))
+    }
+}

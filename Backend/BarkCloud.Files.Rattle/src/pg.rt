@@ -1,0 +1,869 @@
+//! A client for PostgreSQL's wire protocol, version 3. Values travel in their binary formats.
+
+use crate::bytes::{Reader, length_of, set_u32};
+use crate::crypto;
+use crate::failure::Failure;
+use crate::id::Id;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::linux;
+use std::str;
+use std::time::Duration;
+
+const PROTOCOL: u32 = 0x0003_0000;
+const READ_SIZE: usize = 16_384;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Drop, Clone)]
+pub struct Settings {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Parameter<'a> {
+    Text(&'a str),
+    Texts(&'a [&'a str]),
+    OptionalText(Option<&'a str>),
+    /// Text that goes to a column of type `jsonb`.
+    Json(&'a str),
+    Bool(bool),
+    OptionalBool(Option<bool>),
+    Int(i32),
+    OptionalInt(Option<i32>),
+    Ints(&'a [i32]),
+    Long(i64),
+    OptionalLong(Option<i64>),
+    Longs(&'a [i64]),
+    OptionalDouble(Option<f64>),
+    Id(Id),
+    OptionalId(Option<Id>),
+    Ids(&'a [Id]),
+    Bytes(&'a [u8]),
+    /// Microseconds since 2000-01-01 UTC.
+    Time(i64),
+    OptionalTime(Option<i64>),
+}
+
+impl Parameter<'_> {
+    /// Its type's row in `pg_type`.
+    fn type_id(&self) -> u32 {
+        match self {
+            Parameter::Text(_) => 25,
+            Parameter::Texts(_) => 1009,
+            Parameter::OptionalText(_) => 25,
+            Parameter::Json(_) => 3802,
+            Parameter::Bool(_) => 16,
+            Parameter::OptionalBool(_) => 16,
+            Parameter::Int(_) => 23,
+            Parameter::OptionalInt(_) => 23,
+            Parameter::Ints(_) => 1007,
+            Parameter::Long(_) => 20,
+            Parameter::OptionalLong(_) => 20,
+            Parameter::Longs(_) => 1016,
+            Parameter::OptionalDouble(_) => 701,
+            Parameter::Id(_) => 2950,
+            Parameter::OptionalId(_) => 2950,
+            Parameter::Ids(_) => 2951,
+            Parameter::Bytes(_) => 17,
+            Parameter::Time(_) => 1184,
+            Parameter::OptionalTime(_) => 1184,
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match *self {
+            Parameter::Text(text) => put_sized(out, text.as_bytes()),
+            Parameter::Texts(texts) => {
+                let start = start_array(out, 25, texts.len());
+                for text in texts {
+                    put_sized(out, text.as_bytes());
+                }
+                end_array(out, start);
+            }
+            Parameter::OptionalText(Some(text)) => put_sized(out, text.as_bytes()),
+            Parameter::OptionalText(None) => put_u32(out, u32::MAX),
+            Parameter::Json(text) => {
+                put_u32(out, length_of(text.as_bytes()).wrapping_add(1));
+                out.push(1);
+                out.extend_from_slice(text.as_bytes());
+            }
+            Parameter::Bool(value) => put_sized(out, &[if value { 1 } else { 0 }]),
+            Parameter::OptionalBool(Some(value)) => put_sized(out, &[if value { 1 } else { 0 }]),
+            Parameter::OptionalBool(None) => put_u32(out, u32::MAX),
+            Parameter::Int(value) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalInt(Some(value)) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalInt(None) => put_u32(out, u32::MAX),
+            Parameter::Ints(values) => {
+                let start = start_array(out, 23, values.len());
+                for value in values {
+                    put_sized(out, &value.to_be_bytes());
+                }
+                end_array(out, start);
+            }
+            Parameter::Long(value) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalLong(Some(value)) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalLong(None) => put_u32(out, u32::MAX),
+            Parameter::Longs(values) => {
+                let start = start_array(out, 20, values.len());
+                for value in values {
+                    put_sized(out, &value.to_be_bytes());
+                }
+                end_array(out, start);
+            }
+            Parameter::OptionalDouble(Some(value)) => put_sized(out, &value.to_bits().to_be_bytes()),
+            Parameter::OptionalDouble(None) => put_u32(out, u32::MAX),
+            Parameter::Id(value) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalId(Some(value)) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalId(None) => put_u32(out, u32::MAX),
+            Parameter::Ids(values) => {
+                let start = start_array(out, 2950, values.len());
+                for value in values {
+                    put_sized(out, &value.to_be_bytes());
+                }
+                end_array(out, start);
+            }
+            Parameter::Bytes(bytes) => put_sized(out, bytes),
+            Parameter::Time(value) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalTime(Some(value)) => put_sized(out, &value.to_be_bytes()),
+            Parameter::OptionalTime(None) => put_u32(out, u32::MAX),
+        }
+    }
+}
+
+/// Starts an array of one dimension, and gives the place of its size for `end_array`.
+fn start_array(out: &mut Vec<u8>, element: u32, count: usize) -> usize {
+    let start = out.len();
+    put_u32(out, 0);
+    put_u32(out, 1);
+    put_u32(out, 0);
+    put_u32(out, element);
+    put_u32(out, u32::try_from(count).unwrap_or(0));
+    put_u32(out, 1);
+    start
+}
+
+fn end_array(out: &mut Vec<u8>, start: usize) {
+    let size = out.len().saturating_sub(start).saturating_sub(4);
+    set_u32(out.as_mut_slice(), start, u32::try_from(size).unwrap_or(0));
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_sized(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, length_of(bytes));
+    out.extend_from_slice(bytes);
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+/// Where a value lies in `Rows::data`.
+#[derive(Clone, Copy)]
+struct Cell {
+    start: usize,
+    length: usize,
+    is_null: bool,
+}
+
+/// What a statement returned.
+#[derive(Drop)]
+pub struct Rows {
+    data: Vec<u8>,
+    cells: Vec<Cell>,
+    columns: usize,
+    count: usize,
+    affected: i64,
+}
+
+/// Gives the values of a row in the order of its columns.
+#[derive(Drop)]
+pub struct Row<'a> {
+    rows: &'a Rows,
+    row: usize,
+    column: usize,
+}
+
+impl<'a> Row<'a> {
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let column = self.column;
+        self.column = column.saturating_add(1);
+        if self.rows.is_null(self.row, column) { None } else { Some(self.rows.bytes(self.row, column)) }
+    }
+
+    pub fn skip(&mut self, count: usize) {
+        self.column = self.column.saturating_add(count);
+    }
+
+    pub fn optional_text(&mut self) -> Option<String> {
+        match str::from_utf8(self.next()?) {
+            Ok(text) => Some(text.to_string()),
+            Err(_) => None,
+        }
+    }
+
+    pub fn text(&mut self) -> String {
+        self.optional_text().unwrap_or(String::new())
+    }
+
+    /// A `jsonb`, whose binary format starts with a version.
+    pub fn json(&mut self) -> String {
+        let Some((_, rest)) = self.next().unwrap_or(&[]).split_first() else { return String::new() };
+        str::from_utf8(rest).unwrap_or("").to_string()
+    }
+
+    pub fn optional_int(&mut self) -> Option<i32> {
+        Reader::new(self.next()?).i32()
+    }
+
+    pub fn int(&mut self) -> i32 {
+        self.optional_int().unwrap_or(0)
+    }
+
+    pub fn optional_long(&mut self) -> Option<i64> {
+        Reader::new(self.next()?).i64()
+    }
+
+    pub fn long(&mut self) -> i64 {
+        self.optional_long().unwrap_or(0)
+    }
+
+    pub fn optional_double(&mut self) -> Option<f64> {
+        Some(f64::from_bits(Reader::new(self.next()?).i64()?.cast_unsigned()))
+    }
+
+    pub fn double(&mut self) -> f64 {
+        self.optional_double().unwrap_or(0.0)
+    }
+
+    pub fn optional_bool(&mut self) -> Option<bool> {
+        Some(matches!(self.next()?.first(), Some(1)))
+    }
+
+    pub fn bool(&mut self) -> bool {
+        self.optional_bool().unwrap_or(false)
+    }
+
+    pub fn optional_id(&mut self) -> Option<Id> {
+        let bytes = self.next()?;
+        Some(u128::from_be_bytes(*bytes.first_chunk::<16>()?))
+    }
+
+    pub fn id(&mut self) -> Id {
+        self.optional_id().unwrap_or(0)
+    }
+
+    pub fn bytes(&mut self) -> Vec<u8> {
+        self.next().unwrap_or(&[]).to_vec()
+    }
+
+    fn elements(&mut self) -> Vec<&'a [u8]> {
+        let mut found = Vec::new();
+        let Some(bytes) = self.next() else { return found };
+        let mut reader = Reader::new(bytes);
+        let has_elements = matches!(reader.u32(), Some(1));
+        reader.take(8);
+        let count = reader.u32().unwrap_or(0);
+        reader.take(4);
+        if has_elements {
+            for _ in 0..count {
+                let size = usize::try_from(reader.u32().unwrap_or(0)).unwrap_or(0);
+                let Some(element) = reader.take(size) else { break };
+                found.push(element);
+            }
+        }
+        found
+    }
+
+    pub fn longs(&mut self) -> Vec<i64> {
+        let mut all = Vec::new();
+        for element in self.elements() {
+            all.push(Reader::new(element).i64().unwrap_or(0));
+        }
+        all
+    }
+
+    pub fn ints(&mut self) -> Vec<i32> {
+        let mut all = Vec::new();
+        for element in self.elements() {
+            all.push(Reader::new(element).i32().unwrap_or(0));
+        }
+        all
+    }
+
+    pub fn ids(&mut self) -> Vec<Id> {
+        let mut all = Vec::new();
+        for element in self.elements() {
+            if let Some(bytes) = element.first_chunk::<16>() {
+                all.push(u128::from_be_bytes(*bytes));
+            }
+        }
+        all
+    }
+
+    pub fn texts(&mut self) -> Vec<String> {
+        let mut all = Vec::new();
+        for element in self.elements() {
+            all.push(str::from_utf8(element).unwrap_or("").to_string());
+        }
+        all
+    }
+}
+
+impl Rows {
+    fn new() -> Rows {
+        Rows { data: Vec::new(), cells: Vec::new(), columns: 0, count: 0, affected: 0 }
+    }
+
+    /// The result of a question that wasn't asked.
+    pub fn none() -> Rows {
+        Rows::new()
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
+        self.cells.get(row.saturating_mul(self.columns).saturating_add(column))
+    }
+
+    pub fn is_null(&self, row: usize, column: usize) -> bool {
+        match self.cell(row, column) {
+            Some(cell) => cell.is_null,
+            None => true,
+        }
+    }
+
+    fn bytes(&self, row: usize, column: usize) -> &[u8] {
+        let Some(cell) = self.cell(row, column) else { return &[] };
+        let end = cell.start.saturating_add(cell.length);
+        match self.data.get(cell.start..end) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// How many rows the statement changed or gave.
+    pub fn affected(&self) -> i64 {
+        self.affected
+    }
+
+    pub fn row(&self, row: usize) -> Row<'_> {
+        Row { rows: self, row, column: 0 }
+    }
+
+    /// The first row, if there is any.
+    pub fn first(&self) -> Option<Row<'_>> {
+        if self.count == 0 { None } else { Some(self.row(0)) }
+    }
+
+    /// The first column of every row.
+    pub fn all_ids(&self) -> Vec<Id> {
+        let mut all = Vec::with_capacity(self.count);
+        for index in 0..self.count {
+            all.push(self.row(index).id());
+        }
+        all
+    }
+
+    /// The first column of the first row.
+    pub fn scalar_long(&self) -> i64 {
+        self.row(0).long()
+    }
+
+    pub fn scalar_int(&self) -> i32 {
+        self.row(0).int()
+    }
+
+    pub fn scalar_bool(&self) -> bool {
+        self.row(0).bool()
+    }
+
+    fn add(&mut self, body: &[u8]) -> Option<()> {
+        let mut reader = Reader::new(body);
+        let columns = usize::from(reader.u16()?);
+        self.columns = columns;
+        for _ in 0..columns {
+            let size = reader.u32()?;
+            let start = self.data.len();
+            if size == u32::MAX {
+                self.cells.push(Cell { start, length: 0, is_null: true });
+                continue;
+            }
+            let length = usize::try_from(size).ok()?;
+            self.data.extend_from_slice(reader.take(length)?);
+            self.cells.push(Cell { start, length, is_null: false });
+        }
+        self.count = self.count.saturating_add(1);
+        Some(())
+    }
+}
+
+#[derive(Drop)]
+pub struct Connection {
+    stream: TcpStream,
+    /// Bytes that came from the server. Those before `read` are done with.
+    input: Vec<u8>,
+    read: usize,
+    output: Vec<u8>,
+    /// How many `ReadyForQuery` messages the requests in `output` will bring.
+    awaited: usize,
+    /// How many commands in `output` give no `Rows`, since `begin` sent them.
+    silent: usize,
+    is_in_transaction: bool,
+    is_broken: bool,
+}
+
+#[unconfined]
+fn lost(what: &str) -> Failure {
+    Failure::Lost(format!("Exception while {what}"))
+}
+
+impl Connection {
+    #[unconfined]
+    pub fn open(settings: &Settings) -> Result<Connection, Failure> {
+        let address = format!("{}:{}", settings.host, settings.port);
+        let stream = match TcpStream::connect(address.as_str()) {
+            Ok(stream) => stream,
+            Err(error) => return Err(Failure::Lost(format!("Failed to connect to {address}: {error}"))),
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TIMEOUT));
+        let mut connection = Connection {
+            stream,
+            input: Vec::new(),
+            read: 0,
+            output: Vec::new(),
+            awaited: 0,
+            silent: 0,
+            is_in_transaction: false,
+            is_broken: false,
+        };
+        connection.log_in(settings)?;
+        Ok(connection)
+    }
+
+    /// Whether it has to be thrown away.
+    pub fn is_broken(&self) -> bool {
+        self.is_broken
+    }
+
+    #[unconfined]
+    fn log_in(&mut self, settings: &Settings) -> Result<(), Failure> {
+        let mut hello = Vec::new();
+        put_u32(&mut hello, 0);
+        put_u32(&mut hello, PROTOCOL);
+        for (name, value) in [
+            ("user", settings.username.as_str()),
+            ("database", settings.database.as_str()),
+            ("client_encoding", "UTF8"),
+            ("TimeZone", "UTC"),
+            ("application_name", "BarkCloud.Files"),
+        ] {
+            put_text(&mut hello, name);
+            put_text(&mut hello, value);
+        }
+        hello.push(0);
+        let size = length_of(&hello);
+        set_u32(hello.as_mut_slice(), 0, size);
+        self.output = hello;
+        self.flush()?;
+
+        let mut scram = None;
+        loop {
+            let (kind, body) = self.message()?;
+            match kind {
+                b'R' => {
+                    let mut reader = Reader::new(&body);
+                    match reader.u32() {
+                        Some(0) => {}
+                        Some(3) => self.answer(|out| put_text(out, &settings.password))?,
+                        Some(10) => {
+                            let login = Scram::new(&settings.password);
+                            let first = login.first_message();
+                            self.answer(|out| {
+                                put_text(out, "SCRAM-SHA-256");
+                                put_sized(out, first.as_bytes());
+                            })?;
+                            scram = Some(login);
+                        }
+                        Some(11) => {
+                            let Some(login) = &mut scram else { return Err(lost("logging in")) };
+                            let Some(last) = login.last_message(reader.rest()) else {
+                                return Err(lost("logging in"));
+                            };
+                            self.answer(|out| out.extend_from_slice(last.as_bytes()))?;
+                        }
+                        Some(12) => {
+                            let is_genuine = match &scram {
+                                Some(login) => login.is_genuine(reader.rest()),
+                                None => false,
+                            };
+                            if !is_genuine {
+                                return Err(lost("checking the server's signature"));
+                            }
+                        }
+                        _ => return Err(Failure::Lost("Unsupported authentication method".to_string())),
+                    }
+                }
+                b'E' => return Err(reported(&body)),
+                b'Z' => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
+    #[unconfined]
+    fn answer<F: FnOnce(&mut Vec<u8>)>(&mut self, write: F) -> Result<(), Failure> {
+        let start = self.start(b'p');
+        write(&mut self.output);
+        self.end(start);
+        self.flush()
+    }
+
+    /// Starts a message, and gives the place of its size for `end`.
+    fn start(&mut self, kind: u8) -> usize {
+        self.output.push(kind);
+        let start = self.output.len();
+        put_u32(&mut self.output, 0);
+        start
+    }
+
+    fn end(&mut self, start: usize) {
+        let size = self.output.len().saturating_sub(start);
+        set_u32(self.output.as_mut_slice(), start, u32::try_from(size).unwrap_or(0));
+    }
+
+    #[unconfined]
+    fn flush(&mut self) -> Result<(), Failure> {
+        let sent = self.stream.write_all(self.output.as_slice());
+        self.output.clear();
+        if sent.is_err() {
+            self.is_broken = true;
+            return Err(lost("writing to stream"));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn message(&mut self) -> Result<(u8, Vec<u8>), Failure> {
+        let (kind, start, end) = self.next_message()?;
+        match self.input.get(start..end) {
+            Some(body) => Ok((kind, body.to_vec())),
+            None => Err(lost("reading from stream")),
+        }
+    }
+
+    /// Waits for a whole message, and gives its kind and where its body lies in `input`.
+    #[unconfined]
+    fn next_message(&mut self) -> Result<(u8, usize, usize), Failure> {
+        loop {
+            if let Some((kind, size)) = self.header() {
+                let start = self.read.saturating_add(5);
+                let end = start.saturating_add(size);
+                if end <= self.input.len() {
+                    self.read = end;
+                    return Ok((kind, start, end));
+                }
+            }
+            self.receive()?;
+        }
+    }
+
+    fn header(&self) -> Option<(u8, usize)> {
+        let mut reader = Reader::new(self.input.get(self.read..)?);
+        let kind = reader.byte()?;
+        let size = usize::try_from(reader.u32()?).ok()?;
+        Some((kind, size.saturating_sub(4)))
+    }
+
+    #[unconfined]
+    fn receive(&mut self) -> Result<(), Failure> {
+        // Only a part of a message is ever left, so this moves little.
+        self.input.drain(..self.read);
+        self.read = 0;
+        let filled = self.input.len();
+        self.input.resize(filled.saturating_add(READ_SIZE), 0);
+        let received = match self.input.get_mut(filled..) {
+            Some(space) => self.stream.read(space).unwrap_or(0),
+            None => 0,
+        };
+        self.input.truncate(filled.saturating_add(received));
+        if received == 0 {
+            self.is_broken = true;
+            return Err(lost("reading from stream"));
+        }
+        Ok(())
+    }
+
+    /// Queues a statement. `finish` sends all that are queued.
+    pub fn push(&mut self, sql: &str, parameters: &[Parameter<'_>]) {
+        let count = u16::try_from(parameters.len()).unwrap_or(0);
+
+        let start = self.start(b'P');
+        self.output.push(0);
+        put_text(&mut self.output, sql);
+        put_u16(&mut self.output, count);
+        for parameter in parameters {
+            put_u32(&mut self.output, parameter.type_id());
+        }
+        self.end(start);
+
+        let start = self.start(b'B');
+        self.output.extend_from_slice(&[0, 0]);
+        put_u16(&mut self.output, 1);
+        put_u16(&mut self.output, 1);
+        put_u16(&mut self.output, count);
+        for parameter in parameters {
+            parameter.write(&mut self.output);
+        }
+        put_u16(&mut self.output, 1);
+        put_u16(&mut self.output, 1);
+        self.end(start);
+
+        let start = self.start(b'E');
+        self.output.push(0);
+        put_u32(&mut self.output, 0);
+        self.end(start);
+    }
+
+    /// Sends the queued statements as one implicit transaction, and gives what each returned.
+    #[unconfined]
+    pub fn finish(&mut self) -> Result<Vec<Rows>, Failure> {
+        let start = self.start(b'S');
+        self.end(start);
+        self.awaited = self.awaited.saturating_add(1);
+        self.flush()?;
+        self.results()
+    }
+
+    #[unconfined]
+    fn results(&mut self) -> Result<Vec<Rows>, Failure> {
+        let mut all = Vec::new();
+        let mut rows = Rows::new();
+        let mut failure = None;
+        while self.awaited > 0 {
+            let (kind, start, end) = self.next_message()?;
+            let body = match self.input.get(start..end) {
+                Some(body) => body,
+                None => &[],
+            };
+            match kind {
+                b'D' => {
+                    if rows.add(body).is_none() {
+                        self.is_broken = true;
+                        return Err(lost("reading a row"));
+                    }
+                }
+                b'C' => {
+                    if self.silent > 0 {
+                        self.silent = self.silent.saturating_sub(1);
+                    } else {
+                        rows.affected = affected(body);
+                        all.push(rows);
+                        rows = Rows::new();
+                    }
+                }
+                b'E' => {
+                    if failure.is_none() {
+                        failure = Some(reported(body));
+                    }
+                }
+                b'Z' => {
+                    self.is_in_transaction = !matches!(body.first(), Some(b'I'));
+                    self.awaited = self.awaited.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        self.silent = 0;
+        match failure {
+            Some(failure) => Err(failure),
+            None => Ok(all),
+        }
+    }
+
+    #[unconfined]
+    pub fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<Rows, Failure> {
+        self.push(sql, parameters);
+        match self.finish()?.pop() {
+            Some(rows) => Ok(rows),
+            None => Err(lost("reading a result")),
+        }
+    }
+
+    fn push_simple(&mut self, sql: &str) {
+        let start = self.start(b'Q');
+        put_text(&mut self.output, sql);
+        self.end(start);
+        self.awaited = self.awaited.saturating_add(1);
+    }
+
+    /// Runs a script, whose statements may return nothing of interest.
+    #[unconfined]
+    pub fn run_script(&mut self, sql: &str) -> Result<(), Failure> {
+        self.push_simple(sql);
+        self.flush()?;
+        self.results()?;
+        Ok(())
+    }
+
+    /// Queues the start of a transaction, which travels with the next statement, as in Npgsql.
+    pub fn begin(&mut self) {
+        self.is_in_transaction = true;
+        self.push_simple("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        self.silent = self.silent.saturating_add(1);
+    }
+
+    pub fn is_in_transaction(&self) -> bool {
+        self.is_in_transaction
+    }
+
+    /// Runs a statement whose result doesn't matter, and gives how many rows it changed.
+    #[unconfined]
+    pub fn execute(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<i64, Failure> {
+        Ok(self.query(sql, parameters)?.affected())
+    }
+
+    #[unconfined]
+    pub fn rollback(&mut self) {
+        self.reset();
+    }
+
+    #[unconfined]
+    pub fn commit(&mut self) -> Result<(), Failure> {
+        self.run_script("COMMIT")
+    }
+
+    /// Makes it ready for another request, which may follow one that failed at any step.
+    #[unconfined]
+    pub fn reset(&mut self) {
+        if self.awaited > 0 || !self.output.is_empty() {
+            // Something was queued or sent, and its answer never read.
+            self.is_broken = true;
+        }
+        if self.is_in_transaction && !self.is_broken && self.run_script("ROLLBACK").is_err() {
+            self.is_broken = true;
+        }
+    }
+}
+
+/// The number that ends a command's tag, as in `UPDATE 3`.
+fn affected(tag: &[u8]) -> i64 {
+    let mut number = 0i64;
+    for byte in tag {
+        if byte.is_ascii_digit() {
+            number = number.wrapping_mul(10).wrapping_add(i64::from(byte.wrapping_sub(b'0')));
+        } else if *byte != 0 {
+            number = 0;
+        }
+    }
+    number
+}
+
+/// Reads an `ErrorResponse`.
+fn reported(body: &[u8]) -> Failure {
+    let mut reader = Reader::new(body);
+    let mut code = String::new();
+    let mut message = String::new();
+    let mut constraint = String::new();
+    while let Some(field) = reader.byte() && field != 0 {
+        let Some(text) = reader.text() else { break };
+        let text = str::from_utf8(text).unwrap_or("");
+        if field == b'C' {
+            code = text.to_string();
+        } else if field == b'M' {
+            message = text.to_string();
+        } else if field == b'n' {
+            constraint = text.to_string();
+        }
+    }
+    Failure::Database(code, message, constraint)
+}
+
+/// The client's side of SCRAM-SHA-256, from RFC 5802 and RFC 7677.
+#[derive(Drop)]
+struct Scram {
+    password: String,
+    nonce: String,
+    signature: Vec<u8>,
+}
+
+impl Scram {
+    #[unconfined]
+    fn new(password: &str) -> Scram {
+        Scram {
+            password: password.to_string(),
+            nonce: crypto::to_base64(&random_bytes(18)),
+            signature: Vec::new(),
+        }
+    }
+
+    fn first_message(&self) -> String {
+        format!("n,,n=,r={}", self.nonce)
+    }
+
+    fn last_message(&mut self, challenge: &[u8]) -> Option<String> {
+        let challenge = str::from_utf8(challenge).ok()?;
+        let mut nonce = "";
+        let mut salt = Vec::new();
+        let mut rounds = 0u32;
+        for part in challenge.split(',') {
+            if let Some(value) = part.strip_prefix("r=") {
+                nonce = value;
+            } else if let Some(value) = part.strip_prefix("s=") {
+                salt = crypto::from_base64(value)?;
+            } else if let Some(value) = part.strip_prefix("i=") {
+                rounds = value.parse::<u32>().ok()?;
+            }
+        }
+        if !nonce.starts_with(self.nonce.as_str()) || rounds == 0 {
+            return None;
+        }
+
+        let salted = crypto::pbkdf2(self.password.as_bytes(), &salt, rounds);
+        let client_key = crypto::hmac(&salted, "Client Key".as_bytes());
+        let stored_key = crypto::sha256(&client_key);
+        let last = format!("c=biws,r={nonce}");
+        let signed = format!("n=,r={},{challenge},{last}", self.nonce);
+        let proof = crypto::xor(&client_key, &crypto::hmac(&stored_key, signed.as_bytes()));
+        let server_key = crypto::hmac(&salted, "Server Key".as_bytes());
+        self.signature = crypto::hmac(&server_key, signed.as_bytes());
+        Some(format!("{last},p={}", crypto::to_base64(&proof)))
+    }
+
+    /// Whether the server knows the password too.
+    fn is_genuine(&self, answer: &[u8]) -> bool {
+        let Ok(answer) = str::from_utf8(answer) else { return false };
+        let Some(signature) = answer.strip_prefix("v=") else { return false };
+        match crypto::from_base64(signature) {
+            Some(signature) => crypto::are_equal(&signature, &self.signature),
+            None => false,
+        }
+    }
+}
+
+#[unconfined]
+pub fn random_bytes(count: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.resize(count, 0);
+    let _ = linux::getrandom(bytes.as_mut_slice(), 0);
+    bytes
+}

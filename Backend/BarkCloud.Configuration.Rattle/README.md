@@ -1,6 +1,6 @@
 # BarkCloud.Configuration.Rattle
 
-Эксперимент: сервис `BarkCloud.Configuration`, переписанный на [Rattle](https://github.com/anthropics/rattle) — без Rust и без внешних библиотек. Не входит в compose, CI и релизы.
+Эксперимент: сервис `BarkCloud.Configuration`, переписанный на [Rattle](https://github.com/anthropics/rattle) — без Rust и без внешних библиотек. CI публикует отдельный образ. В Compose по умолчанию остаётся .NET. См. [переключение образов](../../Obsidian/BarkCloudVault/Platform/CI.md#образы-rattle).
 
 Тот же контракт `Shared/BarkCloud.Proto/configuration_api.proto` (17 RPC), те же таблицы PostgreSQL и переменные окружения. HTTP/2, HPACK, protobuf, протокол PostgreSQL и SCRAM-SHA-256 написаны здесь же, в `src/`.
 

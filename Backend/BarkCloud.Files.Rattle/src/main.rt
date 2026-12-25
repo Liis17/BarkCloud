@@ -1,0 +1,227 @@
+#![targets("x86_64-linux")]
+
+//! `BarkCloud.Files` in Rattle: the same contracts over the same database, queues and object storage.
+
+mod access;
+mod activity;
+mod albums;
+mod amqp;
+mod api;
+mod app;
+mod archive;
+mod backfill;
+mod blobs;
+mod bus;
+mod bytes;
+mod clock;
+mod cloud;
+mod config;
+mod covers;
+mod crypto;
+mod db;
+mod deflate;
+mod documents;
+mod dynamic;
+mod exif;
+mod failure;
+mod files;
+mod gallery;
+mod gate;
+mod hpack;
+mod http;
+mod http2;
+mod id;
+mod inflate;
+mod jpeg;
+mod jpeg_writer;
+mod json;
+mod jwt;
+mod kinds;
+mod log;
+mod media;
+mod metadata;
+mod metrics;
+mod music;
+mod pdf;
+mod pg;
+mod picture;
+mod pipeline;
+mod png;
+mod previews;
+mod proto;
+mod purge;
+mod rpc;
+mod s3;
+mod search;
+mod service;
+mod shares;
+mod stats;
+mod temporary;
+mod text;
+mod tools;
+mod tree;
+mod unzip;
+mod uploads;
+mod variants;
+mod uri;
+mod web;
+mod workers;
+mod xml;
+mod zip;
+
+use access::Access;
+use app::App;
+use bus::Bus;
+use config::{Config, variable};
+use db::Database;
+use jwt::Verifier;
+use metrics::Metrics;
+use s3::Storage;
+use service::Queue;
+use stats::Stats;
+use std::net::TcpListener;
+use std::sync::Arc;
+
+/// Reads a connection string of Npgsql.
+fn database_settings(text: &str) -> pg::Settings {
+    let mut settings = pg::Settings {
+        host: String::new(),
+        port: 5432,
+        database: String::new(),
+        username: String::new(),
+        password: String::new(),
+    };
+    for (name, value) in connection_parts(text) {
+        match text::to_lower(name.trim()).replace(" ", "").as_str() {
+            "host" | "server" => settings.host = value,
+            "port" => settings.port = value.trim().parse::<u16>().unwrap_or(5432),
+            "database" | "db" => settings.database = value,
+            "username" | "userid" | "uid" | "user" => settings.username = value,
+            "password" | "pwd" | "psw" => settings.password = value,
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// Splits `name=value;..`, where a value may be in quotes, which are doubled inside.
+fn connection_parts(text: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((name, after)) = rest.split_once("=") {
+        let after = after.trim_start();
+        let mut value = String::new();
+        let quote = after.chars().next().unwrap_or(' ');
+        if quote == '"' || quote == '\'' {
+            let mut end = 1usize;
+            let mut is_open = true;
+            let inner = after.get(1..).unwrap_or("");
+            let mut characters = inner.chars().peekable();
+            while let Some(character) = characters.next() {
+                end = end.saturating_add(character.len_utf8());
+                if character == quote {
+                    if characters.peek().copied() != Some(quote) {
+                        is_open = false;
+                        break;
+                    }
+                    characters.next();
+                    end = end.saturating_add(1);
+                }
+                value.push(character);
+            }
+            let after = after.get(end..).unwrap_or("");
+            rest = if is_open { "" } else { after.split_once(";").unwrap_or(("", "")).1 };
+        } else {
+            let (plain, after) = after.split_once(";").unwrap_or((after, ""));
+            value = plain.trim().to_string();
+            rest = after;
+        }
+        parts.push((name.trim_start_matches(';').trim().to_string(), value));
+    }
+    parts
+}
+
+#[unconfined]
+fn listen(port: &str) -> Result<TcpListener, String> {
+    let Ok(number) = port.parse::<u16>() else {
+        return Err(format!("Некорректное значение порта в конфигурации. RunSettings:Port = '{port}'."));
+    };
+    match TcpListener::bind(("0.0.0.0", number)) {
+        Ok(listener) => Ok(listener),
+        Err(error) => Err(format!("Failed to bind to port {port}: {error}")),
+    }
+}
+
+/// The first of a setting and a variable of the environment that isn't empty.
+#[unconfined]
+fn setting_or(config: &Config, name: &str, fallback: &str) -> String {
+    match config.get(name) {
+        Some(value) if !value.is_empty() => value,
+        _ => variable(fallback).unwrap_or(String::new()),
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let config = config::load()?;
+    let metrics = Arc::new(Metrics::new());
+    let verifier = Verifier::new(
+        &setting_or(&config, "JwtSettings:PublicKeyFile", "JWT_PUBLIC_KEY_FILE"),
+        &config.text("JwtSettings:Issuer"),
+        &config.text("JwtSettings:Audience"),
+    )?;
+    let credential = setting_or(&config, "ServiceAuth:Credential", "SERVICE_CREDENTIAL");
+    if credential.is_empty() {
+        return Err("Не задан секрет сервиса для получения сервисного JWT. Укажите ServiceAuth:Credential \
+                    в конфигурации или переменную окружения SERVICE_CREDENTIAL."
+            .to_string());
+    }
+    let access =
+        Access::new(&config.text("IdentityService:Host"), &config.text("UsersService:Host"), credential)?;
+    let app = Arc::new(App {
+        base_url: app::base_url(&config),
+        database: Database::new(database_settings(&config.text("FilesDb"))),
+        storage: Storage::new(&config)?,
+        metrics: metrics.clone(),
+        verifier,
+        access,
+        queue: Queue::new(),
+        bus: Bus::new(&config),
+        stats: Stats::new(),
+        config,
+    });
+
+    {
+        let mut lease = app.open().map_err(|failure| failure.message())?;
+        db::migrate(lease.pg()).map_err(|failure| failure.message())?;
+    }
+    gate::initialize(&app).map_err(|failure| failure.message())?;
+    access::start(&app).map_err(|failure| failure.message())?;
+    metrics::start_reports(metrics);
+
+    let port = app.config.text("RunSettings:Port");
+    let listener = listen(&port)?;
+    let web_port = app.config.text("RunSettings:Http1Port");
+    web::listen(listen(&web_port)?, &app);
+    workers::start(&app);
+    backfill::start(&app);
+    variants::start(&app)?;
+    bus::start(&app);
+    service::start_workers(&app);
+    log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
+    http2::listen(&listener, &app);
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let console = variable("ConsoleOutput");
+    log::configure(console.as_deref());
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("Program", &message);
+            1
+        }
+    }
+}

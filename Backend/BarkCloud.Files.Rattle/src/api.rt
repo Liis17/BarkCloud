@@ -1,0 +1,219 @@
+//! The methods of every contract, and who may call them.
+
+use crate::failure::Failure;
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::{albums, archive, blobs, cloud, covers, dynamic, gallery, gate, music, search, shares, stats, uploads};
+
+const PREFIX: &str = "/barkcloud.files.";
+const READ: &str = "files-server.read";
+const WRITE: &str = "files-server.write";
+const STORAGE_ADMIN: &str = "files-server.storage-admin";
+
+#[derive(Clone, Copy)]
+pub enum Policy {
+    User,
+    /// A service with this permission.
+    Service(&'static str),
+}
+
+pub type Reply = Result<Message, Failure>;
+pub type Handler = fn(&mut Call<'_>, &Arguments<'_>) -> Reply;
+
+#[derive(Clone, Copy)]
+pub struct Method {
+    pub policy: Policy,
+    pub run: Handler,
+}
+
+fn split(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix(PREFIX)?.split_once("/")
+}
+
+pub fn has_service(path: &str) -> bool {
+    let Some((service, _)) = split(path) else { return false };
+    matches!(
+        service,
+        "FilesApi"
+            | "CloudApi"
+            | "FilesServerApi"
+            | "AlbumApi"
+            | "MusicApi"
+            | "SearchApi"
+            | "DynamicFolderApi"
+            | "DirectorySizeApi"
+    )
+}
+
+fn find_files(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateUploadSession" => uploads::create,
+        "GetUploadSession" => uploads::get,
+        "ResumeUploadSession" => uploads::resume,
+        "CompleteUploadSession" => uploads::complete,
+        "CancelUploadSession" => uploads::cancel,
+        "GetUploadUrl" => blobs::get_upload_url,
+        "GetTempDownloadUrl" => blobs::get_temp_download_url,
+        "CheckFileHash" => blobs::check_file_hash,
+        "CheckFileHashes" => blobs::check_file_hashes,
+        "GetFileMetadata" => blobs::get_file_metadata,
+        "GetUserStorageInfo" => stats::get_user_storage_info,
+        _ => return None,
+    })
+}
+
+fn find_cloud(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateDirectory" => cloud::create_directory,
+        "GetDirectoryProperties" => cloud::get_directory_properties,
+        "SetDirectoryVisibility" => cloud::set_directory_visibility,
+        "RenameDirectory" => cloud::rename_directory,
+        "SetDirectoryAppearance" => cloud::set_directory_appearance,
+        "MoveDirectory" => cloud::move_directory,
+        "DeleteDirectory" => cloud::delete_directory,
+        "ListDirectory" => cloud::list_directory,
+        "ListDirectoryDetailed" => cloud::list_directory_detailed,
+        "SearchFiles" => cloud::search_files,
+        "AttachFile" => cloud::attach_file,
+        "RenameFileEntry" => cloud::rename_file_entry,
+        "MoveFileEntry" => cloud::move_file_entry,
+        "DeleteFileEntry" => cloud::delete_file_entry,
+        "DeleteFileEntries" => cloud::delete_file_entries,
+        "MoveFileEntries" => cloud::move_file_entries,
+        "ListUserImages" => gallery::list_user_images,
+        "ListUserMedia" => gallery::list_user_media,
+        "GetUserMediaStats" => gallery::get_user_media_stats,
+        "CreateArchive" => archive::create_archive,
+        "DeleteUserMedia" => cloud::delete_user_media,
+        "GetPath" => cloud::get_path,
+        "ListFileActivity" => cloud::list_file_activity,
+        "GetMemories" => gallery::get_memories,
+        "ListMediaLocations" => gallery::list_media_locations,
+        "ListTrash" => cloud::list_trash,
+        "GetTrashSummary" => cloud::get_trash_summary,
+        "RestoreFromTrash" => cloud::restore_from_trash,
+        "DeleteFromTrash" => cloud::delete_from_trash,
+        "EmptyTrash" => cloud::empty_trash,
+        "AddFavorite" => cloud::add_favorite,
+        "RemoveFavorite" => cloud::remove_favorite,
+        "ListFavorites" => cloud::list_favorites,
+        "CreateShare" => shares::create_share,
+        "ListMyShares" => shares::list_my_shares,
+        "RevokeShare" => shares::revoke_share,
+        "CreateFolderShare" => shares::create_folder_share,
+        "ListMyFolderShares" => shares::list_my_folder_shares,
+        "RevokeFolderShare" => shares::revoke_folder_share,
+        "CreateAlbumShare" => shares::create_album_share,
+        "ListMyAlbumShares" => shares::list_my_album_shares,
+        "RevokeAlbumShare" => shares::revoke_album_share,
+        "ShareFileWithUser" => shares::share_file_with_user,
+        "RevokeUserShare" => shares::revoke_user_share,
+        "ListMyOutgoingShares" => shares::list_my_outgoing_shares,
+        "ListMyOutgoingSharesAll" => shares::list_my_outgoing_shares_all,
+        "ListSharedWithMe" => shares::list_shared_with_me,
+        "GetSharedFileDownloadUrl" => shares::get_shared_file_download_url,
+        "SetVideoThumbnail" => covers::set_video_thumbnail,
+        "ShareFolderWithUser" => shares::share_folder_with_user,
+        "RevokeFolderUserShare" => shares::revoke_folder_user_share,
+        "ListMyOutgoingFolderShares" => shares::list_my_outgoing_folder_shares,
+        "ListSharedFoldersWithMe" => shares::list_shared_folders_with_me,
+        "ListSharedDirectory" => shares::list_shared_directory,
+        _ => return None,
+    })
+}
+
+fn find_album(name: &str) -> Option<Handler> {
+    Some(match name {
+        "ListFileAlbumMemberships" => albums::list_memberships,
+        "CreateAlbum" => albums::create_album,
+        "UpdateAlbum" => albums::update_album,
+        "DeleteAlbum" => albums::delete_album,
+        "AddItemsToAlbum" => albums::add_items,
+        "RemoveItemsFromAlbum" => albums::remove_items,
+        "ListAlbums" => albums::list_albums,
+        "ListAlbumItems" => albums::list_album_items,
+        _ => return None,
+    })
+}
+
+fn find_dynamic(name: &str) -> Option<Handler> {
+    Some(match name {
+        "CreateDynamicFolder" => dynamic::create_dynamic_folder,
+        "UpdateDynamicFolder" => dynamic::update_dynamic_folder,
+        "DeleteDynamicFolder" => dynamic::delete_dynamic_folder,
+        "ListDynamicFolders" => dynamic::list_dynamic_folders,
+        "ListDynamicFolderItems" => dynamic::list_dynamic_folder_items,
+        _ => return None,
+    })
+}
+
+fn find_music(name: &str) -> Option<Handler> {
+    Some(match name {
+        "ListTracks" => music::list_tracks,
+        "GetTrackDownloadUrl" => music::get_track_download_url,
+        "CreatePlaylist" => music::create_playlist,
+        "UpdatePlaylist" => music::update_playlist,
+        "DeletePlaylist" => music::delete_playlist,
+        "ListPlaylists" => music::list_playlists,
+        "ListPlaylistTracks" => music::list_playlist_tracks,
+        "AddPlaylistTracks" => music::add_playlist_tracks,
+        "RemovePlaylistTracks" => music::remove_playlist_tracks,
+        "ReorderPlaylistTracks" => music::reorder_playlist_tracks,
+        "CreatePlaylistShare" => music::create_playlist_share,
+        "ListMyPlaylistShares" => music::list_my_playlist_shares,
+        "RevokePlaylistShare" => music::revoke_playlist_share,
+        "SharePlaylistWithUser" => music::share_playlist_with_user,
+        "RevokePlaylistUserShare" => music::revoke_playlist_user_share,
+        "ListMyOutgoingPlaylistShares" => music::list_my_outgoing_playlist_shares,
+        "ListSharedPlaylistsWithMe" => music::list_shared_playlists_with_me,
+        _ => return None,
+    })
+}
+
+fn find_search(name: &str) -> Option<Handler> {
+    Some(match name {
+        "Search" => search::search,
+        "ResolveHit" => search::resolve_hit,
+        "GetFileSearchMetadata" => search::get_file_search_metadata,
+        "ReplaceFileSearchMetadata" => search::replace_file_search_metadata,
+        "ListUserTags" => search::list_user_tags,
+        "GetSearchFilterOptions" => search::get_search_filter_options,
+        "SaveUserTag" => search::save_user_tag,
+        "DeleteUserTag" => search::delete_user_tag,
+        _ => return None,
+    })
+}
+
+fn find_server(name: &str) -> Option<Method> {
+    let (permission, run): (&'static str, Handler) = match name {
+        "BeginStorageCutover" => (STORAGE_ADMIN, gate::begin),
+        "FreezeStorageCutover" => (STORAGE_ADMIN, gate::freeze),
+        "MarkStorageCutoverApplying" => (STORAGE_ADMIN, gate::mark_applying),
+        "CancelStorageCutover" => (STORAGE_ADMIN, gate::cancel),
+        "GetStorageCutovers" => (STORAGE_ADMIN, gate::list),
+        "UploadAvatarServer" => (WRITE, covers::upload_avatar),
+        "GetFileData" => (READ, blobs::get_file_data),
+        "ResolveShare" => (READ, shares::resolve_share),
+        "ResolveFolderShare" => (READ, shares::resolve_folder_share),
+        "ResolveAlbumShare" => (READ, shares::resolve_album_share),
+        "ResolveMusicPlaylistShare" => (READ, music::resolve_playlist_share),
+        _ => return None,
+    };
+    Some(Method { policy: Policy::Service(permission), run })
+}
+
+pub fn find(path: &str) -> Option<Method> {
+    let (service, name) = split(path)?;
+    let run = match (service, name) {
+        ("FilesApi", _) => find_files(name)?,
+        ("CloudApi", _) => find_cloud(name)?,
+        ("FilesServerApi", _) => return find_server(name),
+        ("AlbumApi", _) => find_album(name)?,
+        ("MusicApi", _) => find_music(name)?,
+        ("SearchApi", _) => find_search(name)?,
+        ("DynamicFolderApi", _) => find_dynamic(name)?,
+        ("DirectorySizeApi", "GetSubdirectorySizes") => cloud::get_subdirectory_sizes,
+        _ => return None,
+    };
+    Some(Method { policy: Policy::User, run })
+}

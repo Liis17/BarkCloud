@@ -1,0 +1,883 @@
+//! Sharing: public links to files, folders and albums, and access given to other users.
+
+use crate::activity::{self, Details};
+use crate::api::Reply;
+use crate::clock;
+use crate::cloud::{all_of, cut, empty, one_more};
+use crate::crypto;
+use crate::failure::{self, Failure};
+use crate::files::{self, Detail, File, Links, Looks};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{self, Connection, Parameter, Row, Rows};
+use crate::proto::{Arguments, Message};
+use crate::service::Call;
+use crate::text;
+use crate::tree::{self, ROOT};
+use std::collections::HashMap;
+
+/// A table of public links, and its column that names what is shared.
+#[derive(Clone, Copy)]
+pub struct Table {
+    name: &'static str,
+    target: &'static str,
+}
+
+const FILES: Table = Table { name: "ShareLinks", target: "FileId" };
+const FOLDERS: Table = Table { name: "FolderShareLinks", target: "DirectoryId" };
+const ALBUMS: Table = Table { name: "AlbumShareLinks", target: "AlbumId" };
+pub const PLAYLISTS: Table = Table { name: "MusicPlaylistShareLinks", target: "PlaylistId" };
+
+#[derive(Drop, Clone)]
+pub struct Share {
+    pub id: Id,
+    pub owner: i64,
+    pub target: Id,
+    pub token: String,
+    pub name: String,
+    pub created_at: i64,
+    pub clicks: i64,
+    pub expires_at: Option<i64>,
+}
+
+impl Share {
+    fn read(row: &mut Row<'_>) -> Share {
+        Share {
+            id: row.id(),
+            owner: row.long(),
+            target: row.id(),
+            token: row.text(),
+            name: row.text(),
+            created_at: row.long(),
+            clicks: row.long(),
+            expires_at: row.optional_long(),
+        }
+    }
+
+    /// What the messages of all links begin with.
+    fn show(&self) -> Message {
+        let mut message = Message::new();
+        message.id(1, self.id);
+        message.text(2, &self.token);
+        message.id(3, self.target);
+        message.text(4, &self.name);
+        message.time(5, self.created_at);
+        message.long(6, self.clicks);
+        message
+    }
+
+    /// `ShareInfo`.
+    fn show_file(&self) -> Message {
+        let mut message = self.show();
+        message.optional_time(9, self.expires_at);
+        message
+    }
+
+    /// `FolderShareInfo`.
+    fn show_folder(&self) -> Message {
+        let mut message = self.show();
+        message.optional_time(7, self.expires_at);
+        message
+    }
+
+    /// `AlbumShareInfo` and `MusicPlaylistShareInfo`.
+    pub fn show_with_cover(&self, cover: &str) -> Message {
+        let mut message = self.show();
+        message.text(7, cover);
+        message.optional_time(8, self.expires_at);
+        message
+    }
+}
+
+fn is_over(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_some_and(|at| at <= now)
+}
+
+/// The end of a link that a request asks for, which has to lie in the future.
+pub fn new_expiry(request: &Arguments<'_>, field: u64) -> Result<Option<i64>, Failure> {
+    let expires_at = request.time(field);
+    if is_over(expires_at, clock::now()) {
+        return failure::refuse(failure::SHARE_EXPIRY_INVALID);
+    }
+    Ok(expires_at)
+}
+
+#[unconfined]
+fn new_token() -> String {
+    crypto::to_base64_url(&pg::random_bytes(16))
+}
+
+impl Table {
+    fn select(&self) -> String {
+        let Table { name, target } = *self;
+        format!(
+            r#"SELECT "Id", "OwnerId", "{target}", "Token", "Name", "CreatedAt", "ClickCount", "ExpiresAt" FROM "{name}""#
+        )
+    }
+
+    /// The link with a token, unless its time is over.
+    #[unconfined]
+    pub fn find(&self, pg: &mut Connection, token: &str) -> Result<Option<Share>, Failure> {
+        let sql = format!(r#"{} WHERE "Token" = $1"#, self.select());
+        let rows = pg.query(&sql, &[Parameter::Text(token)])?;
+        let share = rows.first().map(|mut row| Share::read(&mut row));
+        Ok(share.filter(|share| !is_over(share.expires_at, clock::now())))
+    }
+
+    #[unconfined]
+    fn find_own(&self, pg: &mut Connection, owner: i64, column: &str, id: Id) -> Result<Option<Share>, Failure> {
+        let sql = format!(r#"{} WHERE "OwnerId" = $1 AND "{column}" = $2 LIMIT 1"#, self.select());
+        let rows = pg.query(&sql, &[Parameter::Long(owner), Parameter::Id(id)])?;
+        Ok(rows.first().map(|mut row| Share::read(&mut row)))
+    }
+
+    #[unconfined]
+    fn insert(&self, pg: &mut Connection, share: &Share) -> Result<(), Failure> {
+        let Table { name, target } = *self;
+        let sql = format!(
+            r#"INSERT INTO "{name}" ("Id", "OwnerId", "{target}", "Token", "Name", "CreatedAt", "ClickCount", "ExpiresAt")
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#
+        );
+        pg.execute(
+            &sql,
+            &[
+                Parameter::Id(share.id),
+                Parameter::Long(share.owner),
+                Parameter::Id(share.target),
+                Parameter::Text(&share.token),
+                Parameter::Text(&share.name),
+                Parameter::Time(share.created_at),
+                Parameter::Long(share.clicks),
+                Parameter::OptionalTime(share.expires_at),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+        Ok(())
+    }
+
+    /// Shares something that has one link at most: gives its present one, brought up to date, or makes one.
+    #[unconfined]
+    pub fn publish(
+        &self,
+        pg: &mut Connection,
+        owner: i64,
+        target: Id,
+        name: &str,
+        usual_name: &str,
+        expires_at: Option<i64>,
+        replaces_expiry: bool,
+    ) -> Result<Share, Failure> {
+        let now = clock::now();
+        let Some(mut share) = self.find_own(pg, owner, self.target, target)? else {
+            let name = if text::is_blank(name) { usual_name } else { name };
+            let share = new_share(owner, target, name, now, expires_at);
+            self.insert(pg, &share)?;
+            return Ok(share);
+        };
+        if is_over(share.expires_at, now) {
+            share.token = new_token();
+            share.created_at = now;
+            share.clicks = 0;
+        } else if !replaces_expiry || share.expires_at == expires_at {
+            return Ok(share);
+        }
+        share.expires_at = expires_at;
+        let table = self.name;
+        pg.execute(
+            &format!(
+                r#"UPDATE "{table}" SET "Token" = $2, "CreatedAt" = $3, "ClickCount" = $4, "ExpiresAt" = $5 WHERE "Id" = $1"#
+            ),
+            &[
+                Parameter::Id(share.id),
+                Parameter::Text(&share.token),
+                Parameter::Time(share.created_at),
+                Parameter::Long(share.clicks),
+                Parameter::OptionalTime(share.expires_at),
+            ],
+        )?;
+        Ok(share)
+    }
+
+    #[unconfined]
+    pub fn click(&self, pg: &mut Connection, id: Id) -> Result<(), Failure> {
+        let table = self.name;
+        pg.execute(
+            &format!(r#"UPDATE "{table}" SET "ClickCount" = "ClickCount" + 1 WHERE "Id" = $1"#),
+            &[Parameter::Id(id)],
+        )?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn remove(&self, pg: &mut Connection, owner: i64, id: Id) -> Result<i64, Failure> {
+        let table = self.name;
+        pg.execute(
+            &format!(r#"DELETE FROM "{table}" WHERE "OwnerId" = $1 AND "Id" = $2"#),
+            &[Parameter::Long(owner), Parameter::Id(id)],
+        )
+    }
+
+    /// A page of the user's links as a request asks for it. All such requests have the same fields.
+    #[unconfined]
+    pub fn page(&self, call: &mut Call<'_>, request: &Arguments<'_>) -> Result<(Vec<Share>, bool), Failure> {
+        let cursor = request.cursor(2, 3)?;
+        let limit = request.limit(1, 50, 200);
+        let (at, id) = cursor.unwrap_or((0, ROOT));
+        let id = id::show(id);
+        let sql = format!(
+            r#"{} WHERE "OwnerId" = $1 AND (NOT $2 OR "CreatedAt" < $3 OR ("CreatedAt" = $3 AND "Id"::text < $4))
+            ORDER BY "CreatedAt" DESC, "Id" DESC LIMIT $5"#,
+            self.select()
+        );
+        let rows = call.pg.query(
+            &sql,
+            &[
+                Parameter::Long(call.user),
+                Parameter::Bool(cursor.is_some()),
+                Parameter::Time(at),
+                Parameter::Text(&id),
+                one_more(limit),
+            ],
+        )?;
+        let mut page = Vec::new();
+        for index in 0..rows.len() {
+            page.push(Share::read(&mut rows.row(index)));
+        }
+        let has_more = cut(&mut page, limit);
+        Ok((page, has_more))
+    }
+}
+
+pub fn put_next(response: &mut Message, page: &[Share], has_more: bool) {
+    if has_more && let Some(last) = page.last() {
+        response.time(2, last.created_at);
+        response.id(3, last.id);
+    }
+}
+
+#[unconfined]
+fn new_share(owner: i64, target: Id, name: &str, now: i64, expires_at: Option<i64>) -> Share {
+    let name = name.to_string();
+    Share { id: id::new(), owner, target, token: new_token(), name, created_at: now, clicks: 0, expires_at }
+}
+
+/// A file that the user may share.
+#[unconfined]
+fn own_file(call: &mut Call<'_>, id: Id) -> Result<File, Failure> {
+    match files::get(call.pg, id)? {
+        Some(file) if file.kind == kinds::CLOUD_FILE && file.is_of(call.user) => {
+            if file.is_ready() { Ok(file) } else { failure::refuse(failure::FILE_NOT_READY) }
+        }
+        _ => failure::refuse(failure::CLOUD_ACCESS_DENIED),
+    }
+}
+
+#[unconfined]
+pub fn create_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let expires_at = new_expiry(request, 3)?;
+    own_file(call, id)?;
+    let share = new_share(call.user, id, request.text(2), clock::now(), expires_at);
+    FILES.insert(call.pg, &share)?;
+    let details = Details::new().id("shareId", share.id).text("name", &share.name);
+    activity::record_one(call.pg, call.user, "share_created", "Создана публичная ссылка", id, None, details);
+    Ok(share.show_file())
+}
+
+#[unconfined]
+pub fn list_my_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (page, has_more) = FILES.page(call, request)?;
+    let ids: Vec<Id> = page.iter().map(|share| share.target).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::Previews)?;
+    let mut response = Message::new();
+    for share in &page {
+        let Some(file) = ready.get(&share.target) else { continue };
+        let mut shown = share.show();
+        shown.int(7, file.media);
+        if let Some(preview) = looks.smallest(file.id) {
+            shown.text(8, &call.app.download_url(preview.file));
+        }
+        shown.optional_time(9, share.expires_at);
+        response.message(1, &shown);
+    }
+    put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn revoke_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let share = FILES.find_own(call.pg, call.user, "Id", id)?;
+    let removed = FILES.remove(call.pg, call.user, id)?;
+    if removed > 0 && let Some(share) = share {
+        let details = Details::new().id("shareId", id).text("name", &share.name);
+        let summary = "Публичная ссылка отозвана";
+        activity::record_one(call.pg, call.user, "share_revoked", summary, share.target, None, details);
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn create_folder_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let expires_at = new_expiry(request, 3)?;
+    tree::lock(call.pg, call.user)?;
+    let directory = tree::own_directory(call.pg, id, call.user)?;
+    let share =
+        FOLDERS.publish(call.pg, call.user, id, request.text(2), &directory.name, expires_at, request.bool(4))?;
+    call.pg.commit()?;
+    Ok(share.show_folder())
+}
+
+#[unconfined]
+pub fn list_my_folder_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (page, has_more) = FOLDERS.page(call, request)?;
+    let mut response = Message::new();
+    for share in &page {
+        response.message(1, &share.show_folder());
+    }
+    put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+/// Takes back a folder's link, and with it those of all files in the folder.
+#[unconfined]
+pub fn revoke_folder_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let Some(share) = FOLDERS.find_own(call.pg, call.user, "Id", id)? else { return empty() };
+    let subtree = tree::ids_of(&tree::subtree(call.pg, call.user, share.target)?);
+    call.pg.execute(
+        r#"DELETE FROM "ShareLinks" WHERE "OwnerId" = $1 AND "FileId" IN (SELECT "FileId" FROM "CloudFileEntries"
+            WHERE "OwnerId" = $1 AND "DirectoryId" = ANY ($2) AND NOT "IsDeleted")"#,
+        &[Parameter::Long(call.user), Parameter::Ids(&subtree)],
+    )?;
+    FOLDERS.remove(call.pg, call.user, id)?;
+    empty()
+}
+
+/// The name, the owner and the cover of an album.
+#[unconfined]
+fn album(pg: &mut Connection, id: Id) -> Result<Option<(String, i64, String)>, Failure> {
+    let rows = pg.query(
+        r#"SELECT "Name", "OwnerId", coalesce("Description", '') FROM "Albums" WHERE "Id" = $1"#,
+        &[Parameter::Id(id)],
+    )?;
+    Ok(rows.first().map(|mut row| (row.text(), row.long(), row.text())))
+}
+
+#[unconfined]
+pub fn create_album_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let expires_at = new_expiry(request, 3)?;
+    let Some((name, owner, _)) = album(call.pg, id)? else { return failure::refuse(failure::ALBUM_NOT_FOUND) };
+    if owner != call.user {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    let share = ALBUMS.publish(call.pg, call.user, id, request.text(2), &name, expires_at, request.bool(4))?;
+    Ok(share.show_with_cover(""))
+}
+
+/// The addresses of covers for things that have the files as covers.
+#[unconfined]
+pub fn cover_urls(call: &mut Call<'_>, covers: &[(Id, Option<Id>)]) -> Result<HashMap<Id, String>, Failure> {
+    let files: Vec<Id> = covers.iter().filter_map(|cover| cover.1).collect();
+    let looks = files::load_previews(call.pg, &files)?;
+    let mut urls = HashMap::new();
+    for (id, file) in covers {
+        if let Some(file) = file && let Some(preview) = looks.cover(*file) {
+            urls.insert(*id, call.app.download_url(preview.file));
+        }
+    }
+    Ok(urls)
+}
+
+/// The addresses of the covers of albums or playlists.
+#[unconfined]
+pub fn covers(call: &mut Call<'_>, table: &str, ids: &[Id]) -> Result<HashMap<Id, String>, Failure> {
+    let rows =
+        call.pg.query(&format!(r#"SELECT "Id", "CoverFileId" FROM "{table}" WHERE "Id" = ANY ($1)"#), &[Parameter::Ids(ids)])?;
+    let mut covers = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        covers.push((row.id(), row.optional_id()));
+    }
+    cover_urls(call, &covers)
+}
+
+#[unconfined]
+pub fn list_my_album_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let (page, has_more) = ALBUMS.page(call, request)?;
+    let ids: Vec<Id> = page.iter().map(|share| share.target).collect();
+    let covers = covers(call, "Albums", &ids)?;
+    let mut response = Message::new();
+    for share in &page {
+        let cover = covers.get(&share.target).map(|url| url.as_str()).unwrap_or("");
+        response.message(1, &share.show_with_cover(cover));
+    }
+    put_next(&mut response, &page, has_more);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn revoke_album_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    ALBUMS.remove(call.pg, call.user, id)?;
+    empty()
+}
+
+// What the public pages show
+
+/// `PublicFileEntry`.
+fn show_public(call: &Call<'_>, file: &File, name: &str, looks: &Looks, links: &HashMap<Id, Links>) -> Message {
+    let links = links.get(&file.id);
+    let mut message = Message::new();
+    message.id(1, file.id);
+    message.text(2, name);
+    message.int(3, file.media);
+    if let Some(links) = links {
+        message.text(4, &links.original);
+    }
+    if let Some(preview) = looks.largest(file.id) {
+        message.text(5, &call.app.download_url(preview.file));
+    }
+    message.long(6, file.size);
+    message.int(7, file.width.unwrap_or(0));
+    message.int(8, file.height.unwrap_or(0));
+    if let Some(links) = links {
+        links.put_qualities(&mut message, 9);
+    }
+    message
+}
+
+/// Shows the folders and files in a folder as two fields of a response.
+#[unconfined]
+fn put_directory(
+    call: &mut Call<'_>,
+    response: &mut Message,
+    fields: (u64, u64),
+    owner: i64,
+    directory: Id,
+    expires_at: Option<i64>,
+) -> Result<(), Failure> {
+    let mut children = tree::subdirectories(call.pg, owner, Some(directory))?;
+    children.sort_by(|left, right| left.name.cmp(&right.name));
+    for child in &children {
+        let mut entry = Message::new();
+        entry.id(1, child.id);
+        entry.text(2, &child.name);
+        response.message(fields.0, &entry);
+    }
+    let entries = tree::live_entries_in(call.pg, owner, &[directory])?;
+    let ids: Vec<Id> = entries.iter().map(|entry| entry.file).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::Previews)?;
+    let links = files::make_links(call.app, call.pg, &all_of(&ready), expires_at)?;
+    for entry in &entries {
+        if let Some(file) = ready.get(&entry.file) {
+            response.message(fields.1, &show_public(call, file, &entry.name, &looks, &links));
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn resolve_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut response = Message::new();
+    let Some(share) = FILES.find(call.pg, request.text(1))? else { return Ok(response) };
+    let file = match files::get(call.pg, share.target)? {
+        Some(file) if file.is_ready() => file,
+        _ => return Ok(response),
+    };
+    FILES.click(call.pg, share.id)?;
+    let links = files::make_links(call.app, call.pg, &[&file], share.expires_at)?;
+    let looks = files::load_looks(call.pg, &[&file], Detail::Previews)?;
+    response.bool(1, true);
+    response.id(2, file.id);
+    response.text(3, &share.name);
+    if let Some(links) = links.get(&file.id) {
+        response.text(4, &links.original);
+    }
+    response.int(5, file.media);
+    if let Some(preview) = looks.largest(file.id) {
+        response.text(6, &call.app.download_url(preview.file));
+    }
+    response.int(7, file.width.unwrap_or(0));
+    response.int(8, file.height.unwrap_or(0));
+    response.long(9, file.size);
+    if let Some(links) = links.get(&file.id) {
+        links.put_qualities(&mut response, 10);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn resolve_folder_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut response = Message::new();
+    let Some(share) = FOLDERS.find(call.pg, request.text(1))? else { return Ok(response) };
+    let Some(root) = tree::directory(call.pg, share.target)? else { return Ok(response) };
+    let mut current = root.clone();
+    let named = request.text(2);
+    if text::is_blank(named) {
+        FOLDERS.click(call.pg, share.id)?;
+    } else {
+        let subtree = tree::subtree(call.pg, share.owner, root.id)?;
+        let id = id::parse(named);
+        match subtree.into_iter().find(|directory| Some(directory.id) == id) {
+            Some(found) => current = found,
+            None => return Ok(response),
+        }
+    }
+    response.bool(1, true);
+    response.text(2, &root.name);
+    if current.id != root.id {
+        response.id(3, current.id);
+    }
+    response.text(4, &current.name);
+    put_directory(call, &mut response, (5, 6), share.owner, current.id, share.expires_at)?;
+    Ok(response)
+}
+
+/// A page of an album's files with the times at which they were added, and one more if there are others.
+#[unconfined]
+pub fn album_page(
+    pg: &mut Connection,
+    album: Id,
+    cursor: Option<(i64, Id)>,
+    limit: usize,
+) -> Result<Vec<(Id, i64)>, Failure> {
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let rows = pg.query(
+        r#"SELECT "FileId", "AddedAt" FROM "AlbumItems" WHERE "AlbumId" = $1
+            AND (NOT $2 OR "AddedAt" < $3 OR ("AddedAt" = $3 AND "FileId"::text < $4))
+        ORDER BY "AddedAt" DESC, "FileId" DESC LIMIT $5"#,
+        &[
+            Parameter::Id(album),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        page.push((row.id(), row.long()));
+    }
+    Ok(page)
+}
+
+#[unconfined]
+pub fn resolve_album_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let mut response = Message::new();
+    let Some(share) = ALBUMS.find(call.pg, request.text(1))? else { return Ok(response) };
+    let Some((name, _, description)) = album(call.pg, share.target)? else { return Ok(response) };
+    let limit = request.limit(2, 100, 200);
+    if cursor.is_none() {
+        ALBUMS.click(call.pg, share.id)?;
+    }
+    let mut page = album_page(call.pg, share.target, cursor, limit)?;
+    let has_more = cut(&mut page, limit);
+    let ids: Vec<Id> = page.iter().map(|item| item.0).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let trashed = files::trashed(call.pg, share.owner, &ids)?;
+    let mut shown = Vec::new();
+    for file in ready.values() {
+        if !trashed.contains(&file.id) {
+            shown.push(file);
+        }
+    }
+    let looks = files::load_looks(call.pg, &shown, Detail::Previews)?;
+    let links = files::make_links(call.app, call.pg, &shown, share.expires_at)?;
+    response.bool(1, true);
+    response.text(2, &name);
+    response.text(3, &description);
+    for (id, _) in &page {
+        if let Some(file) = ready.get(id) && !trashed.contains(id) {
+            response.message(4, &show_public(call, file, file.name(), &looks, &links));
+        }
+    }
+    if has_more && let Some((id, at)) = page.last() {
+        response.time(5, *at);
+        response.id(6, *id);
+    }
+    Ok(response)
+}
+
+// Access for other users
+
+/// Whether the owner of a grant `g` hasn't put the file into the trash.
+pub const NOT_TRASHED: &str = r#"(EXISTS (SELECT 1 FROM "CloudFileEntries" e
+        WHERE e."OwnerId" = g."OwnerId" AND e."FileId" = g."FileId" AND NOT e."IsDeleted")
+    OR NOT EXISTS (SELECT 1 FROM "CloudFileEntries" e
+        WHERE e."OwnerId" = g."OwnerId" AND e."FileId" = g."FileId" AND e."IsDeleted"))"#;
+
+/// Gives a user access to a file or to a folder. `None` if it was given before.
+#[unconfined]
+pub fn grant(pg: &mut Connection, table: Table, owner: i64, target: Id, recipient: i64) -> Result<Option<Id>, Failure> {
+    let id = id::new();
+    let Table { name, target: column } = table;
+    let added = pg
+        .execute(
+            &format!(
+                r#"INSERT INTO "{name}" ("Id", "OwnerId", "RecipientId", "{column}", "CreatedAt") SELECT $1, $2, $3, $4, $5
+                WHERE NOT EXISTS (SELECT 1 FROM "{name}" WHERE "OwnerId" = $2 AND "{column}" = $4 AND "RecipientId" = $3)"#
+            ),
+            &[
+                Parameter::Id(id),
+                Parameter::Long(owner),
+                Parameter::Long(recipient),
+                Parameter::Id(target),
+                Parameter::Time(clock::now()),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    Ok(if added > 0 { Some(id) } else { None })
+}
+
+const FILE_GRANTS: Table = Table { name: "FileGrants", target: "FileId" };
+pub const GRANTS_OF_PLAYLISTS: Table = Table { name: "MusicPlaylistGrants", target: "PlaylistId" };
+const FOLDER_GRANTS: Table = Table { name: "DirectoryGrants", target: "DirectoryId" };
+
+#[unconfined]
+pub fn share_file_with_user(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let recipient = request.long(2);
+    own_file(call, id)?;
+    if recipient == call.user {
+        return empty();
+    }
+    if let Some(grant) = grant(call.pg, FILE_GRANTS, call.user, id, recipient)? {
+        let details = Details::new().id("grantId", grant).long("recipientUserId", recipient);
+        activity::record_one(call.pg, call.user, "shared_with_user", "Выдан доступ пользователю", id, None, details);
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn revoke_user_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let removed = call.pg.query(
+        r#"DELETE FROM "FileGrants" WHERE "OwnerId" = $1 AND "Id" = $2 RETURNING "FileId", "RecipientId""#,
+        &[Parameter::Long(call.user), Parameter::Id(id)],
+    )?;
+    if let Some(mut row) = removed.first() {
+        let file = row.id();
+        let details = Details::new().id("grantId", id).long("recipientUserId", row.long());
+        let summary = "Доступ пользователя отозван";
+        activity::record_one(call.pg, call.user, "user_share_revoked", summary, file, None, details);
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn list_my_outgoing_shares(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let rows = call.pg.query(
+        r#"SELECT "Id", "RecipientId", "CreatedAt" FROM "FileGrants"
+        WHERE "OwnerId" = $1 AND "FileId" = $2 ORDER BY "CreatedAt" DESC"#,
+        &[Parameter::Long(call.user), Parameter::Id(request.id(1)?)],
+    )?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut item = Message::new();
+        item.id(1, row.id());
+        item.long(2, row.long());
+        item.time(3, row.long());
+        response.message(1, &item);
+    }
+    Ok(response)
+}
+
+/// A page of files that were shared by the user, or with them. The other side's user is the third field.
+#[unconfined]
+fn list_grants(call: &mut Call<'_>, request: &Arguments<'_>, other: &str, condition: &str) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let sql = format!(
+        r#"SELECT g."Id", g."FileId", g."{other}", g."CreatedAt" FROM "FileGrants" g WHERE {condition}
+            AND (NOT $2 OR g."CreatedAt" < $3 OR (g."CreatedAt" = $3 AND g."Id"::text < $4))
+        ORDER BY g."CreatedAt" DESC, g."Id" DESC LIMIT $5"#
+    );
+    let rows = call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        page.push((row.id(), row.id(), row.long(), row.long()));
+    }
+    let has_more = cut(&mut page, limit);
+    let ids: Vec<Id> = page.iter().map(|grant| grant.1).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::Previews)?;
+    let mut response = Message::new();
+    for (grant, file, user, shared_at) in &page {
+        if let Some(file) = ready.get(file) {
+            let mut item = Message::new();
+            item.id(1, *grant);
+            item.message(2, &files::show(call.app, file, &looks));
+            item.long(3, *user);
+            item.time(4, *shared_at);
+            response.message(1, &item);
+        }
+    }
+    if has_more && let Some((grant, _, _, shared_at)) = page.last() {
+        response.time(2, *shared_at);
+        response.id(3, *grant);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_my_outgoing_shares_all(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    list_grants(call, request, "RecipientId", r#"g."OwnerId" = $1"#)
+}
+
+#[unconfined]
+pub fn list_shared_with_me(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    list_grants(call, request, "OwnerId", &format!(r#"g."RecipientId" = $1 AND {NOT_TRASHED}"#))
+}
+
+/// The folders that others share with a user: the grants, their owners, the folders and the times.
+#[unconfined]
+fn folders_for(pg: &mut Connection, recipient: i64) -> Result<Rows, Failure> {
+    pg.query(
+        r#"SELECT "OwnerId", "DirectoryId" FROM "DirectoryGrants" WHERE "RecipientId" = $1
+        ORDER BY "CreatedAt" DESC, "Id" DESC"#,
+        &[Parameter::Long(recipient)],
+    )
+}
+
+/// Whether a file lies in a folder that is shared with the user.
+#[unconfined]
+fn is_in_shared_folder(pg: &mut Connection, recipient: i64, file: Id) -> Result<bool, Failure> {
+    let grants = folders_for(pg, recipient)?;
+    for index in 0..grants.len() {
+        let mut row = grants.row(index);
+        let owner = row.long();
+        let entries = tree::live_entries_of(pg, owner, &[file])?;
+        if entries.is_empty() {
+            continue;
+        }
+        let subtree = tree::ids_of(&tree::subtree(pg, owner, row.id())?);
+        if entries.iter().any(|entry| subtree.contains(&entry.directory)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[unconfined]
+pub fn get_shared_file_download_url(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let is_granted = call
+        .pg
+        .query(
+            &format!(
+                r#"SELECT EXISTS (SELECT 1 FROM "FileGrants" g WHERE g."RecipientId" = $1 AND g."FileId" = $2 AND {NOT_TRASHED})"#
+            ),
+            &[Parameter::Long(call.user), Parameter::Id(id)],
+        )?
+        .scalar_bool();
+    if !is_granted && !is_in_shared_folder(call.pg, call.user, id)? {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    let Some(file) = files::get(call.pg, id)? else { return failure::refuse(failure::FILE_NOT_FOUND) };
+    if !file.is_ready() {
+        return failure::refuse(failure::FILE_NOT_READY);
+    }
+    let links = files::make_links(call.app, call.pg, &[&file], None)?;
+    let mut response = Message::new();
+    if let Some(links) = links.get(&id) {
+        response.text(1, &links.original);
+        links.put_qualities(&mut response, 2);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn share_folder_with_user(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let recipient = request.long(2);
+    tree::lock(call.pg, call.user)?;
+    tree::own_directory(call.pg, id, call.user)?;
+    if recipient != call.user {
+        grant(call.pg, FOLDER_GRANTS, call.user, id, recipient)?;
+        call.pg.commit()?;
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn revoke_folder_user_share(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    FOLDER_GRANTS.remove(call.pg, call.user, id)?;
+    empty()
+}
+
+/// The folders that the user shares, or that are shared with them, unless the folders were deleted.
+#[unconfined]
+fn list_folder_grants(call: &mut Call<'_>, own: &str, other: &str) -> Reply {
+    let sql = format!(
+        r#"SELECT g."Id", g."DirectoryId", d."Name", g."{other}", g."CreatedAt"
+        FROM "DirectoryGrants" g JOIN "CloudDirectories" d ON d."Id" = g."DirectoryId"
+        WHERE g."{own}" = $1 ORDER BY g."CreatedAt" DESC, g."Id" DESC"#
+    );
+    let rows = call.pg.query(&sql, &[Parameter::Long(call.user)])?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut item = Message::new();
+        item.id(1, row.id());
+        item.id(2, row.id());
+        item.text(3, &row.text());
+        item.long(4, row.long());
+        item.time(5, row.long());
+        response.message(1, &item);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_my_outgoing_folder_shares(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    list_folder_grants(call, "OwnerId", "RecipientId")
+}
+
+#[unconfined]
+pub fn list_shared_folders_with_me(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    list_folder_grants(call, "RecipientId", "OwnerId")
+}
+
+/// The contents of a folder that lies in one shared with the user.
+#[unconfined]
+pub fn list_shared_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let mut response = Message::new();
+    let grants = folders_for(call.pg, call.user)?;
+    for index in 0..grants.len() {
+        let mut row = grants.row(index);
+        let owner = row.long();
+        for directory in &tree::subtree(call.pg, owner, row.id())? {
+            if directory.id == id {
+                response.bool(1, true);
+                response.id(2, id);
+                response.text(3, &directory.name);
+                put_directory(call, &mut response, (4, 5), owner, id, None)?;
+                return Ok(response);
+            }
+        }
+    }
+    Ok(response)
+}

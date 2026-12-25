@@ -1,0 +1,115 @@
+//! Text operations that have to agree with .NET's.
+
+/// `string.IsNullOrWhiteSpace`.
+pub fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// `string.ToLowerInvariant`, which maps each character to at most one other.
+pub fn to_lower(text: &str) -> String {
+    let mut lower = String::new();
+    for character in text.chars() {
+        let mut mapped = character.to_lowercase();
+        let first = mapped.next().unwrap_or(character);
+        lower.push(if mapped.next().is_none() { first } else { character });
+    }
+    lower
+}
+
+fn to_upper(character: char) -> char {
+    if character.is_ascii() {
+        return character.to_ascii_uppercase();
+    }
+    let mut mapped = character.to_uppercase();
+    let first = mapped.next().unwrap_or(character);
+    if mapped.next().is_none() { first } else { character }
+}
+
+/// `StringComparison.OrdinalIgnoreCase`.
+pub fn equals_ignoring_case(left: &str, right: &str) -> bool {
+    let mut others = right.chars();
+    for one in left.chars() {
+        let Some(other) = others.next() else { return false };
+        if one != other && to_upper(one) != to_upper(other) {
+            return false;
+        }
+    }
+    others.next().is_none()
+}
+
+/// `string.Length`, which counts UTF-16 code units.
+pub fn utf16_length(text: &str) -> usize {
+    let mut length = 0usize;
+    for character in text.chars() {
+        length = length.saturating_add(character.len_utf16());
+    }
+    length
+}
+
+/// Whose change it was, if the client said so.
+pub fn actor(name: &str) -> String {
+    if is_blank(name) { "unknown".to_string() } else { name.trim().to_string() }
+}
+
+pub fn trim_slashes(text: &str) -> &str {
+    text.trim_end_matches('/')
+}
+
+/// `long.TryParse` with `NumberStyles.Integer` and the invariant culture.
+pub fn parse_long(text: &str) -> Option<i64> {
+    let text = text.trim_matches(|character: char| matches!(character, ' ' | '\t'..='\r'));
+    let (is_negative, digits) = if let Some(rest) = text.strip_prefix("-") {
+        (true, rest)
+    } else {
+        (false, text.strip_prefix("+").unwrap_or(text))
+    };
+    let number = parse_digits(digits)?;
+    Some(if is_negative { number.wrapping_neg() } else { number })
+}
+
+/// `int.TryParse` in the same way.
+pub fn parse_int(text: &str) -> Option<i32> {
+    i32::try_from(parse_long(text)?).ok()
+}
+
+/// `long.TryParse` with `NumberStyles.None`: digits only.
+pub fn parse_digits(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut number = 0i64;
+    for byte in text.as_bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let digit = i64::from(byte.wrapping_sub(b'0'));
+        number = number.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(number)
+}
+
+/// A JSON string, escaped as `System.Text.Json` does by default.
+pub fn push_json(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '"' | '&' | '\'' | '+' | '<' | '>' | '`' => push_units(out, character),
+            ' '..='~' => out.push(character),
+            _ => push_units(out, character),
+        }
+    }
+    out.push('"');
+}
+
+fn push_units(out: &mut String, character: char) {
+    let mut units = [0u16; 2];
+    for unit in character.encode_utf16(&mut units).iter() {
+        out.push_str(&format!("\\u{:04X}", *unit));
+    }
+}

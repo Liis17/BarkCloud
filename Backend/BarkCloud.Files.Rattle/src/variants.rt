@@ -1,0 +1,357 @@
+//! AV1 derivatives. The generation in PostgreSQL fences both progress and publication.
+use crate::app::App;
+use crate::db::Lease;
+use crate::failure::{self, Failure};
+use crate::files::{self, File};
+use crate::gate;
+use crate::http::{Pool, COPY_SIZE};
+use crate::id::{self, Id};
+use crate::json::Json;
+use crate::kinds;
+use crate::log;
+use crate::media;
+use crate::pg::Parameter;
+use crate::workers;
+use std::fs;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+const SOURCE: &str = "VideoVariantWorker";
+const HEIGHTS: [i32; 5] = [360, 720, 1080, 1440, 2160];
+
+#[derive(Drop)]
+struct Worker {
+    app: Arc<App>,
+    root: String,
+    address: String,
+    token: String,
+    owner: String,
+    generation: i64,
+    http: Pool,
+}
+
+#[unconfined]
+pub fn start(app: &Arc<App>) -> Result<(), String> {
+    let cfg = &app.config;
+    if !cfg.bool("VideoVariants:Enabled") { return Ok(()); }
+    let root = cfg.get("VideoVariants:WorkDirectory").unwrap_or("/mnt/transcode".to_string());
+    if !root.starts_with('/') { return Err("VideoVariants:WorkDirectory должен быть абсолютным путём.".to_string()); }
+    let url = cfg.get("VideoVariants:TranscoderUrl").unwrap_or("http://cloud-transcoder:8080".to_string());
+    let Some(address) = url.trim_end_matches('/').strip_prefix("http://") else {
+        return Err("VideoVariants:TranscoderUrl requires HTTP.".to_string());
+    };
+    let token = cfg.text("TRANSCODER_TOKEN");
+    if token.trim().is_empty() || token.contains('\r') || token.contains('\n') {
+        return Err("Для обработки видео не задан TRANSCODER_TOKEN.".to_string());
+    }
+    directory(&root).map_err(|err| err.message())?;
+    let mut worker = Worker { app: app.clone(), root, address: address.to_string(), token,
+        owner: id::show_plain(id::new()), generation: 0, http: Pool::new() };
+    thread::spawn_detached_with_stack(1_048_576, move || loop {
+        if let Err(error) = worker.acquire() { log::error(SOURCE, &error.message()); }
+        workers::sleep(60);
+    });
+    Ok(())
+}
+
+#[unconfined]
+fn directory(path: &str) -> Result<(), Failure> {
+    fs::create_dir_all(path).map_err(|err| Failure::Other(format!("{path}: {err}")))?;
+    if !fs::symlink_metadata(path).is_ok_and(|item| item.is_dir()) {
+        return failure::other("Рабочая папка видео не должна быть ссылкой.");
+    }
+    Ok(())
+}
+
+impl Worker {
+    #[unconfined]
+    fn acquire(&mut self) -> Result<(), Failure> {
+        let rows = self.app.open()?.pg().query(
+            r#"INSERT INTO "VideoTranscodeLeases" AS l ("Id","OwnerInstanceId","Generation","ExpiresAt")
+            VALUES (1,$1,1,now()+interval '2 minutes') ON CONFLICT ("Id") DO UPDATE
+            SET "OwnerInstanceId"=$1,"Generation"=l."Generation"+1,"ExpiresAt"=now()+interval '2 minutes'
+            WHERE l."ExpiresAt" <= now() RETURNING "Generation""#, &[Parameter::Text(&self.owner)])?;
+        let Some(mut row) = rows.first() else { return Ok(()) };
+        self.generation = row.long();
+        let generation = self.generation;
+        let app = self.app.clone();
+        let active = Arc::new(AtomicBool::new(true));
+        let live = active.clone();
+        thread::spawn_detached_with_stack(1_048_576, move || loop {
+            workers::sleep(30);
+            if !live.load(Ordering::Acquire) { break; }
+            let renewed = app.open().and_then(|mut lease| lease.pg().execute(
+                r#"UPDATE "VideoTranscodeLeases" SET "ExpiresAt"=now()+interval '2 minutes'
+                WHERE "Id"=1 AND "Generation"=$1 AND "ExpiresAt">now()"#, &[Parameter::Long(generation)]));
+            if !matches!(renewed, Ok(1)) { live.store(false, Ordering::Release); break; }
+        });
+        let result = self.queue(&active);
+        active.store(false, Ordering::Release);
+        result
+    }
+
+    #[unconfined]
+    fn fence(&self) -> Result<Lease, Failure> {
+        let mut lease = self.app.open()?;
+        lease.pg().begin();
+        if lease.pg().query(r#"SELECT 1 FROM "VideoTranscodeLeases" WHERE "Id"=1 AND "Generation"=$1
+            AND "OwnerInstanceId"=$2 AND "ExpiresAt">clock_timestamp() FOR UPDATE"#,
+            &[Parameter::Long(self.generation), Parameter::Text(&self.owner)])?.is_empty() {
+            return failure::other("Экземпляр Files потерял аренду обработки видео.");
+        }
+        Ok(lease)
+    }
+
+    #[unconfined]
+    fn request(&self, method: &str, suffix: &str, body: &str) -> Result<Json, Failure> {
+        let (host, base) = self.address.split_once('/').unwrap_or((&self.address, ""));
+        let prefix = if base.is_empty() { String::new() } else { format!("/{base}") };
+        let address = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+        let token = &self.token;
+        let length = body.len();
+        let head = format!("{method} {prefix}/jobs{suffix} HTTP/1.1\r\nHost: {host}\r\nX-Transcoder-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n");
+        let (reply, bytes) = self.http.exchange(&address, &head, body.as_bytes(), false)?;
+        let status = reply.status;
+        self.http.keep(reply);
+        if status == 404 && method != "POST" { return Ok(Json::Null); }
+        if !(200..300).contains(&status) { return failure::other(&format!("Transcoder HTTP {status}")); }
+        std::str::from_utf8(&bytes).ok().and_then(|s| Json::parse(s))
+            .ok_or(Failure::Other("Transcoder returned invalid JSON".to_string()))
+    }
+
+    #[unconfined]
+    fn stop_previous(&self) -> Result<(), Failure> {
+        let job = self.request("GET", "", "")?;
+        if job.get("status").text() == "running" {
+            if job.get("generation").long().unwrap_or(i64::MAX) > self.generation {
+                return failure::other("Transcoder выполняет задание более нового поколения.");
+            }
+            let key = job.get("id").text();
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return failure::other("Invalid transcoder job id");
+            }
+            if self.request("DELETE", &format!("/{key}"), "")?.get("status").text() == "running" {
+                return failure::other("Transcoder не подтвердил остановку задания.");
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn transcode(&self, relative: &str, height: i32) -> Result<(), Failure> {
+        let generation = self.generation;
+        let body = format!(r#"{{"input":"{relative}/source","output":"{relative}/{height}p.webm","height":{height},"generation":{generation}}}"#);
+        let mut job = self.request("POST", "", &body)?;
+        let key = job.get("id").text().to_string();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return failure::other("Invalid transcoder job id");
+        }
+        while job.get("status").text() == "running" {
+            workers::sleep(2);
+            self.fence()?.pg().commit()?;
+            job = self.request("GET", &format!("/{key}"), "")?;
+        }
+        if job.get("status").text() != "completed" {
+            return failure::other(&format!("Transcoder: {}", job.get("error").text()));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn queue(&self, active: &AtomicBool) -> Result<(), Failure> {
+        self.stop_previous()?;
+        let cols = files::COLUMNS;
+        let sql = format!(r#"SELECT {cols}, m."DurationSeconds", s."SkippedHeights" FROM "UploadedFiles" f
+            LEFT JOIN "FileMetadata" m ON m."FileId"=f."Id"
+            LEFT JOIN "VideoTranscodeStates" s ON s."FileId"=f."Id"
+            WHERE f."Type"=2 AND f."MediaKind"=2 AND cardinality(f."Uploaders")>0 AND {}
+            AND (s."Status" IS NULL OR s."Status"=0 OR (s."Status"=3 AND s."Attempts"<3))
+            ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT 1"#, files::IS_READY);
+        while active.load(Ordering::Acquire) {
+            self.reconcile()?;
+            let rows = self.app.open()?.pg().query(&sql, &[])?;
+            let Some(mut row) = rows.first() else { workers::sleep(60); continue };
+            let file = File::read(&mut row);
+            let duration = row.optional_double();
+            let skipped = row.ints();
+            if let Err(error) = self.process(&file, duration, &skipped) {
+                self.stop_previous()?;
+                self.clean(file.id);
+                log::error(SOURCE, &error.message());
+                self.progress(file.id, 3, Some(&error.message()), None)?;
+                workers::sleep(5);
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn clean(&self, file: Id) {
+        let parent = format!("{}/{}", self.root, self.generation);
+        let folder = format!("{parent}/{}", id::show_plain(file));
+        if !fs::symlink_metadata(parent.as_str()).is_ok_and(|item| item.is_dir())
+            || !fs::symlink_metadata(folder.as_str()).is_ok_and(|item| item.is_dir()) {
+            return;
+        }
+        let _ = fs::remove_file(format!("{folder}/source").as_str());
+        for height in HEIGHTS {
+            let _ = fs::remove_file(format!("{folder}/{height}p.webm").as_str());
+        }
+        let _ = fs::remove_dir(folder.as_str());
+    }
+
+    #[unconfined]
+    fn progress(&self, file: Id, status: i32, reason: Option<&str>, skip: Option<i32>) -> Result<(), Failure> {
+        let mut lease = self.fence()?;
+        let pg = lease.pg();
+        if files::lock_live(pg, &[file])?.is_empty() { return Ok(()); }
+        let message = reason.map(|s| s.chars().take(2048).collect::<String>());
+        pg.execute(r#"INSERT INTO "VideoTranscodeStates" AS s
+            ("FileId","Status","Attempts","SkippedHeights","LastError","UpdatedAt")
+            VALUES ($1,$2,CASE WHEN $2=3 THEN 1 ELSE 0 END,array_remove(ARRAY[$4],NULL),$3,now())
+            ON CONFLICT ("FileId") DO UPDATE SET "Status"=$2,"LastError"=$3,"UpdatedAt"=now(),
+            "Attempts"=s."Attempts"+EXCLUDED."Attempts","SkippedHeights"=s."SkippedHeights" || EXCLUDED."SkippedHeights""#,
+            &[Parameter::Id(file), Parameter::Int(status), Parameter::OptionalText(message.as_deref()), Parameter::OptionalInt(skip)])?;
+        pg.commit()
+    }
+
+    #[unconfined]
+    fn process(&self, file: &File, duration: Option<f64>, skipped: &[i32]) -> Result<(), Failure> {
+        let cfg = &self.app.config;
+        if let Some(limit) = cfg.int("VideoVariants:MaxSourceSizeMb") && file.size > i64::from(limit).saturating_mul(1048576) {
+            return self.progress(file.id, 2, Some(&format!("Размер исходного видео превышает ограничение {limit} МБ.")), None);
+        }
+        if let Some(limit) = cfg.int("VideoVariants:MaxDurationMinutes") && duration.unwrap_or(f64::MAX) > limit as f64 * 60.0 {
+            let reason = if duration.is_none() { "Длительность видео неизвестна при включённом ограничении.".to_string() }
+                else { format!("Длительность исходного видео превышает ограничение {limit} мин.") };
+            return self.progress(file.id, 2, Some(&reason), None);
+        }
+        let existing = self.app.open()?.pg().query(r#"SELECT "Height" FROM "VideoVariants" WHERE "OriginalFileId"=$1"#,
+            &[Parameter::Id(file.id)])?;
+        let mut short = file.width.unwrap_or(0).min(file.height.unwrap_or(0));
+        let root = &self.root;
+        let generation = self.generation;
+        let relative = format!("{generation}/{}", id::show_plain(file.id));
+        let folder = format!("{root}/{relative}");
+        let path = format!("{folder}/source");
+        let mut downloaded = false;
+        for height in HEIGHTS {
+            if skipped.contains(&height) || (0..existing.len()).any(|i| existing.row(i).int() == height) { continue; }
+            if short > 0 && short <= height { break; }
+            if !downloaded {
+                directory(&format!("{root}/{generation}"))?;
+                directory(&folder)?;
+                let _ = fs::remove_file(path.as_str());
+                self.download(file, &path)?;
+                downloaded = true;
+                if short <= 0 {
+                    let (w, h) = media::dimensions(&self.app, &path)?;
+                    short = w.min(h);
+                    if short <= 0 {
+                        self.clean(file.id);
+                        return self.progress(file.id, 2, Some("Не удалось определить размеры исходного видео."), None);
+                    }
+                    if short <= height { break; }
+                }
+            }
+            self.fence()?.pg().commit()?;
+            let output = format!("{folder}/{height}p.webm");
+            let _ = fs::remove_file(output.as_str());
+            self.transcode(&relative, height)?;
+            let info = fs::symlink_metadata(output.as_str()).map_err(|err| Failure::Other(format!("{err}")))?;
+            if !info.is_file() { return failure::other("Invalid transcoder output"); }
+            let size = i64::try_from(info.len()).unwrap_or(i64::MAX);
+            if size >= file.size {
+                self.progress(file.id, 0, None, Some(height))?;
+            } else {
+                self.publish(file.id, height, &output, size)?;
+            }
+            let _ = fs::remove_file(output.as_str());
+        }
+        if downloaded { self.clean(file.id); }
+        self.progress(file.id, 1, None, None)
+    }
+
+    #[unconfined]
+    fn download(&self, file: &File, path: &str) -> Result<(), Failure> {
+        let storage = &self.app.storage;
+        let profile = storage.read_profile(Some(&file.profile), file.kind, file.media)?;
+        let mut reply = storage.get(&profile, &id::show(file.id), None)?;
+        let mut output = fs::File::create_new(path).map_err(|err| Failure::Other(format!("{err}")))?;
+        let mut buffer = vec![0u8; COPY_SIZE];
+        loop {
+            let count = reply.read(&mut buffer)?;
+            if count == 0 { break; }
+            output.write_all(buffer.get(..count).unwrap_or(&[])).map_err(|err| Failure::Other(format!("{err}")))?;
+        }
+        storage.finish(reply);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn publish(&self, original: Id, height: i32, path: &str, size: i64) -> Result<(), Failure> {
+        let (width, actual) = media::dimensions(&self.app, path)?;
+        let storage = &self.app.storage;
+        let profile = storage.write_profile(kinds::VIDEO_VARIANT, kinds::VIDEO, false)?;
+        let key = id::new();
+        let _activity = gate::track(&self.app, &[profile.clone()], Some(key), true)?;
+        let args = [Parameter::Id(original), Parameter::Id(key), Parameter::Text(&profile)];
+        {
+            let mut lease = self.fence()?;
+            let pg = lease.pg();
+            if files::lock_live(pg, &[original])?.is_empty() { return failure::other("Original removed"); }
+            if pg.execute(r#"INSERT INTO "VideoTranscodeStates" AS s
+                ("FileId","Status","Attempts","SkippedHeights","PendingVariantFileId","PendingProfileId","UpdatedAt")
+                VALUES ($1,0,0,'{}',$2,$3,now()) ON CONFLICT ("FileId") DO UPDATE
+                SET "PendingVariantFileId"=$2,"PendingProfileId"=$3,"UpdatedAt"=now()
+                WHERE s."PendingVariantFileId" IS NULL"#, &args)? != 1 {
+                return failure::other("Pending video upload");
+            }
+            pg.commit()?;
+        }
+        let etag = storage.put_file(&profile, &id::show(key), path, size, "video/webm")?;
+        let mut lease = self.fence()?;
+        let pg = lease.pg();
+        if files::lock_live(pg, &[original])?.is_empty() { return failure::other("Original removed"); }
+        if pg.execute(r#"UPDATE "VideoTranscodeStates" SET "PendingVariantFileId"=NULL,"PendingProfileId"=NULL,"UpdatedAt"=now()
+            WHERE "FileId"=$1 AND "PendingVariantFileId"=$2 AND "PendingProfileId"=$3"#, &args)? != 1 {
+            return failure::other("Video upload intent changed");
+        }
+        pg.execute(r#"INSERT INTO "UploadedFiles" ("Id","Uploaders","CreatedAt","UploadedAt","Etag","Type","StorageProfileId",
+            "MediaKind","Filename","Size","ImageWidth","ImageHeight")
+            SELECT $2,"Uploaders",now(),now(),$3,3,$4,2,$5,$6,$7,$8 FROM "UploadedFiles" WHERE "Id"=$1"#,
+            &[Parameter::Id(original), Parameter::Id(key), Parameter::Text(&etag), Parameter::Text(&profile),
+              Parameter::Text(&format!("{height}p.webm")), Parameter::Long(size), Parameter::Int(width), Parameter::Int(actual)])?;
+        pg.execute(r#"INSERT INTO "VideoVariants" ("Id","OriginalFileId","VariantFileId","Height","Width","ActualHeight","CreatedAt")
+            VALUES ($1,$2,$3,$4,$5,$6,now())"#, &[Parameter::Id(id::new()), Parameter::Id(original), Parameter::Id(key),
+              Parameter::Int(height), Parameter::Int(width), Parameter::Int(actual)])?;
+        pg.commit()
+    }
+
+    /// An interrupted upload keeps its intent until storage and PostgreSQL agree.
+    #[unconfined]
+    fn reconcile(&self) -> Result<(), Failure> {
+        loop {
+            let rows = self.app.open()?.pg().query(r#"SELECT "FileId","PendingVariantFileId","PendingProfileId"
+                FROM "VideoTranscodeStates" WHERE "PendingVariantFileId" IS NOT NULL LIMIT 1"#, &[])?;
+            let Some(mut row) = rows.first() else { return Ok(()) };
+            let (original, key, profile) = (row.id(), row.id(), row.text());
+            if gate::is_being_uploaded(&self.app, key)? { workers::sleep(1); continue; }
+            let _guard = gate::enter(&self.app, &profile, false)?;
+            let mut lease = self.fence()?;
+            let pg = lease.pg();
+            let args = [Parameter::Id(original), Parameter::Id(key), Parameter::Text(&profile)];
+            let current = pg.query(r#"SELECT 1 FROM "VideoTranscodeStates" WHERE "FileId"=$1
+                AND "PendingVariantFileId"=$2 AND "PendingProfileId"=$3 FOR UPDATE"#, &args)?;
+            if current.is_empty() { continue; }
+            if files::get(pg, key)?.is_none() {
+                self.app.storage.delete(&profile, &id::show(key))?;
+            }
+            pg.execute(r#"UPDATE "VideoTranscodeStates" SET "PendingVariantFileId"=NULL,"PendingProfileId"=NULL,"UpdatedAt"=now()
+                WHERE "FileId"=$1 AND "PendingVariantFileId"=$2 AND "PendingProfileId"=$3"#, &args)?;
+            pg.commit()?;
+        }
+    }
+}

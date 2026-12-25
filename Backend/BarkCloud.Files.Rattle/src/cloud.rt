@@ -1,0 +1,1065 @@
+//! `CloudApi`: folders and the entries of files in them, the trash, favorites and the history.
+
+use crate::activity::{self, Details, Event};
+use crate::api::Reply;
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::files::{self, Detail, File};
+use crate::id::{self, Id};
+use crate::kinds;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use crate::purge;
+use crate::service::Call;
+use crate::text;
+use crate::tree::{self, Directory, Entry, ROOT};
+use std::collections::HashMap;
+
+const MAX_MOVED: usize = 100;
+const INVALID_ARGUMENT: u8 = 3;
+
+pub fn empty() -> Reply {
+    Ok(Message::new())
+}
+
+/// A name that has to be there. The original refuses an empty one as if it were taken.
+fn required_name<'a>(request: &Arguments<'a>, field: u64) -> Result<&'a str, Failure> {
+    let name = request.text(field).trim();
+    if name.is_empty() { failure::refuse(failure::DIRECTORY_NAME_CONFLICT) } else { Ok(name) }
+}
+
+/// The folder of entries that a request names, or else the root.
+#[unconfined]
+fn target(pg: &mut Connection, id: Option<Id>, owner: i64) -> Result<Id, Failure> {
+    match id {
+        Some(id) => Ok(tree::own_directory(pg, id, owner)?.id),
+        None => Ok(ROOT),
+    }
+}
+
+/// One more than a page holds, to see whether there is a next one.
+pub fn one_more(limit: usize) -> Parameter<'static> {
+    Parameter::Long(i64::try_from(limit).unwrap_or(0).saturating_add(1))
+}
+
+/// Takes what is over off a page. Gives whether there was anything.
+pub fn cut<T: Drop>(page: &mut Vec<T>, limit: usize) -> bool {
+    let has_more = page.len() > limit;
+    page.truncate(limit);
+    has_more
+}
+
+// Folders
+
+#[unconfined]
+pub fn create_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let parent = request.optional_id(1)?;
+    let name = required_name(request, 2)?;
+    tree::lock(call.pg, call.user)?;
+    let parent = match parent {
+        Some(parent) => Some(tree::own_directory(call.pg, parent, call.user)?),
+        None => None,
+    };
+    let directory = tree::new_directory(call.user, parent.as_ref(), name);
+    if tree::has_directory_named(call.pg, call.user, directory.parent, name)? {
+        return failure::refuse(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    tree::insert_directory(call.pg, &directory, kinds::PLAIN).map_err(tree::name_conflict)?;
+    call.pg.commit()?;
+    Ok(directory.show())
+}
+
+fn show_properties(directory: &Directory, folders: usize, (count, size): (i64, i64)) -> Message {
+    let mut message = Message::new();
+    message.message(1, &directory.show());
+    message.long(2, count);
+    message.long(3, i64::try_from(folders.saturating_sub(1)).unwrap_or(0));
+    message.long(4, size);
+    message.bool(5, directory.inherits);
+    message.bool(6, directory.hides_from_gallery);
+    message.bool(7, directory.hides_from_search);
+    message.bool(8, directory.is_out_of_gallery);
+    message.bool(9, directory.is_out_of_search);
+    message.bool(10, directory.parent.is_some());
+    message
+}
+
+#[unconfined]
+pub fn get_directory_properties(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let directory = tree::own_directory(call.pg, request.id(1)?, call.user)?;
+    let subtree = tree::ids_of(&tree::subtree(call.pg, call.user, directory.id)?);
+    let stats = tree::live_stats(call.pg, call.user, &subtree)?;
+    Ok(show_properties(&directory, subtree.len(), stats))
+}
+
+/// Works out anew what a changed folder and all below it inherit, and saves that. Gives the folders.
+#[unconfined]
+fn recompute_visibility(pg: &mut Connection, root: &mut Directory) -> Result<Vec<Id>, Failure> {
+    let mut inherited = (false, false);
+    if let Some(parent) = root.parent {
+        let Some(parent) = tree::directory(pg, parent)? else {
+            return failure::refuse(failure::DIRECTORY_NOT_FOUND);
+        };
+        inherited = (parent.is_out_of_gallery, parent.is_out_of_search);
+    }
+    let subtree = tree::subtree(pg, root.owner, root.id)?;
+    if let Some(parent) = root.parent && subtree.iter().any(|directory| directory.id == parent) {
+        return failure::refuse(failure::CIRCULAR_MOVE);
+    }
+    let own = |directory: &Directory| (directory.hides_from_gallery, directory.hides_from_search);
+    let mut effective: HashMap<Id, (bool, bool)> = HashMap::new();
+    let (mut changed, mut galleries, mut searches) = (Vec::new(), Vec::new(), Vec::new());
+    for directory in &subtree {
+        let hidden = if directory.id == root.id {
+            if root.inherits && root.parent.is_some() { inherited } else { own(root) }
+        } else {
+            match directory.parent {
+                Some(parent) if directory.inherits => effective.get(&parent).copied().unwrap_or((false, false)),
+                _ => own(directory),
+            }
+        };
+        effective.insert(directory.id, hidden);
+        if hidden != (directory.is_out_of_gallery, directory.is_out_of_search) {
+            changed.push(directory.id);
+            galleries.push(i64::from(hidden.0));
+            searches.push(i64::from(hidden.1));
+        }
+    }
+    if let Some((gallery, search)) = effective.get(&root.id) {
+        root.is_out_of_gallery = *gallery;
+        root.is_out_of_search = *search;
+    }
+    if !changed.is_empty() {
+        pg.execute(
+            r#"UPDATE "CloudDirectories" d
+            SET "EffectiveHideFromGallery" = t.gallery = 1, "EffectiveHideFromSearch" = t.search = 1
+            FROM unnest($1, $2, $3) AS t (id, gallery, search) WHERE d."Id" = t.id"#,
+            &[Parameter::Ids(&changed), Parameter::Longs(&galleries), Parameter::Longs(&searches)],
+        )?;
+    }
+    Ok(tree::ids_of(&subtree))
+}
+
+#[unconfined]
+pub fn set_directory_visibility(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let (gallery, search) = (request.bool(3), request.bool(4));
+    tree::lock(call.pg, call.user)?;
+    let mut directory = tree::own_directory(call.pg, id, call.user)?;
+    directory.inherits = if directory.parent.is_none() { !(gallery || search) } else { request.bool(2) };
+    directory.hides_from_gallery = !directory.inherits && gallery;
+    directory.hides_from_search = !directory.inherits && search;
+    call.pg.execute(
+        r#"UPDATE "CloudDirectories" SET "InheritVisibility" = $2, "HideFromGallery" = $3, "HideFromSearch" = $4
+        WHERE "Id" = $1"#,
+        &[
+            Parameter::Id(id),
+            Parameter::Bool(directory.inherits),
+            Parameter::Bool(directory.hides_from_gallery),
+            Parameter::Bool(directory.hides_from_search),
+        ],
+    )?;
+    let subtree = recompute_visibility(call.pg, &mut directory)?;
+    let stats = tree::live_stats(call.pg, call.user, &subtree)?;
+    call.pg.commit()?;
+    Ok(show_properties(&directory, subtree.len(), stats))
+}
+
+#[unconfined]
+pub fn rename_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let name = required_name(request, 2)?;
+    let directory = tree::own_directory(call.pg, id, call.user)?;
+    if directory.name.as_str() == name {
+        return empty();
+    }
+    if tree::has_directory_named(call.pg, call.user, directory.parent, name)? {
+        return failure::refuse(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    call.pg
+        .execute(
+            r#"UPDATE "CloudDirectories" SET "Name" = $2, "UpdatedAt" = $3 WHERE "Id" = $1"#,
+            &[Parameter::Id(id), Parameter::Text(name), Parameter::Time(clock::now())],
+        )
+        .map_err(tree::name_conflict)?;
+    empty()
+}
+
+/// `^[a-z0-9]+(-[a-z0-9]+)*$`, of up to 64 characters.
+fn is_icon(key: &str) -> bool {
+    key.len() <= 64
+        && key.split("-").all(|word| {
+            !word.is_empty() && word.as_bytes().iter().all(|byte| matches!(*byte, b'a'..=b'z' | b'0'..=b'9'))
+        })
+}
+
+fn is_color(color: &str) -> bool {
+    match color.strip_prefix("#") {
+        Some(digits) => {
+            digits.len() == 6 && digits.as_bytes().iter().all(|byte| matches!(*byte, b'0'..=b'9' | b'A'..=b'F'))
+        }
+        None => false,
+    }
+}
+
+#[unconfined]
+pub fn set_directory_appearance(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let icon = request.text(2).trim();
+    let color = request.text(3).trim().to_ascii_uppercase();
+    if (!icon.is_empty() && !is_icon(icon)) || (!color.is_empty() && !is_color(&color)) {
+        return failure::refuse(failure::DIRECTORY_APPEARANCE_INVALID);
+    }
+    let mut directory = tree::own_directory(call.pg, id, call.user)?;
+    directory.icon = if icon.is_empty() { None } else { Some(icon.to_string()) };
+    directory.color = if color.is_empty() { None } else { Some(color) };
+    call.pg.execute(
+        r#"UPDATE "CloudDirectories" SET "IconKey" = $2, "IconColor" = $3 WHERE "Id" = $1"#,
+        &[
+            Parameter::Id(id),
+            Parameter::OptionalText(directory.icon.as_deref()),
+            Parameter::OptionalText(directory.color.as_deref()),
+        ],
+    )?;
+    Ok(directory.show())
+}
+
+/// Whether a folder lies in another one. A chain of damaged data that ends nowhere counts too.
+#[unconfined]
+fn lies_in(pg: &mut Connection, directory: &Directory, other: Id) -> Result<bool, Failure> {
+    let mut seen = vec![directory.id];
+    let mut next = directory.parent;
+    while let Some(id) = next {
+        if id == other || seen.contains(&id) {
+            return Ok(true);
+        }
+        seen.push(id);
+        next = match tree::directory(pg, id)? {
+            Some(directory) => directory.parent,
+            None => None,
+        };
+    }
+    Ok(false)
+}
+
+#[unconfined]
+pub fn move_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let parent = request.optional_id(2)?;
+    tree::lock(call.pg, call.user)?;
+    let mut directory = tree::own_directory(call.pg, id, call.user)?;
+    if directory.parent == parent {
+        return empty();
+    }
+    if parent == Some(id) {
+        return failure::refuse(failure::CIRCULAR_MOVE);
+    }
+    if let Some(parent) = parent {
+        let parent = tree::own_directory(call.pg, parent, call.user)?;
+        if lies_in(call.pg, &parent, id)? {
+            return failure::refuse(failure::CIRCULAR_MOVE);
+        }
+    }
+    if tree::has_directory_named(call.pg, call.user, parent, &directory.name)? {
+        return failure::refuse(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    let touched = [directory.parent.unwrap_or(ROOT), parent.unwrap_or(ROOT)];
+    directory.parent = parent;
+    if parent.is_none() {
+        directory.inherits = !(directory.hides_from_gallery || directory.hides_from_search);
+    }
+    recompute_visibility(call.pg, &mut directory)?;
+    call.pg.push(
+        r#"UPDATE "CloudDirectories" SET "ParentId" = $2, "InheritVisibility" = $3, "UpdatedAt" = $4 WHERE "Id" = $1"#,
+        &[
+            Parameter::Id(id),
+            Parameter::OptionalId(parent),
+            Parameter::Bool(directory.inherits),
+            Parameter::Time(clock::now()),
+        ],
+    );
+    tree::push_touch(call.pg, &touched);
+    call.pg.finish().map_err(tree::name_conflict)?;
+    call.pg.commit()?;
+    empty()
+}
+
+#[unconfined]
+pub fn delete_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    tree::lock(call.pg, call.user)?;
+    let root = tree::own_directory(call.pg, id, call.user)?;
+    let subtree = tree::ids_of(&tree::subtree(call.pg, call.user, id)?);
+    let mut entries = tree::live_entries_in(call.pg, call.user, &subtree)?;
+    tree::trash(call.pg, &mut entries)?;
+    tree::push_touch(call.pg, &[root.parent.unwrap_or(ROOT)]);
+    let all = [Parameter::Long(call.user), Parameter::Ids(&subtree)];
+    call.pg.push(r#"DELETE FROM "CloudDirectories" WHERE "OwnerId" = $1 AND "Id" = ANY ($2)"#, &all);
+    call.pg.push(r#"DELETE FROM "FolderShareLinks" WHERE "OwnerId" = $1 AND "DirectoryId" = ANY ($2)"#, &all);
+    call.pg.push(r#"DELETE FROM "DirectoryGrants" WHERE "OwnerId" = $1 AND "DirectoryId" = ANY ($2)"#, &all);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    call.pg.commit()?;
+    empty()
+}
+
+/// `DirectorySizeApi`.
+#[unconfined]
+pub fn get_subdirectory_sizes(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    // Unlike elsewhere, blanks don't mean the root.
+    let parent = if request.text(1).is_empty() { None } else { Some(request.id(1)?) };
+    if let Some(parent) = parent {
+        tree::own_directory(call.pg, parent, call.user)?;
+    }
+    let children = tree::subdirectories(call.pg, call.user, parent)?;
+    let sizes = tree::sizes(call.pg, call.user, &children)?;
+    let mut response = Message::new();
+    for child in &children {
+        let mut entry = Message::new();
+        entry.id(1, child.id);
+        entry.long(2, sizes.get(&child.id).copied().unwrap_or(0));
+        response.message(1, &entry);
+    }
+    Ok(response)
+}
+
+// Listings
+
+/// A page of a folder's entries by name, and one more if there are others.
+#[unconfined]
+fn entries_page(
+    pg: &mut Connection,
+    owner: i64,
+    directory: Id,
+    after: Option<(&str, Id)>,
+    limit: usize,
+) -> Result<Vec<Entry>, Failure> {
+    let columns = tree::ENTRY;
+    let first = [Parameter::Long(owner), Parameter::Id(directory), one_more(limit)];
+    let rows = match after {
+        None => pg.query(
+            &format!(
+                r#"SELECT {columns} FROM "CloudFileEntries"
+                WHERE "OwnerId" = $1 AND "DirectoryId" = $2 AND NOT "IsDeleted" ORDER BY "Name", "Id" LIMIT $3"#
+            ),
+            &first,
+        )?,
+        Some((name, id)) => {
+            let id = id::show(id);
+            let [owner, directory, limit] = first;
+            pg.query(
+                &format!(
+                    r#"SELECT {columns} FROM "CloudFileEntries"
+                    WHERE "OwnerId" = $1 AND "DirectoryId" = $2 AND NOT "IsDeleted"
+                        AND ("Name" > $4 OR ("Name" = $4 AND "Id"::text > $5))
+                    ORDER BY "Name", "Id" LIMIT $3"#
+                ),
+                &[owner, directory, limit, Parameter::Text(name), Parameter::Text(&id)],
+            )?
+        }
+    };
+    Ok(tree::read_entries(&rows))
+}
+
+#[unconfined]
+fn list(call: &mut Call<'_>, request: &Arguments<'_>, is_detailed: bool) -> Reply {
+    let cursor = request.optional_id(4)?;
+    let id = request.optional_id(1)?;
+    let is_compact = is_detailed && request.bool(5);
+    let directory = target(call.pg, id, call.user)?;
+    let limit = request.limit(2, 50, if is_compact { 1000 } else { 200 });
+    let after = match cursor {
+        Some(id) if !request.text(3).is_empty() => Some((request.text(3), id)),
+        _ => None,
+    };
+    let mut page = entries_page(call.pg, call.user, directory, after, limit)?;
+    let has_more = cut(&mut page, limit);
+
+    let mut response = Message::new();
+    // Whoever walks through a whole folder compactly takes its folders from the first page.
+    if !is_compact || after.is_none() {
+        for directory in &tree::subdirectories(call.pg, call.user, id)? {
+            response.message(1, &directory.show());
+        }
+    }
+    let ready = ready_of(call.pg, &page)?;
+    if is_detailed {
+        let looks = if is_compact {
+            files::Looks::none()
+        } else {
+            files::load_looks(call.pg, &all_of(&ready), Detail::WithVideos)?
+        };
+        let app = if is_compact { None } else { Some(&**call.app) };
+        for entry in &page {
+            if let Some(file) = ready.get(&entry.file) {
+                response.message(2, &detailed(entry, files::show_with(app, file, &looks, None)));
+            }
+        }
+    } else {
+        for entry in &page {
+            if ready.contains_key(&entry.file) {
+                response.message(2, &entry.show());
+            }
+        }
+    }
+    if has_more && let Some(last) = page.last() {
+        response.text(3, &last.name);
+        response.id(4, last.id);
+    }
+    Ok(response)
+}
+
+/// The files of entries that were received whole.
+#[unconfined]
+fn ready_of(pg: &mut Connection, entries: &[Entry]) -> Result<HashMap<Id, File>, Failure> {
+    let ids: Vec<Id> = entries.iter().map(|entry| entry.file).collect();
+    files::get_ready(pg, &ids)
+}
+
+pub fn all_of(files: &HashMap<Id, File>) -> Vec<&File> {
+    let mut all = Vec::with_capacity(files.len());
+    for file in files.values() {
+        all.push(file);
+    }
+    all
+}
+
+/// `FileEntryDetailed`.
+fn detailed(entry: &Entry, file: Message) -> Message {
+    let mut message = Message::new();
+    message.message(1, &entry.show());
+    message.message(2, &file);
+    message
+}
+
+#[unconfined]
+pub fn list_directory(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    list(call, request, false)
+}
+
+#[unconfined]
+pub fn list_directory_detailed(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    list(call, request, true)
+}
+
+#[unconfined]
+pub fn search_files(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let mut response = Message::new();
+    let query = text::to_lower(request.text(1).trim());
+    if query.is_empty() {
+        return Ok(response);
+    }
+    let limit = request.limit(2, 50, 200);
+    let media = request.ints(5);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let columns = tree::ENTRY;
+    let sql = format!(
+        r#"SELECT {columns} FROM "CloudFileEntries" e WHERE e."OwnerId" = $1 AND NOT e."IsDeleted"
+            AND strpos(lower(e."Name"), $2) > 0
+            AND (cardinality($3::int[]) = 0
+                OR EXISTS (SELECT 1 FROM "UploadedFiles" f WHERE f."Id" = e."FileId" AND f."MediaKind" = ANY ($3)))
+            AND NOT ($4 AND EXISTS (SELECT 1 FROM "CloudDirectories" d
+                WHERE d."OwnerId" = $1 AND d."Id" = e."DirectoryId" AND d."EffectiveHideFromGallery"))
+            AND (NOT $5 OR e."CreatedAt" < $6 OR (e."CreatedAt" = $6 AND e."Id"::text < $7))
+        ORDER BY e."CreatedAt" DESC, e."Id" DESC LIMIT $8"#
+    );
+    let mut page = tree::read_entries(&call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Text(&query),
+            Parameter::Ints(&media),
+            Parameter::Bool(request.bool(6)),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?);
+    let has_more = cut(&mut page, limit);
+    let ready = ready_of(call.pg, &page)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::WithPlaceholders)?;
+    for entry in &page {
+        if let Some(file) = ready.get(&entry.file) {
+            response.message(1, &detailed(entry, files::show(call.app, file, &looks)));
+        }
+    }
+    if has_more && let Some(last) = page.last() {
+        response.time(2, last.created_at);
+        response.id(3, last.id);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn get_path(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let mut response = Message::new();
+    // The two fields are one `oneof`.
+    let is_entry = request.optional_text(2).is_some();
+    let id = request.optional_id(if is_entry { 2 } else { 1 })?;
+    let Some(id) = id else {
+        response.text(2, "/");
+        return Ok(response);
+    };
+    let (leaf, mut next) = if is_entry {
+        let Some(entry) = tree::entry(call.pg, id)? else {
+            return failure::refuse(failure::FILE_ENTRY_NOT_FOUND);
+        };
+        if entry.owner != call.user {
+            return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+        }
+        (entry.name.clone(), if entry.directory == ROOT { None } else { Some(entry.directory) })
+    } else {
+        let directory = tree::own_directory(call.pg, id, call.user)?;
+        (directory.name.clone(), directory.parent)
+    };
+    let mut above: Vec<(Id, String)> = Vec::new();
+    while let Some(id) = next {
+        if above.iter().any(|seen| seen.0 == id) {
+            return failure::refuse(failure::DIRECTORY_TREE_CORRUPTED);
+        }
+        let Some(directory) = tree::directory(call.pg, id)? else { break };
+        if directory.owner != call.user {
+            return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+        }
+        above.push((id, directory.name.clone()));
+        next = directory.parent;
+    }
+    let mut path = "/".to_string();
+    for (id, name) in above.iter().rev() {
+        let mut segment = Message::new();
+        segment.id(1, *id);
+        segment.text(2, name);
+        response.message(1, &segment);
+        path.push_str(name);
+        path.push('/');
+    }
+    path.push_str(&leaf);
+    response.text(2, &path);
+    Ok(response)
+}
+
+#[unconfined]
+pub fn list_file_activity(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(3, 4)?;
+    let id = request.id(1)?;
+    let Some(file) = files::get(call.pg, id)? else { return failure::refuse(failure::FILE_NOT_FOUND) };
+    require_own_ready(&file, call.user)?;
+    let limit = match request.int(2) {
+        limit @ 1..=100 => usize::try_from(limit).unwrap_or(30),
+        _ => 30,
+    };
+    let (at, after) = cursor.unwrap_or((0, ROOT));
+    let after = id::show(after);
+    let rows = call.pg.query(
+        r#"SELECT "Id", "FileId", "EntryId", "ActorUserId", "Kind", "Summary", "DetailsJson", "CreatedAt"
+        FROM "FileActivityEvents" WHERE "OwnerId" = $1 AND "FileId" = $2
+            AND (NOT $3 OR "CreatedAt" < $4 OR ("CreatedAt" = $4 AND "Id"::text < $5))
+        ORDER BY "CreatedAt" DESC, "Id" DESC LIMIT $6"#,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Id(id),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&after),
+            one_more(limit),
+        ],
+    )?;
+    let mut response = Message::new();
+    let mut last = (0, ROOT);
+    for index in 0..rows.len().min(limit) {
+        let mut row = rows.row(index);
+        let mut event = Message::new();
+        last.1 = row.id();
+        event.id(1, last.1);
+        event.id(2, row.id());
+        event.optional_id(3, row.optional_id());
+        event.long(4, row.long());
+        event.text(5, &row.text());
+        event.text(6, &row.text());
+        event.text(7, &row.json());
+        last.0 = row.long();
+        event.time(8, last.0);
+        response.message(1, &event);
+    }
+    if rows.len() > limit {
+        response.time(2, last.0);
+        response.id(3, last.1);
+    }
+    Ok(response)
+}
+
+// Entries
+
+/// Refuses a file that isn't the user's or that wasn't received whole.
+pub fn require_own_ready(file: &File, user: i64) -> Result<(), Failure> {
+    if !file.is_of(user) {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    if file.is_ready() { Ok(()) } else { failure::refuse(failure::FILE_NOT_READY) }
+}
+
+#[unconfined]
+pub fn attach_file(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let directory = request.optional_id(1)?;
+    let id = request.id(2)?;
+    request.optional_id(5)?;
+    let name = required_name(request, 3)?;
+    let is_routed = request.bool(4);
+    tree::lock(call.pg, call.user)?;
+    let mut directory = if is_routed { ROOT } else { target(call.pg, directory, call.user)? };
+    let file = match files::get(call.pg, id)? {
+        Some(file) if file.kind == kinds::CLOUD_FILE => file,
+        _ => return failure::refuse(failure::FILE_NOT_FOUND),
+    };
+    require_own_ready(&file, call.user)?;
+    if request.bool(6) {
+        call.app.metrics.increment("upload_attach_retries_total");
+    }
+    if is_routed {
+        directory = tree::ensure_system_directory(call.pg, call.user, file.media)?;
+    }
+    if tree::is_attached(call.pg, call.user, id)? {
+        return failure::refuse(failure::FILE_ALREADY_ATTACHED);
+    }
+    let name = tree::unique_name(name, |name| tree::has_entry_named(call.pg, call.user, directory, name))?;
+    let entry = Entry {
+        id: id::new(),
+        owner: call.user,
+        directory,
+        file: id,
+        name,
+        created_at: clock::now(),
+        is_deleted: false,
+        deleted_at: None,
+        purge_at: None,
+    };
+    tree::insert_entry(call.pg, &entry)?;
+    call.pg.commit()?;
+    let name = entry.name.as_str();
+    let details = Details::new().id("directoryId", directory).text("name", name);
+    let summary = format!("Добавлен в папку как «{name}»");
+    activity::record_one(call.pg, call.user, "attached", &summary, id, Some(entry.id), details);
+    empty()
+}
+
+#[unconfined]
+pub fn rename_file_entry(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let name = required_name(request, 2)?;
+    tree::lock(call.pg, call.user)?;
+    let entry = tree::own_entry(call.pg, id, call.user)?;
+    if entry.name.as_str() == name {
+        return empty();
+    }
+    if tree::has_entry_named(call.pg, call.user, entry.directory, name)? {
+        return failure::refuse(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    call.pg.execute(
+        r#"UPDATE "CloudFileEntries" SET "Name" = $2 WHERE "Id" = $1"#,
+        &[Parameter::Id(id), Parameter::Text(name)],
+    )?;
+    call.pg.commit()?;
+    let old = entry.name.as_str();
+    let details = Details::new().text("oldName", old).text("newName", name);
+    let summary = format!("Переименован: «{old}» → «{name}»");
+    activity::record_one(call.pg, call.user, "renamed", &summary, entry.file, Some(id), details);
+    empty()
+}
+
+const MOVED: &str = "Перемещён в другую папку";
+
+fn moved(old: Id, new: Id) -> Details {
+    Details::new().id("oldDirectoryId", old).id("newDirectoryId", new)
+}
+
+#[unconfined]
+pub fn move_file_entry(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let directory = request.optional_id(2)?;
+    tree::lock(call.pg, call.user)?;
+    let entry = tree::own_entry(call.pg, id, call.user)?;
+    let directory = target(call.pg, directory, call.user)?;
+    if entry.directory == directory {
+        return empty();
+    }
+    if tree::has_entry_named(call.pg, call.user, directory, &entry.name)? {
+        return failure::refuse(failure::DIRECTORY_NAME_CONFLICT);
+    }
+    call.pg.push(
+        r#"UPDATE "CloudFileEntries" SET "DirectoryId" = $2 WHERE "Id" = $1"#,
+        &[Parameter::Id(id), Parameter::Id(directory)],
+    );
+    tree::push_touch(call.pg, &[entry.directory, directory]);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    call.pg.commit()?;
+    let details = moved(entry.directory, directory);
+    activity::record_one(call.pg, call.user, "moved", MOVED, entry.file, Some(id), details);
+    empty()
+}
+
+#[unconfined]
+pub fn move_file_entries(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    if request.texts(1).len() > MAX_MOVED {
+        return failure::status(INVALID_ARGUMENT, "Не более 100 записей за запрос");
+    }
+    let ids = files::distinct(&request.valid_ids(1));
+    let directory = request.optional_id(2)?;
+    let mut response = Message::new();
+    if ids.is_empty() {
+        return Ok(response);
+    }
+    tree::lock(call.pg, call.user)?;
+    let directory = target(call.pg, directory, call.user)?;
+    let mut entries = HashMap::new();
+    let mut names = Vec::new();
+    for entry in tree::live_entries_by_ids(call.pg, call.user, &ids)? {
+        names.push(entry.name.clone());
+        entries.insert(entry.id, entry);
+    }
+    let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
+    let rows = call.pg.query(
+        r#"SELECT "Name" FROM "CloudFileEntries"
+        WHERE "OwnerId" = $1 AND "DirectoryId" = $2 AND NOT "IsDeleted" AND "Name" = ANY ($3)"#,
+        &[Parameter::Long(call.user), Parameter::Id(directory), Parameter::Texts(&names)],
+    )?;
+    let mut taken = HashMap::new();
+    for index in 0..rows.len() {
+        taken.insert(rows.row(index).text(), ());
+    }
+
+    let mut touched = vec![directory];
+    let mut changed = Vec::new();
+    let mut events = Vec::new();
+    let mut failed = Vec::new();
+    for id in &ids {
+        let Some(entry) = entries.get(id) else {
+            failed.push((*id, failure::FILE_ENTRY_NOT_FOUND.code));
+            continue;
+        };
+        if entry.directory != directory {
+            // This way two entries of one name don't meet in the folder either.
+            if taken.insert(entry.name.clone(), ()).is_some() {
+                failed.push((*id, failure::DIRECTORY_NAME_CONFLICT.code));
+                continue;
+            }
+            touched.push(entry.directory);
+            changed.push(*id);
+            events.push(Event { file: entry.file, entry: Some(*id), details: moved(entry.directory, directory) });
+        }
+        response.id(1, *id);
+    }
+    for (id, code) in &failed {
+        let mut message = Message::new();
+        message.id(1, *id);
+        message.text(2, code);
+        response.message(2, &message);
+    }
+    if !changed.is_empty() {
+        call.pg.push(
+            r#"UPDATE "CloudFileEntries" SET "DirectoryId" = $2 WHERE "Id" = ANY ($1)"#,
+            &[Parameter::Ids(&changed), Parameter::Id(directory)],
+        );
+        tree::push_touch(call.pg, &touched);
+        call.pg.finish().map_err(|failure| failure.while_saving())?;
+    }
+    call.pg.commit()?;
+    activity::record(call.pg, call.user, "moved", MOVED, &events);
+    Ok(response)
+}
+
+#[unconfined]
+fn record_deleted(call: &mut Call<'_>, entries: &[Entry]) {
+    let mut events = Vec::new();
+    for entry in entries {
+        let details =
+            Details::new().text("name", &entry.name).id("directoryId", entry.directory).time("purgeAt", entry.purge_at);
+        events.push(Event { file: entry.file, entry: Some(entry.id), details });
+    }
+    activity::record(call.pg, call.user, "deleted", "Перемещён в корзину", &events);
+}
+
+#[unconfined]
+pub fn delete_file_entry(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    tree::lock(call.pg, call.user)?;
+    let entry = match tree::entry(call.pg, id)? {
+        Some(entry) if !entry.is_deleted => entry,
+        _ => return failure::refuse(failure::FILE_ENTRY_NOT_FOUND),
+    };
+    if entry.owner != call.user {
+        return failure::refuse(failure::CLOUD_ACCESS_DENIED);
+    }
+    let mut entries = vec![entry];
+    tree::trash(call.pg, &mut entries)?;
+    call.pg.commit()?;
+    record_deleted(call, &entries);
+    empty()
+}
+
+#[unconfined]
+pub fn delete_file_entries(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let ids = files::distinct(&request.valid_ids(1));
+    let mut response = Message::new();
+    if ids.is_empty() {
+        return Ok(response);
+    }
+    call.pg.begin();
+    let mut entries = tree::live_entries_by_ids(call.pg, call.user, &ids)?;
+    tree::trash(call.pg, &mut entries)?;
+    call.pg.commit()?;
+    record_deleted(call, &entries);
+    response.int(1, i32::try_from(entries.len()).unwrap_or(0));
+    Ok(response)
+}
+
+/// Deletes a file from the gallery, where it needs no entry in a folder.
+#[unconfined]
+pub fn delete_user_media(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    tree::lock(call.pg, call.user)?;
+    let Some(file) = files::get(call.pg, id)? else { return failure::refuse(failure::FILE_NOT_FOUND) };
+    require_own_ready(&file, call.user)?;
+    let mut entries = tree::live_entries_of(call.pg, call.user, &[id])?;
+    if entries.is_empty() {
+        let has_entries = call
+            .pg
+            .query(
+                r#"SELECT EXISTS (SELECT 1 FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "FileId" = $2)"#,
+                &[Parameter::Long(call.user), Parameter::Id(id)],
+            )?
+            .scalar_bool();
+        if has_entries {
+            return empty();
+        }
+        let directory = tree::ensure_system_directory(call.pg, call.user, file.media)?;
+        let now = clock::now();
+        let entry = Entry {
+            id: id::new(),
+            owner: call.user,
+            directory,
+            file: id,
+            name: if text::is_blank(file.name()) { id::show(id) } else { file.name().to_string() },
+            created_at: now,
+            is_deleted: true,
+            deleted_at: Some(now),
+            purge_at: Some(now.saturating_add(tree::RETENTION)),
+        };
+        tree::insert_entry(call.pg, &entry)?;
+        entries.push(entry);
+    } else {
+        tree::trash(call.pg, &mut entries)?;
+    }
+    call.pg.commit()?;
+    record_deleted(call, &entries);
+    empty()
+}
+
+// The trash
+
+#[unconfined]
+pub fn list_trash(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let columns = tree::ENTRY;
+    let sql = format!(
+        r#"SELECT {columns} FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "IsDeleted"
+            AND (NOT $2 OR "DeletedAt" < $3 OR ("DeletedAt" = $3 AND "Id"::text < $4))
+        ORDER BY "DeletedAt" DESC, "Id" DESC LIMIT $5"#
+    );
+    let mut page = tree::read_entries(&call.pg.query(
+        &sql,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?);
+    let has_more = cut(&mut page, limit);
+    let ready = ready_of(call.pg, &page)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::Previews)?;
+    let mut response = Message::new();
+    for entry in &page {
+        if let Some(file) = ready.get(&entry.file) {
+            let mut item = detailed(entry, files::show(call.app, file, &looks));
+            item.optional_time(3, entry.deleted_at);
+            item.optional_time(4, entry.purge_at);
+            response.message(1, &item);
+        }
+    }
+    if has_more && let Some(last) = page.last() {
+        response.optional_time(2, last.deleted_at);
+        response.id(3, last.id);
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn get_trash_summary(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    let rows = call.pg.query(
+        r#"SELECT count(*)::int, min("PurgeAt") FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "IsDeleted""#,
+        &[Parameter::Long(call.user)],
+    )?;
+    let mut row = rows.row(0);
+    let mut response = Message::new();
+    response.int(1, row.int());
+    response.optional_time(2, row.optional_long());
+    Ok(response)
+}
+
+/// An entry of the trash that has to exist and to be the user's.
+#[unconfined]
+fn own_trashed(call: &mut Call<'_>, id: Id) -> Result<Entry, Failure> {
+    match tree::entry(call.pg, id)? {
+        Some(entry) if entry.is_deleted => {
+            if entry.owner == call.user { Ok(entry) } else { failure::refuse(failure::CLOUD_ACCESS_DENIED) }
+        }
+        _ => failure::refuse(failure::FILE_ENTRY_NOT_FOUND),
+    }
+}
+
+#[unconfined]
+pub fn restore_from_trash(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    tree::lock(call.pg, call.user)?;
+    let entry = own_trashed(call, id)?;
+    if tree::is_attached(call.pg, call.user, entry.file)? {
+        return failure::refuse(failure::FILE_ALREADY_ATTACHED);
+    }
+    let mut directory = ROOT;
+    if entry.directory != ROOT
+        && let Some(old) = tree::directory(call.pg, entry.directory)?
+        && old.owner == call.user
+    {
+        directory = old.id;
+    }
+    let name = tree::unique_name(&entry.name, |name| tree::has_entry_named(call.pg, call.user, directory, name))?;
+    call.pg.push(
+        r#"UPDATE "CloudFileEntries"
+        SET "IsDeleted" = false, "DeletedAt" = NULL, "PurgeAt" = NULL, "DirectoryId" = $2, "Name" = $3
+        WHERE "Id" = $1"#,
+        &[Parameter::Id(id), Parameter::Id(directory), Parameter::Text(&name)],
+    );
+    tree::push_touch(call.pg, &[directory]);
+    call.pg.finish().map_err(|failure| failure.while_saving())?;
+    call.pg.commit()?;
+    let details = Details::new().text("name", &name).id("directoryId", directory);
+    activity::record_one(call.pg, call.user, "restored", "Восстановлен из корзины", entry.file, Some(id), details);
+    empty()
+}
+
+#[unconfined]
+pub fn delete_from_trash(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let entry = own_trashed(call, id)?;
+    let (purged, _) = purge::purge_entries(call.app, call.pg, &[id], &[call.user], None)?;
+    if purged == 0 {
+        return failure::refuse(failure::FILE_ENTRY_NOT_FOUND);
+    }
+    let details = Details::new().text("name", &entry.name);
+    activity::record_one(call.pg, call.user, "purged", "Удалён навсегда", entry.file, Some(id), details);
+    empty()
+}
+
+#[unconfined]
+pub fn empty_trash(call: &mut Call<'_>, _request: &Arguments<'_>) -> Reply {
+    let ids = call
+        .pg
+        .query(
+            r#"SELECT "Id" FROM "CloudFileEntries" WHERE "OwnerId" = $1 AND "IsDeleted""#,
+            &[Parameter::Long(call.user)],
+        )?
+        .all_ids();
+    purge::purge_entries(call.app, call.pg, &ids, &[call.user], None)?;
+    empty()
+}
+
+// Favorites
+
+#[unconfined]
+pub fn add_favorite(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    match files::get(call.pg, id)? {
+        Some(file) => require_own_ready(&file, call.user)?,
+        None => return failure::refuse(failure::CLOUD_ACCESS_DENIED),
+    }
+    let added = call
+        .pg
+        .execute(
+            r#"INSERT INTO "FavoriteFiles" ("Id", "OwnerId", "FileId", "CreatedAt") SELECT $1, $2, $3, $4
+            WHERE NOT EXISTS (SELECT 1 FROM "FavoriteFiles" WHERE "OwnerId" = $2 AND "FileId" = $3)"#,
+            &[
+                Parameter::Id(id::new()),
+                Parameter::Long(call.user),
+                Parameter::Id(id),
+                Parameter::Time(clock::now()),
+            ],
+        )
+        .map_err(|failure| failure.while_saving())?;
+    if added > 0 {
+        activity::record_one(call.pg, call.user, "favorite_added", "Добавлен в избранное", id, None, Details::new());
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn remove_favorite(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let id = request.id(1)?;
+    let removed = call.pg.execute(
+        r#"DELETE FROM "FavoriteFiles" WHERE "OwnerId" = $1 AND "FileId" = $2"#,
+        &[Parameter::Long(call.user), Parameter::Id(id)],
+    )?;
+    if removed > 0 {
+        activity::record_one(call.pg, call.user, "favorite_removed", "Убран из избранного", id, None, Details::new());
+    }
+    empty()
+}
+
+#[unconfined]
+pub fn list_favorites(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
+    let cursor = request.cursor(2, 3)?;
+    let limit = request.limit(1, 50, 200);
+    let (at, id) = cursor.unwrap_or((0, ROOT));
+    let id = id::show(id);
+    let rows = call.pg.query(
+        r#"SELECT "FileId", "CreatedAt" FROM "FavoriteFiles" WHERE "OwnerId" = $1
+            AND (NOT $2 OR "CreatedAt" < $3 OR ("CreatedAt" = $3 AND "FileId"::text < $4))
+        ORDER BY "CreatedAt" DESC, "FileId" DESC LIMIT $5"#,
+        &[
+            Parameter::Long(call.user),
+            Parameter::Bool(cursor.is_some()),
+            Parameter::Time(at),
+            Parameter::Text(&id),
+            one_more(limit),
+        ],
+    )?;
+    let mut page = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        page.push((row.id(), row.long()));
+    }
+    let has_more = cut(&mut page, limit);
+    let ids: Vec<Id> = page.iter().map(|item| item.0).collect();
+    let ready = files::get_ready(call.pg, &ids)?;
+    let looks = files::load_looks(call.pg, &all_of(&ready), Detail::Previews)?;
+    let trashed = files::trashed(call.pg, call.user, &ids)?;
+    let mut response = Message::new();
+    for (id, at) in &page {
+        if let Some(file) = ready.get(id) && !trashed.contains(id) {
+            let mut item = Message::new();
+            item.message(1, &files::show(call.app, file, &looks));
+            item.time(2, *at);
+            response.message(1, &item);
+        }
+    }
+    if has_more && let Some((id, at)) = page.last() {
+        response.time(2, *at);
+        response.id(3, *id);
+    }
+    Ok(response)
+}
