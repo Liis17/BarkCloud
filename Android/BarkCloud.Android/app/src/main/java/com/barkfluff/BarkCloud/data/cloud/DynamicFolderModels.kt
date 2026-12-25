@@ -52,10 +52,15 @@ data class DynamicFolderCard(
     }
 }
 
+/** Список динамических папок; [savedAtMillis] — время сохранения, если он показан из кеша. */
+data class DynamicFoldersPage(val folders: List<DynamicFolderCard>, val savedAtMillis: Long? = null)
+
 data class DynamicFolderItemsPage(
     val items: List<MediaAsset>,
     val nextCursorCreatedAtMillis: Long?,
     val nextCursorFileId: String,
+    /** Время сохранения, если страница показана из кеша. */
+    val savedAtMillis: Long? = null,
 ) {
     val hasMore: Boolean get() = nextCursorCreatedAtMillis != null
 }

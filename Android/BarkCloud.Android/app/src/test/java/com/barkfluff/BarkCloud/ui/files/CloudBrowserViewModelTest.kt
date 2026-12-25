@@ -211,6 +211,26 @@ class CloudBrowserViewModelTest {
         assertEquals(null, viewModel.state.value.snackbar)
     }
 
+    @Test
+    fun `file actions pass the known file and folder`() = runTest {
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } returns page(file("entry", "file"))
+        coEvery { repository.path(any()) } returns emptyList()
+        coEvery { repository.deleteFileEntry(any(), any()) } returns Unit
+        coEvery { repository.moveFileEntry(any(), any(), any()) } returns Unit
+
+        val viewModel = viewModel()
+        viewModel.start("folder")
+        runCurrent()
+        viewModel.deleteFile("entry")
+        viewModel.moveFile("entry", "target")
+        viewModel.setSelection(setOf(cloudFileKey("entry")))
+        viewModel.deleteSelected()
+        runCurrent()
+
+        coVerify(exactly = 2) { repository.deleteFileEntry("entry", "file") }
+        coVerify(exactly = 1) { repository.moveFileEntry("entry", "target", "folder") }
+    }
+
     private fun viewModel(): CloudBrowserViewModel {
         val queue = mockk<UploadQueueStore>()
         every { queue.recentJobs } returns MutableStateFlow(emptyList())

@@ -10,6 +10,7 @@ import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.GlobalParam
 import com.barkfluff.BarkCloud.data.cloud.AlbumRepository
@@ -75,8 +76,10 @@ class UploadWorker(
         val grpc = GrpcManager(globalParam, ClientMetadataInterceptor.create(applicationContext))
         return try {
             val transfer = FileTransferService(applicationContext, grpc, InsecureHttp.client)
-            val cloud = CloudRepository(grpc, transfer)
-            val albums = AlbumRepository(grpc)
+            // Кеш списков общий с приложением: загрузка сбрасывает страницы, которые видны на экранах.
+            val listings = (applicationContext as BarkCloudApplication).cloudListings
+            val cloud = CloudRepository(grpc, transfer, listings)
+            val albums = AlbumRepository(grpc, listings)
             val mediaDao = BarkCloudDatabase.get(applicationContext).mediaCloudStateDao()
 
             // Older app versions staged the whole discovered backup queue at once.

@@ -10,6 +10,12 @@
     <exclude domain="sharedpref" path="barkcloud_android_updates.xml"/>
     <exclude domain="sharedpref" path="barkcloud_search_history.xml"/>
     <exclude domain="external" path="updates/"/>
+    <exclude domain="database" path="barkcloud-offline.db"/>
+    <exclude domain="database" path="barkcloud-offline.db-wal"/>
+    <exclude domain="database" path="barkcloud-offline.db-shm"/>
+    <exclude domain="database" path="barkcloud-offline.db-journal"/>
+    <exclude domain="file" path="offline/"/>
+    <exclude domain="sharedpref" path="barkcloud_offline.xml"/>
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

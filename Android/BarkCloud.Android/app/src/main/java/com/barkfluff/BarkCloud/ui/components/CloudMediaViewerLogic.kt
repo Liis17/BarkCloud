@@ -24,6 +24,7 @@ internal data class CloudMediaActionVisibility(
     val delete: Boolean,
     val album: Boolean,
     val favorite: Boolean,
+    val offline: Boolean,
 )
 
 /** Общий файл не вызывает собственные info/delete/album/favorite API, даже если панель свойств открыта. */
@@ -42,6 +43,7 @@ internal fun cloudMediaActionVisibility(
         delete = own && canDelete,
         album = own,
         favorite = own,
+        offline = own,
     )
 }
 

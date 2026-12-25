@@ -87,6 +87,7 @@ import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
 import me.saket.telephoto.zoomable.rememberZoomableImageState
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.data.cache.CacheInvalidatedException
 import com.barkfluff.BarkCloud.data.cache.invalidateCloudOriginal
 import com.barkfluff.BarkCloud.data.cache.withCloudJpegView
@@ -136,7 +137,7 @@ internal fun CloudMediaViewerLayer(
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val app = LocalContext.current.applicationContext as BarkCloudApplication
-        val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+        val connection by app.serverConnection.state.collectAsStateWithLifecycle()
         val density = LocalDensity.current
         val heightPx = with(density) { maxHeight.toPx() }
         val panelHeightPx = heightPx * 0.6f
@@ -269,8 +270,8 @@ internal fun CloudMediaViewerLayer(
                 }
             }
 
-            if (!isOnline) {
-                OfflineBadge(Modifier.align(Alignment.TopCenter).viewerStatusBarPadding().padding(top = 64.dp))
+            if (connection.isOffline) {
+                OfflineBadge(connection, Modifier.align(Alignment.TopCenter).viewerStatusBarPadding().padding(top = 64.dp))
             }
 
             if (infoEnabled) {

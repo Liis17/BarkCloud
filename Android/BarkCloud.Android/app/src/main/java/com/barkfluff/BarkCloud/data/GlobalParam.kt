@@ -19,6 +19,9 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
     var onCacheIdentityChanging: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
     var onCacheIdentityChanged: ((previousAccountId: String?, nextAccountId: String?) -> Unit)? = null
 
+    /** Новый вход: токены выданы заново, данные прошлой сессии больше не нужны. */
+    var onSignedIn: (() -> Unit)? = null
+
     var accessToken: String?
         get() = store.read()?.accessToken?.takeIf { it.isNotBlank() }
         set(value) = update { it.copy(accessToken = value.orEmpty()) }
@@ -68,6 +71,7 @@ class GlobalParam private constructor(private val store: TokenStoreAccess) {
         if (previous != null) onCacheIdentityChanged?.invoke(previous, null)
         sharedIdentityGeneration.update { it + 1 }
         publishSessionState()
+        onSignedIn?.invoke()
     }
 
     fun saveRefreshedAccessToken(accessToken: String, accessTokenExpiresAt: Long) {

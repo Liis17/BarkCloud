@@ -2,8 +2,11 @@ package com.barkfluff.BarkCloud.data
 
 import android.content.Context
 import coil3.SingletonImageLoader
+import com.barkfluff.BarkCloud.data.cache.CloudListingCache
 import com.barkfluff.BarkCloud.data.cache.FileCacheService
 import com.barkfluff.BarkCloud.data.gallery.AutoUploadScheduler
+import com.barkfluff.BarkCloud.data.offline.OfflineLibrary
+import com.barkfluff.BarkCloud.data.offline.OfflineSyncScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadQueueStore
 import com.barkfluff.BarkCloud.data.search.SearchHistoryStore
@@ -24,9 +27,11 @@ class SessionManager(
     private val globalParam: GlobalParam,
     private val grpcManager: GrpcManager,
     private val fileCache: FileCacheService,
+    private val cloudListings: CloudListingCache,
     private val uploadQueue: UploadQueueStore,
     private val vaultStore: VaultStore,
     private val searchHistoryStore: SearchHistoryStore,
+    private val offlineLibrary: OfflineLibrary,
 ) {
 
     suspend fun signOut() {
@@ -39,6 +44,7 @@ class SessionManager(
         WidgetRefresh.clearAll(appContext)
         runBlocking {
             searchHistoryStore.clearAll()
+            OfflineSyncScheduler.cancelAndAwait(appContext)
             cancelUploadWorkBeforeQueueClear(
                 cancelDiscovery = { AutoUploadScheduler.disableAndAwait(appContext) },
                 cancelUploads = { UploadScheduler.cancelAndAwait(appContext) },
@@ -46,6 +52,8 @@ class SessionManager(
                     grpcManager.shutdown()
                     vaultStore.removeAll()
                     fileCache.clearAll()
+                    offlineLibrary.clear()
+                    cloudListings.clear()
                     uploadQueue.clear()
                     BarkCloudDatabase.get(appContext).mediaCloudStateDao().deleteAll()
                 },

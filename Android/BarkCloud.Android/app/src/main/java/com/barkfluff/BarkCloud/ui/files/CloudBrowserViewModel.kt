@@ -22,6 +22,7 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.files.data.MimeIcon
 import com.barkfluff.BarkCloud.ui.components.addItemsToAlbums
 import com.barkfluff.BarkCloud.ui.components.cloudFileStoreTarget
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 import com.barkfluff.BarkCloud.ui.components.saveToMediaStore
 import com.barkfluff.BarkCloud.ui.selection.runCloudBatch
 import kotlinx.coroutines.Job
@@ -37,6 +38,8 @@ data class CloudBrowserUiState(
     val isLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val pagesCompleted: Int = 0,
     val crumbs: List<PathCrumb> = emptyList(),
     val subdirs: List<CloudDirectory> = emptyList(),
@@ -136,6 +139,7 @@ class CloudBrowserViewModel(
                         isLoadingMore = false,
                         pagesCompleted = 1,
                         canLoadMore = listing.hasMore,
+                        savedAtMillis = listing.savedAtMillis,
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
@@ -163,6 +167,7 @@ class CloudBrowserViewModel(
                             files = if (denied) emptyList() else it.files,
                             crumbs = if (denied) emptyList() else it.crumbs,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -214,6 +219,7 @@ class CloudBrowserViewModel(
                         files = it.files + page.files.filter { file -> existingIds.add(file.id) },
                         pagesCompleted = it.pagesCompleted + 1,
                         canLoadMore = page.hasMore,
+                        savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis),
                         listErrorRes = null,
                     )
                 }
@@ -235,6 +241,7 @@ class CloudBrowserViewModel(
                             files = if (denied) emptyList() else it.files,
                             crumbs = if (denied) emptyList() else it.crumbs,
                             canLoadMore = if (denied) false else it.canLoadMore,
+                            savedAtMillis = if (denied) null else it.savedAtMillis,
                         )
                     }
                 }
@@ -247,10 +254,13 @@ class CloudBrowserViewModel(
     fun createFolder(name: String) = mutate { cloudRepository.createDirectory(directoryId, name.trim()) }
     fun renameDirectory(id: String, newName: String) = mutate { cloudRepository.renameDirectory(id, newName.trim()) }
     fun deleteDirectory(id: String) = mutate { cloudRepository.deleteDirectory(id) }
-    fun renameFile(entryId: String, newName: String) = mutate { cloudRepository.renameFileEntry(entryId, newName.trim()) }
-    fun deleteFile(entryId: String) = mutate { cloudRepository.deleteFileEntry(entryId) }
+    fun renameFile(entryId: String, newName: String) = mutate { cloudRepository.renameFileEntry(entryId, newName.trim(), directoryId) }
+    fun deleteFile(entryId: String) {
+        val fileId = _state.value.files.firstOrNull { it.id == entryId }?.fileId
+        mutate { cloudRepository.deleteFileEntry(entryId, fileId) }
+    }
     fun moveDirectory(id: String, target: String) = mutate { cloudRepository.moveDirectory(id, target) }
-    fun moveFile(entryId: String, target: String) = mutate { cloudRepository.moveFileEntry(entryId, target) }
+    fun moveFile(entryId: String, target: String) = mutate { cloudRepository.moveFileEntry(entryId, target, directoryId) }
 
     fun upload(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -305,17 +315,20 @@ class CloudBrowserViewModel(
     fun clearSelection() = setSelection(emptySet())
 
     /** Удаляет выбранные папки и файлы. Копии на устройстве экран удаляет заранее. */
-    fun deleteSelected() = runSelectionBatch { key ->
-        when {
-            key.startsWith(DIR_PREFIX) -> cloudRepository.deleteDirectory(key.removePrefix(DIR_PREFIX))
-            else -> cloudRepository.deleteFileEntry(key.removePrefix(FILE_PREFIX))
+    fun deleteSelected() {
+        val fileIds = _state.value.files.associate { it.id to it.fileId }
+        runSelectionBatch { key ->
+            when {
+                key.startsWith(DIR_PREFIX) -> cloudRepository.deleteDirectory(key.removePrefix(DIR_PREFIX))
+                else -> key.removePrefix(FILE_PREFIX).let { cloudRepository.deleteFileEntry(it, fileIds[it]) }
+            }
         }
     }
 
     fun moveSelected(target: String) = runSelectionBatch { key ->
         when {
             key.startsWith(DIR_PREFIX) -> cloudRepository.moveDirectory(key.removePrefix(DIR_PREFIX), target)
-            else -> cloudRepository.moveFileEntry(key.removePrefix(FILE_PREFIX), target)
+            else -> cloudRepository.moveFileEntry(key.removePrefix(FILE_PREFIX), target, directoryId)
         }
     }
 

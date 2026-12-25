@@ -1,6 +1,7 @@
 package com.barkfluff.BarkCloud.files.ui
 
 import android.os.storage.StorageManager
+import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
 import com.barkfluff.BarkCloud.ui.components.rememberNoticeHostState
 import android.os.storage.StorageVolume
 import android.content.ActivityNotFoundException
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -73,6 +75,7 @@ import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 fun FilesRootScreen(
     menu: @Composable () -> Unit = {},
     onOpenLocal: (String) -> Unit,
+    onOpenOffline: () -> Unit,
     onOpenCloud: () -> Unit,
     onOpenShared: () -> Unit,
     onOpenSmartFolder: (id: String, name: String) -> Unit,
@@ -155,6 +158,15 @@ fun FilesRootScreen(
                         )
                     }
                 }
+                item {
+                    Spacer(Modifier.height(8.dp))
+                    NavCard(
+                        icon = Icons.Outlined.OfflinePin,
+                        title = stringResource(R.string.offline_title),
+                        subtitle = stringResource(R.string.offline_card_subtitle),
+                        onClick = onOpenOffline,
+                    )
+                }
                 item { Spacer(modifier = Modifier.height(24.dp)) }
                 item {
                     SectionHeader(stringResource(R.string.files_section_cloud))
@@ -188,6 +200,9 @@ fun FilesRootScreen(
                             Text(stringResource(R.string.smart_folder_new), modifier = Modifier.padding(start = 6.dp))
                         }
                     }
+                }
+                state.smartFoldersSavedAtMillis?.let { savedAt ->
+                    item(key = "smart-folders-saved-at") { SavedAtLabel(savedAt) }
                 }
                 state.smartFoldersErrorRes?.let { errorRes ->
                     item(key = "smart-folders-error") {

@@ -19,12 +19,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import android.content.Context
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.ui.components.oldestSavedAt
 
 data class AlbumsUiState(
     val isLoading: Boolean = true,
     val albums: List<AlbumCard> = emptyList(),
     val isLoadingMore: Boolean = false,
     val canLoadMore: Boolean = false,
+    /** Время самой старой показанной страницы из сохранённых; `null` — всё получено от сервера. */
+    val savedAtMillis: Long? = null,
     val isRefreshing: Boolean = false,
     val listErrorRes: Int? = null,
     val appendFailed: Boolean = false,
@@ -67,7 +70,7 @@ class AlbumsViewModel(
                 cursorUpdatedAt = page.nextCursorUpdatedAtMillis
                 cursorAlbumId = page.nextCursorAlbumId
                 _state.update {
-                    it.copy(isLoading = false, isRefreshing = false, albums = page.albums, canLoadMore = page.hasMore, listErrorRes = null)
+                    it.copy(isLoading = false, isRefreshing = false, albums = page.albums, canLoadMore = page.hasMore, savedAtMillis = page.savedAtMillis, listErrorRes = null)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -81,6 +84,7 @@ class AlbumsViewModel(
                         listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                         albums = if (denied) emptyList() else it.albums,
                         canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis,
                     )
                 }
             }
@@ -107,7 +111,7 @@ class AlbumsViewModel(
                 cursorUpdatedAt = page.nextCursorUpdatedAtMillis
                 cursorAlbumId = page.nextCursorAlbumId
                 _state.update {
-                    it.copy(isLoadingMore = false, albums = it.albums + page.albums, canLoadMore = page.hasMore, appendFailed = false, listErrorRes = null)
+                    it.copy(isLoadingMore = false, albums = it.albums + page.albums, canLoadMore = page.hasMore, savedAtMillis = oldestSavedAt(it.savedAtMillis, page.savedAtMillis), appendFailed = false, listErrorRes = null)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -121,6 +125,7 @@ class AlbumsViewModel(
                         listErrorRes = cloudErrorMessageRes(e, hasNetwork()),
                         albums = if (denied) emptyList() else it.albums,
                         canLoadMore = if (denied) false else it.canLoadMore,
+                        savedAtMillis = if (denied) null else it.savedAtMillis,
                     )
                 }
             }

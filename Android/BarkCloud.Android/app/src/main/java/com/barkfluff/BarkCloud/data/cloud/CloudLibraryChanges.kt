@@ -11,6 +11,12 @@ sealed interface CloudLibraryChange {
 
     /** Файл удалён из облака (в корзину): device-состояния, ссылавшиеся на него, больше не валидны. */
     data class FileDeleted(val fileId: String) : CloudLibraryChange
+
+    /** В корзину ушла одна запись; у файла могут быть другие. [fileId] — null, если файл записи неизвестен. */
+    data class EntryDeleted(val entryId: String, val fileId: String?) : CloudLibraryChange
+
+    /** Папка удалена вместе с вложенными, их файлы ушли в корзину. */
+    data class DirectoryDeleted(val directoryId: String) : CloudLibraryChange
 }
 
 /**

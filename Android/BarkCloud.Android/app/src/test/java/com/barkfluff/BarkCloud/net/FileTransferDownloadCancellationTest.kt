@@ -27,6 +27,20 @@ import java.util.concurrent.TimeUnit
 
 class FileTransferDownloadCancellationTest {
     @Test
+    fun rejectedDownloadReportsTheHttpCode() = runBlocking {
+        val server = MockWebServer()
+        val service = FileTransferService(mockk(), mockk<GrpcManager>(relaxed = true), OkHttpClient())
+        server.enqueue(MockResponse().setResponseCode(410))
+        server.start()
+        try {
+            val error = runCatching { service.download(server.url("/gone").toString(), "gone.tmp") }.exceptionOrNull()
+            assertEquals(410, (error as DownloadHttpException).code)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun cancellingDownloadClosesTheCallAndAllowsANewDownload() = runBlocking {
         val server = MockWebServer()
         val cacheDir = Files.createTempDirectory("download-cancel-").toFile()

@@ -98,7 +98,7 @@ fun UploadSettingsScreen(onNavigateUp: () -> Unit) {
 }
 
 @Composable
-private fun PolicyOption(
+internal fun PolicyOption(
     title: String,
     policy: AutoUploadNetworkPolicy,
     selected: AutoUploadNetworkPolicy,

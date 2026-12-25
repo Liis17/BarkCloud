@@ -56,11 +56,14 @@ internal class CloudImageFetcher(
     override suspend fun fetch(): FetchResult {
         val scope = currentScope()
         val key = model.cacheKey(scope)
+        pinnedOffline(key)?.let { return it }
         val cached = fileCache.get(key)
         val (file, dataSource) = when {
             cached != null -> cached to DataSource.DISK
             else -> model.cachedAlternatives.firstNotNullOfOrNull { alternative ->
-                fileCache.get(alternative.cacheKey(scope))
+                val alternativeKey = alternative.cacheKey(scope)
+                pinnedOffline(alternativeKey)?.let { return it }
+                fileCache.get(alternativeKey)
             }?.let { it to DataSource.DISK } ?: loadFile(key)
         }
         return SourceFetchResult(
@@ -68,6 +71,23 @@ internal class CloudImageFetcher(
             mimeType = "image/jpeg",
             dataSource = dataSource,
         )
+    }
+
+    /** Превью из офлайн-хранилища закреплено, пока декодер не закроет источник. */
+    private suspend fun pinnedOffline(key: FileCacheKey): FetchResult? {
+        var acquired: FileCachePin? = null
+        try {
+            val pinned = fileCache.pinOffline(key) { acquired = it } ?: return null
+            val source = ImageSource(
+                file = pinned.file.toOkioPath(),
+                fileSystem = fileSystem,
+                closeable = AutoCloseable { fileCache.unpinAsync(pinned.pin) },
+            )
+            acquired = null
+            return SourceFetchResult(source, "image/jpeg", DataSource.DISK)
+        } finally {
+            acquired?.let { fileCache.unpin(it) }
+        }
     }
 
     private suspend fun loadFile(key: FileCacheKey): Pair<File, DataSource> {

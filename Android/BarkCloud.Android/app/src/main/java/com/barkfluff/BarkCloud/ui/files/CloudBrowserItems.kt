@@ -49,6 +49,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
@@ -67,6 +69,8 @@ import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.fileTypeIconKey
 import com.barkfluff.BarkCloud.ui.components.folderTileContentColor
 import com.barkfluff.BarkCloud.ui.components.rememberFolderIcon
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceIcon
+import com.barkfluff.BarkCloud.ui.offline.SavedOnDeviceMark
 
 /** Пункт контекстного меню элемента облака. */
 internal data class CloudMenuAction(
@@ -215,9 +219,11 @@ internal fun CloudFolderGridTile(
     selected: Boolean,
     menu: List<List<CloudMenuAction>>,
     modifier: Modifier = Modifier,
+    savedOnDevice: Boolean = false,
 ) {
     CloudGridTile(
         name = name,
+        typeBadge = if (savedOnDevice) ({ SavedOnDeviceIcon() }) else null,
         modifier = modifier,
         selecting = selecting,
         selected = selected,
@@ -255,7 +261,7 @@ internal fun CloudFileGridTile(
             selected = selected,
             hasPreview = false,
             contentColor = folderTileContentColor(null),
-            typeBadge = durationBadge(file),
+            typeBadge = fileBadges(file),
             menuTitle = file.name,
             menu = menu,
             background = {
@@ -278,7 +284,7 @@ internal fun CloudFileGridTile(
         background = {
             CloudGridPreview(model, file.name)
         },
-        typeBadge = durationBadge(file),
+        typeBadge = fileBadges(file),
 
     )
 }
@@ -294,12 +300,20 @@ internal fun gridDuration(seconds: Double?): String? {
         else "%d:%02d".format(java.util.Locale.ROOT, total/60, total%60)
 }
 
-private fun durationBadge(file: CloudFileEntry): (@Composable () -> Unit)? {
-    val label = gridDuration(file.videoDurationSeconds.takeIf { file.asset.isVideo }) ?: return null
+private fun fileBadges(file: CloudFileEntry): @Composable () -> Unit {
+    val label = gridDuration(file.videoDurationSeconds.takeIf { file.asset.isVideo })
     return {
-        Text(label, color = Color.White, style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.background(Color.Black.copy(alpha = .68f), CircleShape).padding(horizontal = 6.dp, vertical = 2.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SavedOnDeviceMark(file.fileId)
+            label?.let { DurationBadge(it) }
+        }
     }
+}
+
+@Composable
+private fun DurationBadge(label: String) {
+    Text(label, color = Color.White, style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier.background(Color.Black.copy(alpha = .68f), CircleShape).padding(horizontal = 6.dp, vertical = 2.dp))
 }
 
 @Composable
@@ -342,6 +356,7 @@ internal fun CloudListRow(
     leading: @Composable () -> Unit,
     showFullName: Boolean = false,
     modifier: Modifier = Modifier,
+    mark: @Composable () -> Unit = {},
 ) {
     ListItem(
         modifier = modifier,
@@ -351,7 +366,10 @@ internal fun CloudListRow(
             if (selecting) {
                 SelectionMark(selected, onPreview = false, modifier = Modifier.padding(0.dp))
             } else {
-                CloudItemMenuButton(title = name, groups = menu, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    mark()
+                    CloudItemMenuButton(title = name, groups = menu, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         },
         colors = ListItemDefaults.colors(

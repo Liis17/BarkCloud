@@ -3,28 +3,18 @@ package com.barkfluff.BarkCloud.data
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
+/** Есть ли активная сеть. Доступен ли через неё сервер, определяет [ServerConnection]. */
 internal class NetworkStatus(context: Context) {
     private val manager = requireNotNull(context.getSystemService(ConnectivityManager::class.java))
-    private val online = MutableStateFlow(
-        manager.activeNetwork?.let(manager::getNetworkCapabilities)
-            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
-    )
-    val isOnline = online.asStateFlow()
     val hasNetwork: Boolean get() = manager.activeNetwork != null
 
-    init {
+    /** Вызывается при каждой смене сети по умолчанию, в том числе с одной сети на другую. */
+    fun observeChanges(onChanged: (hasNetwork: Boolean) -> Unit) {
         manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                online.value = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            }
+            override fun onAvailable(network: Network) = onChanged(true)
 
-            override fun onLost(network: Network) {
-                online.value = false
-            }
+            override fun onLost(network: Network) = onChanged(false)
         })
     }
 }

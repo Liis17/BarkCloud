@@ -46,6 +46,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.DeepLinkEvent
 import com.barkfluff.BarkCloud.R
+import com.barkfluff.BarkCloud.data.isOffline
 import com.barkfluff.BarkCloud.data.update.AndroidReleaseMetadata
 import com.barkfluff.BarkCloud.files.ui.FilesRootScreen
 import com.barkfluff.BarkCloud.files.ui.LocalBrowserScreen
@@ -61,6 +62,8 @@ import com.barkfluff.BarkCloud.ui.media.MediaTabScreen
 import com.barkfluff.BarkCloud.ui.navigation.FadeThroughEnter
 import com.barkfluff.BarkCloud.ui.navigation.FadeThroughExit
 import com.barkfluff.BarkCloud.ui.navigation.drillIn
+import com.barkfluff.BarkCloud.ui.offline.OfflineContentScreen
+import com.barkfluff.BarkCloud.ui.offline.OfflineScreen
 import com.barkfluff.BarkCloud.ui.settings.AppLockSettingsScreen
 import com.barkfluff.BarkCloud.ui.settings.DevicesScreen
 import com.barkfluff.BarkCloud.ui.shared.SharedFolderBrowserScreen
@@ -90,7 +93,7 @@ fun MainScreen(
 ) {
     val navController = rememberNavController()
     val app = LocalContext.current.applicationContext as BarkCloudApplication
-    val isOnline by app.networkStatus.isOnline.collectAsStateWithLifecycle()
+    val connection by app.serverConnection.state.collectAsStateWithLifecycle()
     val rootCloudTitle = stringResource(R.string.cloud_storage_title)
     val uploadViewModel: UploadQueueViewModel = viewModel(factory = UploadQueueViewModel.factory())
     val uploadState by uploadViewModel.state.collectAsStateWithLifecycle()
@@ -161,7 +164,7 @@ fun MainScreen(
                     GalleryScreen(
                         scrollRequest = galleryScrollRequest,
                         account = account,
-                        statusBarInsetConsumed = !isOnline,
+                        statusBarInsetConsumed = connection.isOffline,
                         onSelectingChange = { gallerySelecting = it },
                     )
                 }
@@ -182,6 +185,7 @@ fun MainScreen(
                         onOpenLocal = { path ->
                             navController.navigate("files/local?path=${Uri.encode(path)}")
                         },
+                        onOpenOffline = { navController.navigate("files/offline") },
                         onOpenCloud = {
                             val title = Uri.encode(rootCloudTitle)
                             navController.navigate("files/cloud?dir=&title=$title")
@@ -198,6 +202,33 @@ fun MainScreen(
                 ) { entry ->
                     LocalBrowserScreen(
                         initialPath = entry.arguments?.getString("path").orEmpty(),
+                        onNavigateUp = { navController.popBackStack() },
+                    )
+                }
+                drillIn("files/offline") {
+                    OfflineScreen(
+                        onOpenContent = { rootId, directoryId, name ->
+                            navController.navigate("files/offline/$rootId?dir=${Uri.encode(directoryId)}&title=${Uri.encode(name)}")
+                        },
+                        onNavigateUp = { navController.popBackStack() },
+                    )
+                }
+                drillIn(
+                    route = "files/offline/{rootId}?dir={dir}&title={title}",
+                    arguments = listOf(
+                        navArgument("rootId") { type = NavType.StringType },
+                        navArgument("dir") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("title") { type = NavType.StringType; defaultValue = "" },
+                    ),
+                ) { entry ->
+                    val rootId = entry.arguments?.getString("rootId").orEmpty()
+                    OfflineContentScreen(
+                        rootId = rootId,
+                        directoryId = entry.arguments?.getString("dir").orEmpty(),
+                        title = entry.arguments?.getString("title").orEmpty(),
+                        onOpenDirectory = { id, name ->
+                            navController.navigate("files/offline/$rootId?dir=${Uri.encode(id)}&title=${Uri.encode(name)}")
+                        },
                         onNavigateUp = { navController.popBackStack() },
                     )
                 }
@@ -355,11 +386,11 @@ fun MainScreen(
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                if (!isOnline) {
+                if (connection.isOffline) {
                     Box(
                         Modifier.fillMaxWidth().statusBarsPadding().padding(vertical = 4.dp),
                         contentAlignment = Alignment.Center,
-                    ) { OfflineBadge() }
+                    ) { OfflineBadge(connection) }
                 }
             },
             bottomBar = {
