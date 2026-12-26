@@ -15,7 +15,8 @@ use std::time::Instant;
 
 const PREFIX: &str = "/barkcloud.";
 const PREFIX_SIZE: usize = 5;
-/// How many calls use the database at a time.
+const FEED: &str = "/barkcloud.session_revocation.SessionRevocationApi/GetRevokedSessions";
+/// User calls share this pool. A separate worker serves the revocation feed.
 const WORKERS: usize = 4;
 const STACK_SIZE: usize = 524_288;
 /// `BaseGrpcException`'s own code, which any unexpected failure gets.
@@ -42,6 +43,12 @@ pub struct Service {
     verifier: Verifier,
     pub metrics: Arc<Metrics>,
     pub database: pg::Settings,
+    users: Queue,
+    feed: Queue,
+}
+
+#[derive(Drop)]
+struct Queue {
     jobs: Mutex<VecDeque<Job>>,
     changed: Condvar,
 }
@@ -135,18 +142,14 @@ fn milliseconds_since(start: Instant) -> i64 {
     i64::try_from(start.elapsed().as_millis()).unwrap_or(0)
 }
 
-impl Service {
-    pub fn new(sessions: crate::sessions::Sessions, verifier: Verifier, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
-        Service { sessions, verifier, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
-    }
-
-    fn new_worker(&self) -> Worker {
-        Worker { database: self.database.clone(), connection: None }
+impl Queue {
+    fn new() -> Queue {
+        Queue { jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
     }
 
     /// Takes a request from a connection's reader, which doesn't wait for the answer.
     #[unconfined]
-    pub fn accept(&self, job: Job) {
+    fn accept(&self, job: Job) {
         self.jobs.lock().push_back(job);
         self.changed.notify_one();
     }
@@ -163,12 +166,22 @@ impl Service {
             listener.wait();
         }
     }
+}
+
+impl Service {
+    pub fn new(sessions: crate::sessions::Sessions, verifier: Verifier, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
+        Service { sessions, verifier, metrics, database, users: Queue::new(), feed: Queue::new() }
+    }
+
+    fn new_worker(&self) -> Worker {
+        Worker { database: self.database.clone(), connection: None }
+    }
 
     #[unconfined]
-    fn work(&self) {
+    fn work(&self, queue: &Queue) {
         let mut worker = self.new_worker();
         loop {
-            let job = self.next_job();
+            let job = queue.next_job();
             self.answer(&job, &mut worker);
             worker.reset();
         }
@@ -217,7 +230,7 @@ impl Service {
         let Some(name) = path.strip_prefix(PREFIX) else {
             return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
         };
-        let feed = name == "session_revocation.SessionRevocationApi/GetRevokedSessions";
+        let feed = path == FEED;
         if !feed && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
@@ -307,11 +320,13 @@ impl Service {
 pub fn start_workers(service: &Arc<Service>) {
     for _ in 0..WORKERS {
         let service = service.clone();
-        thread::spawn_detached_with_stack(STACK_SIZE, move || service.work());
+        thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.users));
     }
+    let service = service.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.feed));
 }
 
 #[unconfined]
 pub fn accept(service: &Service, job: Job) {
-    service.accept(job);
+    if job.request.path() == FEED { service.feed.accept(job); } else { service.users.accept(job); }
 }

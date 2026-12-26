@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from threading import Barrier, Event
 from pathlib import Path
 
 import grpc
@@ -122,6 +123,8 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     ALTER TABLE "RevokedSessions" ADD CHECK ("DeviceId" <> 'fail');
     """,
     )
+    blocked = Barrier(5, timeout=4)
+    release = Event()
     deleted = []
     api = "barkcloud.users.UsersServerApi"
 
@@ -133,6 +136,9 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             assert request.user_id == 1
             reply = res()
             if method == "GetUserDevices":
+                if not release.is_set():
+                    blocked.wait()
+                    release.wait(timeout=7)
                 reply.devices.add(
                     device_id="desk",
                     user_id=1,
@@ -148,7 +154,7 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
 
         return grpc.unary_unary_rpc_method_handler(handle, req.FromString, res.SerializeToString)
 
-    server = grpc.server(ThreadPoolExecutor(2))
+    server = grpc.server(ThreadPoolExecutor(4))
     server.add_generic_rpc_handlers(
         [
             grpc.method_handlers_generic_handler(
@@ -232,6 +238,16 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             call("Logout", missing_device, "UNKNOWN")
             assert sql(db, """SELECT count(*) FROM "RevokedSessions" WHERE "DeviceId"=''""") == "0"
             token = signer.user(1)
+            # A stalled Users call must not delay revocation checks by other services.
+            with ThreadPoolExecutor(4) as pool:
+                pending = [pool.submit(call, "GetActiveSessions", token) for _ in range(4)]
+                try:
+                    blocked.wait()
+                    assert call(feed, service).sessions
+                finally:
+                    release.set()
+                for future in pending:
+                    assert future.result().sessions
             sessions = call("GetActiveSessions", token).sessions
             assert sorted(x.id for x in sessions) == [50, 51, 53]
             desk = next(x for x in sessions if x.id == 50)
