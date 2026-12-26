@@ -70,7 +70,7 @@ while (Console.ReadLine() is { } line)
     {
         using var doc = JsonDocument.Parse(line);
         var op = doc.RootElement.GetProperty("op").GetString();
-        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp")
+        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest")
             operation = op;
         Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
     }
@@ -105,6 +105,47 @@ object Execute(string operation, JsonElement request)
         case "user":
             var result = jwt.GenerateUserToken(Id("user"), Text("device"), Id("session"));
             return new { token = result.Value, seconds = result.ExpirationDate.Seconds, nanos = result.ExpirationDate.Nanos };
+        case "registration":
+            var creation = fido2.RequestNewCredential(new RequestNewCredentialParams
+            {
+                User = new Fido2User
+                {
+                    Id = Convert.FromBase64String(Text("handle")),
+                    Name = Text("username"),
+                    DisplayName = Text("display")
+                },
+                ExcludeCredentials = request.GetProperty("exclude").EnumerateArray()
+                    .Select(id => new PublicKeyCredentialDescriptor(id.GetBytesFromBase64())).ToList(),
+                AuthenticatorSelection = new AuthenticatorSelection
+                {
+                    ResidentKey = ResidentKeyRequirement.Required,
+                    UserVerification = UserVerificationRequirement.Required
+                },
+                AttestationPreference = AttestationConveyancePreference.None,
+                Extensions = new AuthenticationExtensionsClientInputs { CredProps = true }
+            });
+            return new { options = creation.ToJson() };
+        case "attest":
+            try
+            {
+                var attestation = JsonSerializer.Deserialize<AuthenticatorAttestationRawResponse>(Text("attestation"));
+                if (attestation is null)
+                    return new { valid = false };
+                var credential = fido2.MakeNewCredentialAsync(new MakeNewCredentialParams
+                {
+                    AttestationResponse = attestation,
+                    OriginalOptions = CredentialCreateOptions.FromJson(Text("options")),
+                    // Identity checks global uniqueness with the unique index in the insertion transaction.
+                    IsCredentialIdUniqueToUserCallback = (args, _) =>
+                        Task.FromResult(args.CredentialId.Length > 0 && args.CredentialId.SequenceEqual(attestation.RawId))
+                }).GetAwaiter().GetResult();
+                return new { valid = true, id = credential.Id, key = credential.PublicKey,
+                    counter = credential.SignCount, guid = credential.AaGuid, format = credential.AttestationFormat };
+            }
+            catch (Exception error) when (error is JsonException or Fido2VerificationException or FormatException)
+            {
+                return new { valid = false };
+            }
         case "assertion":
             var options = fido2.GetAssertionOptions(new GetAssertionOptionsParams
             {

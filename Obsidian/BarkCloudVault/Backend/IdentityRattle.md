@@ -9,6 +9,7 @@ Parent: [[Index]] · See also: [[Backend/Identity]], [[Backend/IdentityNotificat
 - src/sessions.rt реализует GetActiveSessions, RemoveActiveSession и Logout. Удаление refresh-токенов и запись порога отзыва выполняются одним запросом. Сбой Users не отменяет отзыв.
 - src/tokens.rt обслуживает GetServiceToken и CreateToken. Crypto/Program.cs работает через анонимные каналы, сверяет секреты, подписывает JWT исходным JwtService, поддерживает BCrypt и TOTP. Для Users выпускается служебный JWT Identity с кешированием.
 - src/webauthn.rt резервирует попытку BeginWebAuthnAssertion по IP прямого подключения, запрашивает у Crypto параметры FIDO2 и сохраняет challenge на пять минут.
-- tests/contract.py поднимает временный кластер PostgreSQL и проверяет девять методов по исходным proto. Команды запуска приведены в README проекта.
+- src/passkeys.rt реализует BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential с блокировкой владельца и проверкой одноразовых разрешений. Crypto проверяет аттестацию FIDO2. Выдача разрешений пока не перенесена, тест создаёт их в отдельной БД.
+- tests/contract.py поднимает временный кластер PostgreSQL и проверяет двенадцать методов по исходным proto. Команды запуска приведены в README проекта.
 
-Остальные методы, включая завершение WebAuthn, вход, регистрацию и изменение факторов, пока не перенесены.
+Остальные методы, включая завершение входа по ключу, вход по паролю, регистрацию учётной записи и изменение OTP, пока не перенесены.

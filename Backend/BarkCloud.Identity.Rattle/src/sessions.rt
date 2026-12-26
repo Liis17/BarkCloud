@@ -26,10 +26,22 @@ impl Sessions {
     }
 
     #[unconfined]
-    fn call(&self, method: &str, request: Message) -> Vec<u8> {
+    pub fn request(&self, method: &str, request: Message) -> Result<Vec<u8>, Failure> {
         let path = format!("/barkcloud.users.UsersServerApi/{method}");
-        match self.tokens.users_token().and_then(|token| rpc::call(
-            &self.users, &path, &[("x-auth-token", token.as_str())], request, Duration::from_secs(10))) {
+        let token = self.tokens.users_token()?;
+        let not_found = [Refusal { code: "A4DAB334-1067-4838-A782-C4257DC838F7", message: "Пользователь не найден" }];
+        let errors = if method == "GetById" { not_found.as_slice() } else { &[] };
+        match rpc::call_with_errors(&self.users, &path, &[("x-auth-token", token.as_str())],
+            request, Duration::from_secs(10), errors) {
+            // An upstream status describes our service call, not the user's authorization.
+            Err(Failure::Status(status, _)) => Err(Failure::Other(format!("Users {method} failed (gRPC {status})"))),
+            result => result,
+        }
+    }
+
+    #[unconfined]
+    fn call(&self, method: &str, request: Message) -> Vec<u8> {
+        match self.request(method, request) {
             Ok(answer) => answer,
             Err(_) => {
                 log::warning("Identity", &format!("Users {method} failed"));

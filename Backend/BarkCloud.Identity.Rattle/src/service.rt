@@ -237,12 +237,14 @@ impl Service {
         let refresh = name == "identity.IdentityApi/CreateToken";
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
         let anonymous = issue || refresh || assertion;
-        if !anonymous && !feed && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
+        let passkey = matches!(name, "identity.IdentityApi/RemoveWebAuthnCredential"
+            | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
+        if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         }
-        let (user, device) = if anonymous {
-            (0, String::new())
+        let (user, device, sid) = if anonymous {
+            (0, String::new(), None)
         } else {
             let token = job.request.get("x-auth-token").or_else(|| {
                 job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
@@ -266,7 +268,7 @@ impl Service {
                     .map_err(|error| self.unexpected(error))?;
                 if revoked { return Err(refusal(16, r#"Bearer error="invalid_token""#)); }
             }
-            (user, claims.device_id)
+            (user, claims.device_id, claims.session_id)
         };
         for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
             let encoded = job.request.get(field).unwrap_or("");
@@ -288,6 +290,9 @@ impl Service {
             self.sessions.tokens.issue(&arguments)
         } else {
             worker.connection().and_then(|pg| {
+                if passkey {
+                    return crate::passkeys::run(pg, &self.sessions, name, user, sid, &arguments);
+                }
                 if assertion {
                     let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
                     return crate::webauthn::begin(pg, &self.sessions.tokens, &ip);
@@ -314,6 +319,8 @@ impl Service {
         match result {
             Ok(message) => {
                 if refresh { self.metrics.increment("tokens_refreshed"); }
+                if name == "identity.IdentityApi/CompleteWebAuthnRegistration" { self.metrics.increment("webauthn_credentials_registered"); }
+                if name == "identity.IdentityApi/RemoveWebAuthnCredential" { self.metrics.increment("webauthn_credentials_removed"); }
                 if matches!(name, "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
                     self.metrics.increment("sessions_revoked");
                     self.metrics.increment(if name == "identity.IdentityApi/Logout" { "logouts" } else { "sessions_removed" });
