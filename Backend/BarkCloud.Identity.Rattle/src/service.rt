@@ -236,7 +236,8 @@ impl Service {
         let issue = name == "identity.ServiceCredentialsApi/GetServiceToken";
         let refresh = name == "identity.IdentityApi/CreateToken";
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
-        let anonymous = issue || refresh || assertion;
+        let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
+        let anonymous = issue || refresh || assertion || login;
         let passkey = matches!(name, "identity.IdentityApi/RemoveWebAuthnCredential"
             | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
         if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
@@ -293,8 +294,12 @@ impl Service {
                 if passkey {
                     return crate::passkeys::run(pg, &self.sessions, name, user, sid, &arguments);
                 }
-                if assertion {
+                if assertion || login {
                     let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if login {
+                        self.metrics.increment("webauthn_login_attempts");
+                        return crate::webauthn::complete(pg, &self.sessions, &ip, &arguments, &job.request);
+                    }
                     return crate::webauthn::begin(pg, &self.sessions.tokens, &ip);
                 }
                 if refresh {
@@ -318,7 +323,13 @@ impl Service {
         self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
         match result {
             Ok(message) => {
-                if refresh { self.metrics.increment("tokens_refreshed"); }
+                if refresh || login { self.metrics.increment("tokens_refreshed"); }
+                if login {
+                    self.metrics.increment("webauthn_login_success");
+                    self.metrics.increment("auth_login_success");
+                    self.metrics.increment("sessions_created");
+                    if self.sessions.email_enabled { self.metrics.increment("notification_outbox_enqueued"); }
+                }
                 if name == "identity.IdentityApi/CompleteWebAuthnRegistration" { self.metrics.increment("webauthn_credentials_registered"); }
                 if name == "identity.IdentityApi/RemoveWebAuthnCredential" { self.metrics.increment("webauthn_credentials_removed"); }
                 if matches!(name, "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {

@@ -1,6 +1,6 @@
 # Identity на Rattle
 
-Локальная сборка для проверки переноса. Не подключать к рабочей БД и не подменять образ Identity. Доступны GetRevokedSessions, ListOtpVerification, ListWebAuthnCredentials, GetActiveSessions, RemoveActiveSession, Logout, GetServiceToken, CreateToken, BeginWebAuthnAssertion, BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential. Остальные вызовы возвращают UNIMPLEMENTED. Завершение входа по ключу, вход по паролю, регистрация учётной записи, выдача разрешений повторной аутентификации, изменение OTP, outbox и фоновые задания ещё не перенесены.
+Локальная сборка для проверки переноса. Не подключать к рабочей БД и не подменять образ Identity. Доступны GetRevokedSessions, ListOtpVerification, ListWebAuthnCredentials, GetActiveSessions, RemoveActiveSession, Logout, GetServiceToken, CreateToken, BeginWebAuthnAssertion, CompleteWebAuthnAssertion, BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential. Остальные вызовы возвращают UNIMPLEMENTED. Вход по паролю, регистрация учётной записи, выдача разрешений повторной аутентификации, изменение OTP и фоновые задания доставки уведомлений ещё не перенесены.
 
 Хост слушает 127.0.0.1 и требует локальную базу с префиксом identity_test_. Он проверяет подпись JWT публичным ключом. Отзывы проверяются запросом в PostgreSQL на каждый пользовательский вызов, поэтому применяются сразу. В .NET они распространяются через кеш. В тесте локальный gRPC-сервер Users проверяет подпись и права служебного JWT, выпущенного для Identity.
 
@@ -9,6 +9,8 @@
 run.sh принимает путь к бинарнику Rattle и путь к исполняемому файлу Identity.Crypto из автономной публикации linux-x64. Процессы обмениваются JSON по двум анонимным каналам. Не перенаправляйте stdout в журнал. JWT_PRIVATE_KEY_FILE задаёт путь к тестовому ключу RSA от 3072 бит, SERVICE_CREDENTIALS содержит реестр. До запуска Rattle скрипт ждёт подтверждения загрузки ключа. После старта Crypto скрипт убирает эти переменные из окружения Rattle. Процессы работают под одним пользователем. Если обновление JWT для Users не удалось, оставшийся срок действия предыдущего токена используется полностью. При остановке Crypto требуется перезапустить пару. У канала пока нет таймаута на зависание компонента.
 
 В ответах на непредвиденные ошибки сохраняются статус UNKNOWN и x-error-code, а детали исключений остаются в журнале. Выход без идентификатора устройства отклоняется.
+
+Вход по ключу проверяет подпись через FIDO2. В одной транзакции погашаются challenge, обновляется счётчик, заменяется refresh-токен устройства и при включённой почте создаётся PendingNotification. Устройство регистрируется в Users после коммита. На стенде геолокация обозначается «-», внешнего HTTP-запроса нет. Доставка из outbox пока не подключена. TraceParent и TraceState в записи уведомления остаются пустыми.
 
 ## Проверка в Windows с WSL1
 

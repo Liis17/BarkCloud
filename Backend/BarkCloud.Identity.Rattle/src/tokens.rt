@@ -115,9 +115,15 @@ impl Tokens {
         let user = row.long();
         let device = row.text();
         if row.long() < clock::now() || device.is_empty() { return Err(Failure::Refused(invalid)); }
-        let token = self.sign("user", vec![("user", number(user)), ("device", Json::Text(device)), ("session", number(id))])?;
+        let token = self.access(user, device, id)?;
         let mut response = Message::new();
-        response.message(2, &token.message());
+        response.message(2, &token);
         Ok(response)
+    }
+
+    #[unconfined]
+    pub fn access(&self, user: i64, device: String, id: i64) -> Result<Message, Failure> {
+        let token = self.sign("user", vec![("user", number(user)), ("device", Json::Text(device)), ("session", number(id))])?;
+        Ok(token.message())
     }
 }

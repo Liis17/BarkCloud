@@ -6,12 +6,12 @@ use crate::proto::{Arguments, Message};
 use crate::sessions::Sessions;
 
 const REQUIRED: Refusal = Refusal { code: "2C87D75D-F786-4BE8-B928-94C3EA4D7E72", message: "Требуется повторная аутентификация" };
-const EXPIRED: Refusal = Refusal { code: "B8E4D3F2-1C5A-4B7E-9F3D-2E6C4A8B0D15", message: "Сессия подтверждения ключа истекла, повторите попытку" };
-const INVALID: Refusal = Refusal { code: "C9F5E4A3-2D6B-4C8F-A04E-3F7D5B9C1E26", message: "Не удалось проверить ключ безопасности" };
+pub const EXPIRED: Refusal = Refusal { code: "B8E4D3F2-1C5A-4B7E-9F3D-2E6C4A8B0D15", message: "Сессия подтверждения ключа истекла, повторите попытку" };
+pub const INVALID: Refusal = Refusal { code: "C9F5E4A3-2D6B-4C8F-A04E-3F7D5B9C1E26", message: "Не удалось проверить ключ безопасности" };
 
 // Same transaction-scoped lock as IdentityOwnerLock in .NET. The worker rolls back on any error.
 #[unconfined]
-fn lock(pg: &mut Connection, user: i64) -> Result<(), Failure> {
+pub fn lock(pg: &mut Connection, user: i64) -> Result<(), Failure> {
     pg.begin();
     pg.query("SELECT pg_advisory_xact_lock($1)", &[Parameter::Long(user)])?;
     Ok(())

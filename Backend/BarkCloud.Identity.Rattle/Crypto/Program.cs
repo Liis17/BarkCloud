@@ -70,7 +70,7 @@ while (Console.ReadLine() is { } line)
     {
         using var doc = JsonDocument.Parse(line);
         var op = doc.RootElement.GetProperty("op").GetString();
-        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest")
+        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest" or "verifyAssertion" or "refresh")
             operation = op;
         Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
     }
@@ -153,6 +153,31 @@ object Execute(string operation, JsonElement request)
                 UserVerification = UserVerificationRequirement.Required
             });
             return new { options = options.ToJson() };
+        case "refresh":
+            return new { value = RefreshTokenGenerator.GenerateRefreshToken() };
+        case "verifyAssertion":
+            try
+            {
+                var assertion = JsonSerializer.Deserialize<AuthenticatorAssertionRawResponse>(Text("assertion"));
+                var expected = Convert.FromBase64String(Text("credential"));
+                var handle = Convert.FromBase64String(Text("handle"));
+                if (assertion?.RawId is not { Length: > 0 } raw || !raw.SequenceEqual(expected) || handle.Length == 0)
+                    return new { valid = false };
+                var check = fido2.MakeAssertionAsync(new MakeAssertionParams
+                {
+                    AssertionResponse = assertion,
+                    OriginalOptions = AssertionOptions.FromJson(Text("options")),
+                    StoredPublicKey = Convert.FromBase64String(Text("key")),
+                    StoredSignatureCounter = request.GetProperty("counter").GetUInt32(),
+                    IsUserHandleOwnerOfCredentialIdCallback = (args, _) =>
+                        Task.FromResult(handle.SequenceEqual(args.UserHandle) && expected.SequenceEqual(args.CredentialId))
+                }).GetAwaiter().GetResult();
+                return new { valid = true, counter = check.SignCount };
+            }
+            catch (Exception error) when (error is Fido2VerificationException or JsonException or FormatException or ArgumentException)
+            {
+                return new { valid = false };
+            }
         case "hash":
             return new { hash = PasswordHasher.HashPassword(Text("password")) };
         case "verify":

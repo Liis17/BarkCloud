@@ -109,8 +109,9 @@ fn run() -> Result<(), String> {
     let verifier = jwt::Verifier::new(&key, &issuer, &audience)?;
     let port = variable("RunSettings__Port").and_then(|p| p.parse::<u16>().ok()).ok_or("Missing port".to_string())?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Listen failed: {e}"))?;
-    let sessions = sessions::Sessions::new(&config)?;
-    let service = Arc::new(Service::new(sessions, verifier, Arc::new(Metrics::new()), database));
+    let metrics = Arc::new(Metrics::new());
+    let sessions = sessions::Sessions::new(&config, metrics.clone())?;
+    let service = Arc::new(Service::new(sessions, verifier, metrics, database));
     metrics::start_reports(service.metrics.clone());
     service::start_workers(&service);
     http2::listen(&listener, &service, None);
