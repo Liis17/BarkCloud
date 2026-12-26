@@ -41,7 +41,6 @@ pub fn run(pg: &mut Connection, sessions: &Sessions, method: &str, user: i64, si
         return complete(pg, sessions, user, sid.ok_or(Failure::Refused(EXPIRED))?, args);
     }
     let sid = sid.ok_or(Failure::Refused(REQUIRED))?;
-    if method == "identity.IdentityApi/BeginReauthentication" { return crate::reauth::begin(pg,sessions,user,sid,args); }
     if method == "identity.IdentityApi/CompleteReauthentication" { return crate::reauth::complete(pg,sessions,user,sid,args); }
     if method == "identity.IdentityApi/RemoveWebAuthnCredential" {
         let credential = args.text(1).trim().parse::<i64>().map_err(|_| Failure::Refused(REQUIRED))?;

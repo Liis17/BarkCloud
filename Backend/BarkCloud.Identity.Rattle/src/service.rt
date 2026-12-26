@@ -291,6 +291,10 @@ impl Service {
             self.sessions.tokens.issue(&arguments)
         } else {
             worker.connection().and_then(|pg| {
+                if name == "identity.IdentityApi/BeginReauthentication" {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    return crate::reauth::begin(pg,&self.sessions,user,sid.ok_or(Failure::Refused(crate::passkeys::REQUIRED))?,&arguments,&job.request,&ip);
+                }
                 if passkey {
                     return crate::passkeys::run(pg, &self.sessions, name, user, sid, &arguments);
                 }

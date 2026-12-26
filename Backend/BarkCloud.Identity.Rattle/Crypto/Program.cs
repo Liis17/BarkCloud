@@ -70,7 +70,7 @@ while (Console.ReadLine() is { } line)
     {
         using var doc = JsonDocument.Parse(line);
         var op = doc.RootElement.GetProperty("op").GetString();
-        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest" or "verifyAssertion" or "refresh")
+        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest" or "verifyAssertion" or "refresh" or "code")
             operation = op;
         Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
     }
@@ -155,6 +155,8 @@ object Execute(string operation, JsonElement request)
                 UserVerification = UserVerificationRequirement.Required
             });
             return new { options = options.ToJson() };
+        case "code":
+            return new { value = CodeGenerator.GenerateDigitalCode(6) };
         case "refresh":
             return new { value = RefreshTokenGenerator.GenerateRefreshToken() };
         case "verifyAssertion":

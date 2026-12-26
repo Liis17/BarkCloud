@@ -35,7 +35,7 @@ impl Sessions {
         let path = format!("/barkcloud.users.UsersServerApi/{method}");
         let token = self.tokens.users_token()?;
         let not_found = [Refusal { code: "A4DAB334-1067-4838-A782-C4257DC838F7", message: "Пользователь не найден" }];
-        let errors = if method == "GetById" { not_found.as_slice() } else { &[] };
+        let errors = if matches!(method,"GetById" | "GetUserContacts") { not_found.as_slice() } else { &[] };
         match rpc::call_with_errors(&self.users, &path, &[("x-auth-token", token.as_str())],
             request, Duration::from_secs(10), errors) {
             // An upstream status describes our service call, not the user's authorization.
@@ -139,7 +139,6 @@ impl Sessions {
     // Called in the authentication transaction under the owner lock. Register the device only after commit.
     #[unconfined]
     pub fn issue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str) -> Result<Message, Failure> {
-        use crate::json::Json;
         let mut device = header(headers, "x-device-id");
         if device.is_empty() { device = crate::id::show(crate::id::new()); }
         let name = header(headers, "x-device-name");
@@ -156,22 +155,7 @@ impl Sessions {
             Parameter::Text(&refresh),Parameter::Time(now),Parameter::Time(expires)])?;
         let access = self.tokens.access(user, device.clone(), rows.scalar_long())?;
         if self.email_enabled {
-            let (year, month, day) = clock::date_of(now);
-            let (_, time) = clock::date_and_time(clock::to_unix(now).0);
-            let payload = Json::Object(vec![
-                ("ip".to_string(), Json::Text(notification_ip(headers, peer))),
-                ("devicename".to_string(), Json::Text(name.clone())),
-                ("os".to_string(), Json::Text(os.clone())),
-                ("appname".to_string(), Json::Text(app.clone())),
-                ("datetime".to_string(), Json::Text(format!("{day:02}.{month:02}.{year:04} {time}"))),
-                ("location".to_string(), Json::Text("-".to_string())),
-            ]).show();
-            pg.execute(r#"INSERT INTO "PendingNotifications" ("Id","UserId","Type","Title","PayloadJson","CreatedAt","NextAttemptAt","Attempts")
-                VALUES ($1,$2,7,'Успешный вход в аккаунт',$3,$4,$4,0)"#,
-                &[Parameter::Id(crate::id::new()),Parameter::Long(user),Parameter::Text(&payload),Parameter::Time(now)]).map_err(|error| {
-                    self.metrics.increment("notification_outbox_enqueue_failed");
-                    error
-                })?;
+            self.enqueue(pg,user,headers,peer,None,now)?;
         }
         pg.commit()?;
         let mut register = Message::new();
@@ -189,5 +173,32 @@ impl Sessions {
         result.message(1,&access);
         result.message(2,&token);
         Ok(result)
+    }
+
+    #[unconfined]
+    pub fn enqueue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str, code: Option<String>, now: i64) -> Result<(),Failure> {
+        use crate::json::Json;
+        let (kind,title,field,value) = match code {
+            Some(value) => (3,"Код повторной аутентификации","confirmation_code",value),
+            None => (7,"Успешный вход в аккаунт","location","-".to_string()),
+        };
+        let (year, month, day) = clock::date_of(now);
+        let (_, time) = clock::date_and_time(clock::to_unix(now).0);
+        let payload = Json::Object(vec![
+            ("ip".to_string(), Json::Text(notification_ip(headers, peer))),
+            ("devicename".to_string(), Json::Text(header(headers,"x-device-name"))),
+            ("os".to_string(), Json::Text(header(headers,"x-os-name"))),
+            ("appname".to_string(), Json::Text(format!("{} v.{}",header(headers,"x-app-name"),header(headers,"x-app-version")))),
+            ("datetime".to_string(), Json::Text(format!("{day:02}.{month:02}.{year:04} {time}"))),
+            (field.to_string(), Json::Text(value)),
+        ]).show();
+        pg.execute(r#"INSERT INTO "PendingNotifications" ("Id","UserId","Type","Title","PayloadJson","CreatedAt","NextAttemptAt","Attempts")
+            VALUES ($1,$2,$5,$6,$3,$4,$4,0)"#,
+            &[Parameter::Id(crate::id::new()),Parameter::Long(user),Parameter::Text(&payload),Parameter::Time(now),
+              Parameter::Int(kind),Parameter::Text(title)]).map_err(|error| {
+                self.metrics.increment("notification_outbox_enqueue_failed");
+                error
+            })?;
+        Ok(())
     }
 }

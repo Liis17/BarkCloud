@@ -6,6 +6,7 @@ mod profile;
 mod passkeys;
 mod reauth;
 mod password;
+mod email;
 mod sessions;
 mod tokens;
 mod webauthn;

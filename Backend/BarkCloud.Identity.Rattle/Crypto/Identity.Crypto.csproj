@@ -16,6 +16,7 @@
     <Protobuf Include="../../../Shared/BarkCloud.Proto/identity_api.proto" GrpcServices="None" />
     <Compile Include="../../BarkCloud.Identity/Settings/JwtSettings.cs" />
     <Compile Include="../../BarkCloud.Identity/Services/JwtService.cs" />
+    <Compile Include="../../BarkCloud.Identity/Services/CodeGenerator.cs" />
     <Compile Include="../../BarkCloud.Identity/Services/RefreshTokenGenerator.cs" />
     <Compile Include="../../BarkCloud.Identity/Services/PasswordHasher.cs" />
     <Compile Include="../../BarkCloud.Identity/Services/TotpVerificationService.cs" />

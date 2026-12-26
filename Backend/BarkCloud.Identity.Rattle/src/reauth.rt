@@ -7,7 +7,7 @@ use crate::proto::{Arguments,Message};
 use crate::sessions::Sessions;
 
 #[unconfined]
-fn active_version(pg: &mut Connection, user: i64, sid: i64) -> Result<i64,Failure> {
+pub fn active_version(pg: &mut Connection, user: i64, sid: i64) -> Result<i64,Failure> {
     let rows = pg.query(r#"SELECT coalesce((SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1),0)
         FROM "RefreshTokens" WHERE "UserId"=$1 AND "Id"=$2 AND "ExpiresAt">$3"#,
         &[Parameter::Long(user),Parameter::Long(sid),Parameter::Time(clock::now())])?;
@@ -15,7 +15,7 @@ fn active_version(pg: &mut Connection, user: i64, sid: i64) -> Result<i64,Failur
 }
 
 #[unconfined]
-pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args: &Arguments) -> Result<Message,Failure> {
+pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args: &Arguments, headers: &crate::hpack::Request, peer: &str) -> Result<Message,Failure> {
     let action = args.int(1);
     crate::log::info("Identity", &format!("Reauthentication for user {user}, action {action}"));
     let version = active_version(pg,user,sid)?;
@@ -25,12 +25,17 @@ pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args
         3 if args.text(3).is_empty() => None,
         _ => return Err(Failure::Refused(REQUIRED)),
     };
+    let req = crate::email::Request { user,sid,version,action,target };
     if !args.text(5).is_empty() {
-        return Err(Failure::Status(12,"Method is unimplemented.".to_string()));
+        let existing = id::parse(args.text(5)).ok_or(Failure::Refused(REQUIRED))?;
+        return crate::email::begin(pg,sessions,req,Some(existing),headers,peer);
     }
     if !args.text(3).is_empty() {
         crate::password::verify(pg,sessions,user,args.text(3))?;
         let factor = crate::password::factor(pg,sessions,user,args.text(4))?;
+        if matches!(&factor,crate::password::Factor::Email) {
+            return crate::email::begin(pg,sessions,req,None,headers,peer);
+        }
         let token = permission_token(sessions)?;
         let hash = crypto::sha256(token.as_bytes());
         passkeys::lock(pg,user)?;
@@ -83,6 +88,10 @@ pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args
 #[unconfined]
 pub fn complete(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args: &Arguments) -> Result<Message,Failure> {
     let challenge = id::parse(args.text(1)).ok_or(Failure::Refused(REQUIRED))?;
+    let email = pg.query(r#"SELECT "SecurityStateVersion" FROM "ReauthPermissions" WHERE "Id"=$1
+        AND "UserId"=$2 AND "SessionId"=$3 AND "Status"=0 AND "ExpiresAt">$4"#,
+        &[Parameter::Id(challenge),Parameter::Long(user),Parameter::Long(sid),Parameter::Time(clock::now())])?;
+    if !email.is_empty() { return crate::email::complete(pg,sessions,user,sid,challenge,args.text(3),email.scalar_long()); }
     let rows = pg.query(r#"SELECT c."OptionsJson",c."SecurityStateVersion",p."Id" FROM "WebAuthnChallenges" c
         JOIN "ReauthPermissions" p ON p."Id"=c."ReauthPermissionId" AND p."WebAuthnChallengeId"=c."Id"
         WHERE c."Id"=$1 AND c."UserId"=$2 AND c."SessionId"=$3 AND c."Type"=2 AND c."ExpiresAt">$4
@@ -117,7 +126,7 @@ pub fn complete(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, a
 }
 
 #[unconfined]
-fn permission_token(sessions: &Sessions) -> Result<String,Failure> {
+pub fn permission_token(sessions: &Sessions) -> Result<String,Failure> {
     let token = sessions.tokens.exchange("refresh",Vec::new())?.get("value").optional_text()
         .filter(|value| value.len()==43).ok_or(Failure::Refused(INVALID))?;
     Ok(token)
