@@ -1,0 +1,125 @@
+//! Delivery of the existing Identity PendingNotifications table. No transaction spans Users or RabbitMQ.
+use crate::amqp::{Link,Outgoing};
+use crate::{clock,id,log};
+use crate::failure::Failure;
+use crate::json::Json;
+use crate::pg::{Connection,Parameter};
+use crate::proto::{Arguments,Message};
+use crate::service::Service;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+pub const EMAIL: &str = "BarkCloud.Shared.Queue.Notifications:EmailNotification";
+pub const BASE: &str = "BarkCloud.Shared.Queue.Notifications:Notification";
+
+#[derive(Drop)]
+struct Notice {
+    key: id::Id,
+    user: i64,
+    created: i64,
+    kind: i32,
+    title: String,
+    payload: String,
+    attempts: i32,
+}
+
+#[unconfined]
+fn deliver(service: &Service, link: &Link, notice: &Notice) -> Result<&'static str,Failure> {
+    if notice.created < clock::now()-1440*clock::MINUTE { return Ok("notification_outbox_expired"); }
+    let mut request = Message::new();
+    request.long(1,notice.user);
+    let bytes = service.sessions.request("GetUserContacts",request)?;
+    let reply = Arguments::read(&bytes).ok_or(Failure::Other("Invalid contacts response".to_string()))?;
+    let address = reply.nested(2).map(|contact| contact.text(1).to_string()).unwrap_or_default();
+    if address.is_empty() { return Ok("notification_outbox_dropped"); }
+    if !service.sessions.email_enabled { return Ok("notification_outbox_sent"); }
+    let username = reply.nested(1).map(|user| user.text(4).to_string()).unwrap_or_default();
+    let Some(Json::Object(mut fields)) = Json::parse(&notice.payload) else {
+        return Err(Failure::Other("Invalid notification payload".to_string()));
+    };
+    fields.retain(|(name,_)| name.as_str() != "username");
+    fields.push(("username".to_string(),Json::Text(username)));
+    if !fields.iter().any(|(k,_)| k.as_str()=="location") {
+        if let Some((_,ip)) = fields.iter().find(|(k,_)| k.as_str()=="ip") {
+            let location = crate::location::lookup(ip.text(),&service.metrics);
+            fields.push(("location".to_string(),Json::Text(location)));
+        }
+    }
+    let message = Json::Object(vec![
+        ("serviceId".to_string(),Json::Number("1".to_string())),
+        ("transportId".to_string(),Json::Number("1".to_string())),
+        ("ownerId".to_string(),Json::Number(notice.user.to_string())),
+        ("createdAt".to_string(),Json::Text(clock::iso(notice.created))),
+        ("address".to_string(),Json::Text(address)),
+        ("type".to_string(),Json::Number(notice.kind.to_string())),
+        ("title".to_string(),Json::Text(notice.title.clone())),
+        ("payload".to_string(),Json::Object(fields)),
+    ]);
+    let key = id::show(notice.key);
+    let envelope = Json::Object(vec![
+        ("messageId".to_string(),Json::Text(key.clone())),
+        ("conversationId".to_string(),Json::Text(key.clone())),
+        ("messageType".to_string(),Json::List(vec![Json::Text(format!("urn:message:{EMAIL}")),
+            Json::Text(format!("urn:message:{BASE}"))])),
+        ("message".to_string(),message),
+        ("headers".to_string(),Json::Object(Vec::new())),
+        ("sentTime".to_string(),Json::Text(clock::iso(clock::now()))),
+    ]);
+    link.publish(&[Outgoing { exchange:EMAIL.to_string(), content_type:"application/vnd.masstransit+json".to_string(),
+        message_id:key, headers:Vec::new(), body:envelope.show() }])?;
+    Ok("notification_outbox_sent")
+}
+
+#[unconfined]
+fn batch(service: &Service, link: &Link) -> Result<usize,Failure> {
+    let mut pg = Connection::open(&service.database)?;
+    let now = clock::now();
+    let lease = id::new();
+    let rows = pg.query(r#"WITH picked AS (
+        SELECT "Id" FROM "PendingNotifications" WHERE "NextAttemptAt"<=$1 AND ("LockedUntil" IS NULL OR "LockedUntil"<$1)
+        ORDER BY "NextAttemptAt" LIMIT 20 FOR UPDATE SKIP LOCKED)
+        UPDATE "PendingNotifications" n SET "LockToken"=$2,"LockedUntil"=$3,"Attempts"=n."Attempts"+1
+        FROM picked WHERE n."Id"=picked."Id"
+        RETURNING n."Id",n."UserId",n."CreatedAt",n."Type",n."Title",n."PayloadJson",n."Attempts""#,
+        &[Parameter::Time(now),Parameter::Id(lease),Parameter::Time(now+2*clock::MINUTE)])?;
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let item = Notice { key:row.id(), user:row.long(), created:row.long(), kind:row.int(),
+            title:row.text(), payload:row.text(), attempts:row.int() };
+        // A slow Users dependency can outlive the original lease on the tail of this batch.
+        if pg.execute(r#"UPDATE "PendingNotifications" SET "LockedUntil"=$3 WHERE "Id"=$1 AND "LockToken"=$2"#,
+            &[Parameter::Id(item.key),Parameter::Id(lease),Parameter::Time(clock::now()+2*clock::MINUTE)])?!=1 { continue; }
+        match deliver(service,link,&item) {
+            Ok(metric) => {
+                pg.execute(r#"DELETE FROM "PendingNotifications" WHERE "Id"=$1 AND "LockToken"=$2"#,
+                    &[Parameter::Id(item.key),Parameter::Id(lease)])?;
+                service.metrics.increment(metric);
+            }
+            Err(_) => {
+                log::warning("NotificationOutbox",&format!("Delivery failed id={} type={} attempt={}",id::show(item.key),item.kind,item.attempts));
+                service.metrics.increment("notification_outbox_failed");
+                let mut delay = clock::MINUTE/2;
+                for _ in 1..item.attempts.min(8) { delay=(2*delay).min(60*clock::MINUTE); }
+                pg.execute(r#"UPDATE "PendingNotifications" SET "NextAttemptAt"=$3,"LockToken"=NULL,"LockedUntil"=NULL
+                    WHERE "Id"=$1 AND "LockToken"=$2"#,
+                    &[Parameter::Id(item.key),Parameter::Id(lease),Parameter::Time(clock::now()+delay)])?;
+            }
+        }
+    }
+    Ok(rows.len())
+}
+
+#[unconfined]
+pub fn start(service: Arc<Service>, link: Arc<Link>) {
+    thread::spawn_detached_with_stack(1048576, move || {
+        while !link.is_closed() {
+            match batch(&service,&link) {
+                Ok(20) => continue,
+                Ok(_) => (),
+                Err(error) => log::warning("NotificationOutbox",&error.message()),
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+    });
+}

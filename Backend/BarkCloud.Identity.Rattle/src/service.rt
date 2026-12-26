@@ -2,8 +2,8 @@
 
 use crate::failure::Failure;
 use crate::hpack::{self, Request};
-use crate::http2::{self, Client, Response};
-use crate::log;
+use crate::http2::{Client, Response};
+use crate::{log, web};
 use crate::metrics::Metrics;
 use crate::pg::{self, Connection};
 use crate::proto::Arguments;
@@ -28,6 +28,18 @@ const UNIMPLEMENTED: u8 = 12;
 const INTERNAL: u8 = 13;
 
 /// A request that came whole.
+// nginx overwrites X-Real-IP. Never trust x-ip-address or X-Forwarded-For for limits.
+pub fn limit_ip(headers: &crate::hpack::Request, peer: &str) -> String {
+    use std::net::{IpAddr, Ipv6Addr};
+    let ip = headers.get("x-real-ip").unwrap_or("").trim().parse::<IpAddr>().ok()
+        .or_else(|| peer.parse::<IpAddr>().ok());
+    let Some(address) = ip else { return peer.to_string(); };
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => Ipv6Addr::from_bits((v6.to_bits() >> 64) << 64).to_string(),
+    }
+}
+
 #[derive(Drop)]
 pub struct Job {
     pub client: Arc<Client>,
@@ -39,7 +51,7 @@ pub struct Job {
 
 #[derive(Drop)]
 pub struct Service {
-    sessions: crate::sessions::Sessions,
+    pub sessions: crate::sessions::Sessions,
     verifier: Verifier,
     pub metrics: Arc<Metrics>,
     pub database: pg::Settings,
@@ -115,7 +127,7 @@ fn percent_encode(message: &str) -> String {
 }
 
 fn respond_with_status(job: &Job, status: u16) {
-    let head = http2::response_head(status);
+    let head = web::head(&job.request, status);
     job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
 }
 
@@ -182,34 +194,42 @@ impl Service {
     fn work(&self, queue: &Queue) {
         let mut worker = self.new_worker();
         loop {
-            let job = queue.next_job();
-            self.answer(&job, &mut worker);
+            let mut job = queue.next_job();
+            self.answer(&mut job, &mut worker);
             worker.reset();
         }
     }
 
     #[unconfined]
-    fn answer(&self, job: &Job, worker: &mut Worker) {
-        let path = job.request.path();
-        if !job.request.get("content-type").unwrap_or("").starts_with("application/grpc") {
-            respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
+    fn answer(&self, job: &mut Job, worker: &mut Worker) {
+        if let Some(response) = web::preflight(&job.request) {
+            job.client.respond(job.stream, response);
             return;
         }
+        let path = job.request.path();
+        let Some(content) = web::response_type(&job.request) else {
+            respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
+            return;
+        };
         if job.request.get(":method") != Some("POST") {
             respond_with_status(job, 405);
             return;
         }
-
-        let mut head = http2::response_head(200);
-        hpack::encode(&mut head, "content-type", "application/grpc");
+        if !job.is_too_long && web::text_request(&job.request) {
+            // A malformed base64 envelope is an incomplete unary message.
+            job.body = web::decode(&job.body).unwrap_or_default();
+        }
+        let mut head = web::head(&job.request, 200);
+        hpack::encode(&mut head, "content-type", content);
         match self.call(job, path, worker) {
             Ok(body) => {
+                let body = web::success(body, content);
                 let mut tail = Vec::new();
                 hpack::encode(&mut tail, "grpc-status", "0");
                 job.client.respond(job.stream, Response { head, body, tail });
             }
             Err(refusal) if refusal.status == 16 && refusal.message.starts_with("Bearer") => {
-                let mut head = http2::response_head(401);
+                let mut head = web::head(&job.request, 401);
                 hpack::encode(&mut head, "www-authenticate", &refusal.message);
                 job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
             }
@@ -237,11 +257,16 @@ impl Service {
         let refresh = name == "identity.IdentityApi/CreateToken";
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
         let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
-        let reset = name == "identity.IdentityApi/ResetPassword";
-        let anonymous = reset || issue || refresh || assertion || login;
+        let reset = matches!(name,"identity.IdentityApi/ResetPassword" | "identity.IdentityApi/ConfirmResetPassword");
+        let account = matches!(name,"identity.IdentityApi/CreateAccount" | "identity.IdentityApi/ConfirmAccount"
+            | "identity.IdentityApi/CreateAccountWithPassword" | "identity.IdentityApi/ConfirmAccountWithPassword");
+        let otp = matches!(name,"identity.IdentityApi/EnableOtpVerification" | "identity.IdentityApi/ConfirmOtpVerification"
+            | "identity.IdentityApi/DisableOtpVerification");
+        let auth = name == "identity.IdentityApi/Auth";
+        let anonymous = auth || account || reset || issue || refresh || assertion || login;
         let passkey = matches!(name, "identity.IdentityApi/BeginReauthentication" | "identity.IdentityApi/CompleteReauthentication" | "identity.IdentityApi/RemoveWebAuthnCredential"
             | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
-        if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/SetPassword" | "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
+        if !anonymous && !otp && !feed && !passkey && !matches!(name, "identity.IdentityApi/SetPassword" | "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         }
@@ -292,8 +317,17 @@ impl Service {
             self.sessions.tokens.issue(&arguments)
         } else {
             worker.connection().and_then(|pg| {
+                if auth || account || otp {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if auth { return crate::auth::run(pg,&self.sessions,&arguments,&job.request,&ip); }
+                    if account { return crate::accounts::run(pg,&self.sessions,name,&arguments,&job.request,&ip); }
+                    return crate::otp::run(pg,&self.sessions,name,user,&arguments,&job.request,&ip);
+                }
                 if reset {
                     let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if name == "identity.IdentityApi/ConfirmResetPassword" {
+                        return crate::reset::confirm(pg,&self.sessions,&arguments,&job.request,&ip);
+                    }
                     self.metrics.increment("password_reset_requests");
                     return crate::reset::begin(pg,&self.sessions,&arguments,&job.request,&ip);
                 }
@@ -314,7 +348,7 @@ impl Service {
                         self.metrics.increment("webauthn_login_attempts");
                         return crate::webauthn::complete(pg, &self.sessions, &ip, &arguments, &job.request);
                     }
-                    return crate::webauthn::begin(pg, &self.sessions.tokens, &ip);
+                    return crate::webauthn::begin(pg, &self.sessions.tokens, &limit_ip(&job.request,&ip));
                 }
                 if refresh {
                     self.metrics.increment("tokens_refresh_attempts");

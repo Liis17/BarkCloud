@@ -1,0 +1,59 @@
+//! RegistrationPolicy checks the live flag on every registration RPC.
+// Communication errors retain the last known value, missing keys use the startup value.
+use crate::config::{Config,variable};
+use crate::proto::{Arguments,Message};
+use crate::rpc::{self,Target};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Drop)]
+pub struct Registration {
+    target: Option<Target>,
+    key: String,
+    fallback: bool,
+    last: Mutex<bool>,
+}
+
+impl Registration {
+    #[unconfined]
+    pub fn new(config: &Config) -> Result<Registration,String> {
+        let fallback = !config.text("Features:RegistrationEnabled").trim().eq_ignore_ascii_case("false");
+        let target = if variable("IDENTITY_PRODUCTION").is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+            let address = variable("CONFIGURATION_SERVICE_URL").unwrap_or(config.text("ConfigurationServiceAddr"));
+            Some(Target::parse(&address)?)
+        } else if let Some(port) = variable("IDENTITY_TEST_CONFIGURATION_PORT") {
+            let port = port.parse::<u16>().map_err(|_| "Invalid test Configuration port".to_string())?;
+            Some(Target::parse(&format!("http://127.0.0.1:{port}"))?)
+        } else { None };
+        Ok(Registration {target,key:variable("CONFIGURATION_ACCESS_KEY").unwrap_or_default(),fallback,last:Mutex::new(fallback)})
+    }
+
+    #[unconfined]
+    fn read(&self, target: &Target) -> Option<bool> {
+        let mut request = Message::new();
+        request.int(1,1);
+        let metadata = [("x-config-access-key",self.key.as_str())];
+        let headers = if self.key.is_empty() { &[] } else { metadata.as_slice() };
+        let answer = rpc::call(target,"/barkcloud.configuration.ConfigurationApi/GetConfiguration",headers,request,Duration::from_secs(10)).ok()?;
+        let response = Arguments::read(&answer)?;
+        for raw in response.all(1) {
+            let item = Arguments::read(raw)?;
+            if item.text(1).eq_ignore_ascii_case("Features") && item.text(2).eq_ignore_ascii_case("RegistrationEnabled") {
+                let value = item.text(3).trim();
+                if value.eq_ignore_ascii_case("true") { return Some(true); }
+                if value.eq_ignore_ascii_case("false") { return Some(false); }
+                return None;
+            }
+        }
+        Some(self.fallback)
+    }
+
+    #[unconfined]
+    pub fn enabled(&self) -> bool {
+        let Some(target) = &self.target else { return self.fallback; };
+        let value = self.read(target);
+        let mut last = self.last.lock();
+        if let Some(enabled) = value { *last = enabled; }
+        *last
+    }
+}

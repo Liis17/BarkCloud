@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from ci_plan import project_inputs
+from ci_plan import IDENTITY_CRYPTO, matches, project_inputs
 
 SUITES = ('backend', 'files_integration', 'windows', 'android', 'apple', 'frontend', 'scripts')
 JOBS = ('backend', 'files_integration', 'clients', 'frontend', 'scripts')
@@ -75,9 +75,11 @@ def select(paths, projects=None):
             return dict.fromkeys(SUITES, True), None
         if path.startswith(('Backend/BarkCloud.Configuration.Rattle/', 'Backend/BarkCloud.Files.Rattle/',
                             'Backend/BarkCloud.Users.Rattle/', 'Backend/BarkCloud.Transcoder.Rattle/',
-                            'Backend/BarkCloud.Notification.Rattle/')):
+                            'Backend/BarkCloud.Notification.Rattle/', 'Backend/BarkCloud.Identity.Rattle/')):
             selected['scripts'] = True
             continue
+        if any(matches(path, pattern) for pattern in IDENTITY_CRYPTO):
+            selected['scripts'] = True
         users = {name for name, (_, _, inputs) in projects.items() if depends(path, inputs)}
         windows_users = {name for name in users if projects[name][1]}
         backend_users = users - windows_users

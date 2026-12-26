@@ -22,6 +22,15 @@ catch (Exception error)
     return 1;
 }
 
+var pipeConfig = Environment.GetEnvironmentVariable("IDENTITY_CRYPTO_PIPE") == "true";
+Dictionary<string,string>? settings = null;
+if (pipeConfig)
+{
+    Console.WriteLine("ready");
+    settings = JsonSerializer.Deserialize<Dictionary<string,string>>(Console.ReadLine() ?? "");
+    if (settings?.GetValueOrDefault("op") != "configure") return 1;
+}
+string? Setting(string key) => settings?.GetValueOrDefault(key) ?? Environment.GetEnvironmentVariable(key);
 var jwt = new JwtService(new JwtSettings
 {
     Issuer = Required("JwtSettings__Issuer"),
@@ -29,14 +38,14 @@ var jwt = new JwtService(new JwtSettings
     ExpiryMinutes = int.Parse(Required("JwtSettings__ExpiryMinutes")),
     PrivateKeyFile = privateKey
 });
-var webAuthnRpId = Environment.GetEnvironmentVariable("WebAuthn__RpId") ?? "localhost";
-var webAuthnServerName = Environment.GetEnvironmentVariable("WebAuthn__ServerName") ?? "BarkCloud";
+var webAuthnRpId = Setting("WebAuthn__RpId") ?? "localhost";
+var webAuthnServerName = Setting("WebAuthn__ServerName") ?? "BarkCloud";
 // Origins хранится одной строкой (через запятую). Если пусто — выводим из RP ID.
-var webAuthnOriginsRaw = Environment.GetEnvironmentVariable("WebAuthn__Origins");
+var webAuthnOriginsRaw = Setting("WebAuthn__Origins");
 var webAuthnOrigins = string.IsNullOrWhiteSpace(webAuthnOriginsRaw)
     ? [$"https://{webAuthnRpId}"]
     : webAuthnOriginsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-var androidCertificateFingerprint = Environment.GetEnvironmentVariable("BarkCloud__AndroidCertificateSha256Fingerprint");
+var androidCertificateFingerprint = Setting("BarkCloud__AndroidCertificateSha256Fingerprint");
 if (!string.IsNullOrWhiteSpace(androidCertificateFingerprint))
 {
     var fingerprintHex = androidCertificateFingerprint
@@ -62,7 +71,7 @@ IFido2 fido2 = new Fido2(new Fido2Configuration
 });
 
 var registry = ServiceCredentialRegistry.Parse(Environment.GetEnvironmentVariable("SERVICE_CREDENTIALS"));
-Console.WriteLine("ready");
+Console.WriteLine(pipeConfig ? "true" : "ready");
 while (Console.ReadLine() is { } line)
 {
     var operation = "decode";
@@ -70,7 +79,7 @@ while (Console.ReadLine() is { } line)
     {
         using var doc = JsonDocument.Parse(line);
         var op = doc.RootElement.GetProperty("op").GetString();
-        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "registration" or "attest" or "verifyAssertion" or "refresh" or "code")
+        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "enrollTotp" or "registration" or "attest" or "verifyAssertion" or "refresh" or "code")
             operation = op;
         Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
     }
@@ -83,7 +92,7 @@ while (Console.ReadLine() is { } line)
 }
 return 0;
 
-static string Required(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
+string Required(string name) => Setting(name) is { Length: > 0 } value
     ? value : throw new InvalidOperationException(name);
 
 object Execute(string operation, JsonElement request)
@@ -186,6 +195,13 @@ object Execute(string operation, JsonElement request)
             return new { hash = PasswordHasher.HashPassword(Text("password")) };
         case "verify":
             return new { valid = PasswordHasher.VerifyPassword(Text("password"), Text("hash")) };
+        case "enrollTotp":
+            var seed = OtpNet.Base32Encoding.ToString(OtpNet.KeyGeneration.GenerateRandomKey(20));
+            var otpUri = new OtpNet.OtpUri(OtpNet.OtpType.Totp, seed, Text("username"), "BarkCloud");
+            using (var generator = new QRCoder.QRCodeGenerator())
+            using (var data = generator.CreateQrCode(otpUri.ToString(), QRCoder.QRCodeGenerator.ECCLevel.Q))
+            using (var qr = new QRCoder.Base64QRCode(data))
+                return new { seed, image = qr.GetGraphic(20) };
         case "totp":
             var verified = TotpVerificationService.Verify(Id("user"), Text("secret"), Id("generation"), Text("code"));
             return new { step = verified?.TimeStep };

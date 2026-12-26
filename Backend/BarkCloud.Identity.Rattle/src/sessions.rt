@@ -9,14 +9,15 @@ use std::sync::Arc;
 use crate::metrics::Metrics;
 
 #[derive(Drop)]
-pub enum Notification { Reset(String,String), Login, Confirmation(String), PasswordChanged }
+pub enum Notification { OtpCode(i32,String,String), OtpChanged(String,String), Registration(String,String), Registered, FailedLogin, LoginCode(String), Reset(String,String), Login(String), Confirmation(String), PasswordChanged }
 
 #[derive(Drop)]
 pub struct Sessions {
     pub metrics: Arc<Metrics>,
     users: rpc::Target,
     pub tokens: crate::tokens::Tokens,
-    lifetime: i64,
+    pub lifetime: i64,
+    pub registration: crate::settings::Registration,
     pub email_enabled: bool,
 }
 
@@ -24,10 +25,26 @@ impl Sessions {
     pub fn new(config: &Config, metrics: Arc<Metrics>) -> Result<Sessions, String> {
         let minutes = config.text("JwtSettings:ExpiryMinutes").parse::<i32>().ok().filter(|v| *v > 0)
             .ok_or("JWT lifetime required".to_string())?;
-        let port = config.text("IDENTITY_TEST_USERS_PORT").parse::<u16>().map_err(|_| "Missing Users port".to_string())?;
-        let users = rpc::Target::parse(&format!("http://127.0.0.1:{port}"))?;
+        let users = if crate::config::variable("IDENTITY_PRODUCTION").as_deref()==Some("true") {
+            rpc::Target::parse(&config.text("UsersService:Host"))?
+        } else {
+            let port = config.text("IDENTITY_TEST_USERS_PORT").parse::<u16>().map_err(|_| "Missing Users port".to_string())?;
+            rpc::Target::parse(&format!("http://127.0.0.1:{port}"))?
+        };
+        let tokens = crate::tokens::Tokens::new();
+        if crate::config::variable("IDENTITY_CRYPTO_PIPE").as_deref()==Some("true") {
+            let mut values = Vec::new();
+            for key in ["JwtSettings__Issuer","JwtSettings__Audience","JwtSettings__ExpiryMinutes",
+                "WebAuthn__RpId","WebAuthn__ServerName","WebAuthn__Origins","BarkCloud__AndroidCertificateSha256Fingerprint"] {
+                if let Some(value) = config.get(&key.replace("__",":")) { values.push((key,crate::json::Json::Text(value))); }
+            }
+            if tokens.exchange("configure",values).map_err(|_| "Crypto setup failed".to_string())?.bool()!=Some(true) {
+                return Err("Invalid Crypto startup response".to_string());
+            }
+        }
         Ok(Sessions {
-            metrics, users, tokens: crate::tokens::Tokens::new(),
+            metrics, users, tokens,
+            registration: crate::settings::Registration::new(config)?,
             email_enabled: !config.text("Features:EmailEnabled").trim().eq_ignore_ascii_case("false"),
             lifetime: (i64::from(minutes) + 1) * clock::MINUTE,
         })
@@ -38,7 +55,12 @@ impl Sessions {
         let path = format!("/barkcloud.users.UsersServerApi/{method}");
         let token = self.tokens.users_token()?;
         let not_found = [Refusal { code: "A4DAB334-1067-4838-A782-C4257DC838F7", message: "Пользователь не найден" }];
-        let errors = if matches!(method,"GetById" | "GetUserContacts" | "FindByLogin") { not_found.as_slice() } else { &[] };
+        let registration = [not_found[0],
+            Refusal {code:"7599F3F1-C2EC-4D05-BF38-A1A60D40BA4E",message:"Пользователь с таким емейлом зарегристирован"},
+            Refusal {code:"DB157CD8-98A3-4A35-9857-33821813D422",message:"Пользователь с таким именем пользователя существует"},
+            Refusal {code:"A3F1B2C4-7D8E-4F5A-9B6C-1E2D3F4A5B6C",message:"Это имя пользователя зарезервировано и не может быть использовано"},
+            Refusal {code:"91D75288-8314-4658-AA0E-EC1D01779D58",message:"Пользователь с такими параметрами есть, но он не подтвержден"}];
+        let errors = if matches!(method,"AddDraftUser" | "OverrideDraftUser" | "ConfirmUser") { registration.as_slice() } else if matches!(method,"GetById" | "GetUserContacts" | "FindByLogin") { not_found.as_slice() } else { &[] };
         match rpc::call_with_errors(&self.users, &path, &[("x-auth-token", token.as_str())],
             request, Duration::from_secs(10), errors) {
             // An upstream status describes our service call, not the user's authorization.
@@ -129,7 +151,7 @@ pub fn header(request: &crate::hpack::Request, key: &str) -> String {
 }
 
 // Only for the notification payload. Rate limits always use the TCP peer.
-fn notification_ip(headers: &crate::hpack::Request, peer: &str) -> String {
+pub fn notification_ip(headers: &crate::hpack::Request, peer: &str) -> String {
     let ip = header(headers, "x-ip-address");
     if !ip.trim().is_empty() { return ip; }
     let forwarded = headers.get("x-forwarded-for").unwrap_or("");
@@ -141,24 +163,18 @@ fn notification_ip(headers: &crate::hpack::Request, peer: &str) -> String {
 impl Sessions {
     // Called in the authentication transaction under the owner lock. Register the device only after commit.
     #[unconfined]
-    pub fn issue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str) -> Result<Message, Failure> {
+    pub fn issue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str, location: String) -> Result<Message, Failure> {
         let mut device = header(headers, "x-device-id");
         if device.is_empty() { device = crate::id::show(crate::id::new()); }
         let name = header(headers, "x-device-name");
         let os = header(headers, "x-os-name");
         let app = format!("{} v.{}", header(headers, "x-app-name"), header(headers, "x-app-version"));
-        let refresh = self.tokens.exchange("refresh", Vec::new())?.get("value").optional_text()
-            .filter(|value| !value.is_empty()).ok_or(Failure::Other("Missing refresh token".to_string()))?;
-        let now = clock::now();
-        let expires = now + 9999 * 1440 * clock::MINUTE;
         pg.execute(r#"DELETE FROM "RefreshTokens" WHERE "UserId"=$1 AND "DeviceId"=$2"#,
             &[Parameter::Long(user), Parameter::Text(&device)])?;
-        let rows = pg.query(r#"INSERT INTO "RefreshTokens" ("UserId","DeviceId","Value","CreatedAt","ExpiresAt")
-            VALUES ($1,$2,$3,$4,$5) RETURNING "Id""#, &[Parameter::Long(user),Parameter::Text(&device),
-            Parameter::Text(&refresh),Parameter::Time(now),Parameter::Time(expires)])?;
-        let access = self.tokens.access(user, device.clone(), rows.scalar_long())?;
+        let result = self.create_pair(pg,user,&device)?;
+        let now = clock::now();
         if self.email_enabled {
-            self.enqueue(pg,user,headers,peer,Notification::Login,now)?;
+            self.enqueue(pg,user,headers,peer,Notification::Login(location.clone()),now)?;
         }
         pg.commit()?;
         let mut register = Message::new();
@@ -167,8 +183,21 @@ impl Sessions {
         register.text(3, if name.is_empty() { "Unknown" } else { name.as_str() });
         register.text(4,&app);
         register.text(5,&os);
-        register.text(6,"-");
+        register.text(6,&location);
         self.call("RegisterDevice", register);
+        Ok(result)
+    }
+
+    #[unconfined]
+    pub fn create_pair(&self, pg: &mut Connection, user: i64, device: &str) -> Result<Message,Failure> {
+        let refresh = self.tokens.exchange("refresh", Vec::new())?.get("value").optional_text()
+            .filter(|value| !value.is_empty()).ok_or(Failure::Other("Missing refresh token".to_string()))?;
+        let now = clock::now();
+        let expires = now + 9999 * 1440 * clock::MINUTE;
+        let rows = pg.query(r#"INSERT INTO "RefreshTokens" ("UserId","DeviceId","Value","CreatedAt","ExpiresAt")
+            VALUES ($1,$2,$3,$4,$5) RETURNING "Id""#, &[Parameter::Long(user),Parameter::Text(device),
+            Parameter::Text(&refresh),Parameter::Time(now),Parameter::Time(expires)])?;
+        let access = self.tokens.access(user, device.to_string(), rows.scalar_long())?;
         let mut token = Message::new();
         token.text(1,&refresh);
         token.time(2,expires);
@@ -191,6 +220,26 @@ impl Sessions {
             ("datetime".to_string(), Json::Text(format!("{day:02}.{month:02}.{year:04} {time}"))),
         ];
         let (kind,title) = match event {
+            Notification::OtpCode(kind,title,code) => {
+                fields.push(("confirmation_code".to_string(),Json::Text(code)));
+                return self.insert_notice(pg,user,kind,&title,&Json::Object(fields).show(),now);
+            }
+            Notification::OtpChanged(old,new) => {
+                fields.push(("old_method".to_string(),Json::Text(old)));
+                fields.push(("new_method".to_string(),Json::Text(new)));
+                (9,"Изменен метод двухфакторной аутентификации")
+            }
+            Notification::Registration(username,code) => {
+                fields.push(("username".to_string(),Json::Text(username)));
+                fields.push(("confirmation_code".to_string(),Json::Text(code)));
+                (1,"Код подтверждения")
+            }
+            Notification::Registered => (6,"Успешная регистрация"),
+            Notification::FailedLogin => (5,"Неуспешная попытка входа в аккаунт"),
+            Notification::LoginCode(code) => {
+                fields.push(("confirmation_code".to_string(),Json::Text(code)));
+                (3,"Код подтверждения для входа")
+            }
             Notification::Reset(username,code) => {
                 fields.push(("username".to_string(),Json::Text(username)));
                 fields.push(("confirmation_code".to_string(),Json::Text(code)));
@@ -200,16 +249,20 @@ impl Sessions {
                 fields.push(("confirmation_code".to_string(),Json::Text(code)));
                 (3,"Код повторной аутентификации")
             }
-            Notification::Login => {
-                fields.push(("location".to_string(),Json::Text("-".to_string())));
+            Notification::Login(location) => {
+                fields.push(("location".to_string(),Json::Text(location)));
                 (7,"Успешный вход в аккаунт")
             }
             Notification::PasswordChanged => (8,"Пароль успешно изменен"),
         };
-        let payload = Json::Object(fields).show();
+        self.insert_notice(pg,user,kind,title,&Json::Object(fields).show(),now)
+    }
+
+    #[unconfined]
+    fn insert_notice(&self,pg:&mut Connection,user:i64,kind:i32,title:&str,payload:&str,now:i64) -> Result<(),Failure> {
         pg.execute(r#"INSERT INTO "PendingNotifications" ("Id","UserId","Type","Title","PayloadJson","CreatedAt","NextAttemptAt","Attempts")
             VALUES ($1,$2,$5,$6,$3,$4,$4,0)"#,
-            &[Parameter::Id(crate::id::new()),Parameter::Long(user),Parameter::Text(&payload),Parameter::Time(now),
+            &[Parameter::Id(crate::id::new()),Parameter::Long(user),Parameter::Text(payload),Parameter::Time(now),
               Parameter::Int(kind),Parameter::Text(title)]).map_err(|error| {
                 self.metrics.increment("notification_outbox_enqueue_failed");
                 error

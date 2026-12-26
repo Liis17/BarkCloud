@@ -198,6 +198,8 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     CREATE TABLE "ReauthPermissions" ("Id" uuid PRIMARY KEY DEFAULT gen_random_uuid(), "UserId" bigint,
         "SessionId" bigint, "Action" integer, "CredentialId" bigint, "SecurityStateVersion" bigint,
         "CreatedAt" timestamptz, "PermissionTokenHash" bytea, "Status" integer, "ExpiresAt" timestamptz, "WebAuthnChallengeId" uuid);
+    CREATE TABLE "__EFMigrationsHistory" ("MigrationId" text PRIMARY KEY);
+    INSERT INTO "__EFMigrationsHistory" VALUES ('20261207063658_EnforceUniqueAuthUserPropertiesUserId');
     CREATE TABLE "AuthAttemptCounters" ("Key" text PRIMARY KEY, "Count" integer, "WindowEndsAt" timestamptz);
     CREATE TABLE "WebAuthnChallenges" ("Id" uuid PRIMARY KEY,"UserId" bigint,"Type" integer,"OptionsJson" text,"ExpiresAt" timestamptz,"SecurityStateVersion" bigint);
     ALTER TABLE "WebAuthnChallenges" ADD COLUMN "SessionId" bigint, ADD COLUMN "ReauthPermissionId" uuid;
@@ -233,6 +235,11 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             identity = payload(dict(context.invocation_metadata())["x-auth-token"])
             assert identity["x-service-id"] == "1" and identity["x-target-service"] == "2"
             assert set(identity["x-permissions"].split()) == {"users-server.read", "users-server.write"}
+            from accounts import handle_users
+
+            reply = res()
+            if handle_users(method, request, context, reply):
+                return reply
             if method == "FindByLogin":
                 if request.username == "missing":
                     context.set_trailing_metadata((("x-error-code", not_found),))
@@ -254,6 +261,8 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
                 reply.user.first_name = "Test"
                 reply.user.last_name = "User"
             elif method == "GetUserContacts":
+                reply.user.id = 1
+                reply.user.username = "fixture"
                 reply.contact.email = contact_email
             elif method == "RegisterDevice":
                 registrations.append(request)
@@ -287,6 +296,9 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
                         "GetUserDevices",
                         "DeleteUserDevice",
                         "GetById",
+                        "AddDraftUser",
+                        "OverrideDraftUser",
+                        "ConfirmUser",
                         "FindByLogin",
                         "GetUserContacts",
                         "RegisterDevice",
@@ -295,6 +307,10 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             )
         ]
     )
+    from accounts import registration_policy, check_registration_policy
+
+    policy, conf = registration_policy(contracts)
+    server.add_generic_rpc_handlers([conf])
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
     stack.callback(lambda: server.stop(0).wait())
@@ -370,9 +386,13 @@ wait "$signer"
 """,
             newline="\n",
         )
+    from outbox import broker, check_outbox
+
+    mailbox = broker() if os.environ.get("IDENTITY_TEST_OUTBOX") == "1" else None
     command = [
         *wsl,
         "env",
+        *([f"IDENTITY_TEST_AMQP_PORT={mailbox.getsockname()[1]}"] if mailbox else []),
         *(
             [
                 f"CRYPTO_BINARY={linux_helper}",
@@ -387,6 +407,8 @@ wait "$signer"
         "RunSettings__Port=58236",
         "JwtSettings__ExpiryMinutes=15",
         f"IDENTITY_TEST_USERS_PORT={port}",
+        f"IDENTITY_TEST_CONFIGURATION_PORT={port}",
+        "CONFIGURATION_ACCESS_KEY=test-configuration",
         "JwtSettings__Issuer=test-issuer",
         "JwtSettings__Audience=test-audience",
         "JwtSettings__PublicKeyFile=" + pub,
@@ -412,6 +434,9 @@ wait "$signer"
     ):
         try:
             grpc.channel_ready_future(channel).result(timeout=8)
+            from reflection import check_reflection
+
+            check_reflection(channel, proto)
             claims = {
                 "x-token-type": "Service",
                 "x-service-id": "2",
@@ -448,6 +473,19 @@ wait "$signer"
             assert limited["x-error-code"] == "8F2B6D41-5A93-4C7E-B0D8-1E4A7C9F3B26"
             assert 1 <= int(limited["x-retry-after-seconds"]) <= 900
             assert sql(db, 'SELECT count(*) FROM "WebAuthnChallenges"') == "2"
+            call(
+                begin,
+                None,
+                "FAILED_PRECONDITION",
+                extra=(("x-real-ip", "invalid"), ("x-forwarded-for", "192.0.2.3")),
+            )
+            for address in ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"):
+                call(begin, None, extra=(("x-real-ip", address),))
+            for address, total in (("192.0.2.1", 2), ("192.0.2.2", 1), ("2001:db8::", 2)):
+                assert sql(
+                    db,
+                    f"""SELECT "Count" FROM "AuthAttemptCounters" WHERE "Key"='webauthn-ip:ip:{address}'""",
+                ) == str(total)
             issue = "GetServiceToken"
             call(issue, None, "UNAUTHENTICATED", credential="wrong", target_service=4)
             call(issue, None, "INVALID_ARGUMENT", credential="fixture=key", target_service=4)
@@ -516,6 +554,9 @@ wait "$signer"
             complete = "CompleteWebAuthnRegistration"
             remove_key = "RemoveWebAuthnCredential"
             active = issued_user.value
+            from web import check_web
+
+            check_web(58236, active)
             start_check = "BeginReauthentication"
             sql(db, f"""UPDATE "UserPasswords" SET "PasswordHash"='{legacy}'""")
             sql(
@@ -885,6 +926,9 @@ wait "$signer"
                 db,
                 'UPDATE "AuthUserProperties" SET "OtpEnabled"=true,"EmailOtpEnabled"=false WHERE "UserId"=1',
             )
+            from otp import check_otp
+
+            check_otp(call, sql, db, active, password)
             change = "SetPassword"
             call(change, None, "UNAUTHENTICATED", password="fixture2")
 
@@ -960,10 +1004,10 @@ wait "$signer"
             ]
 
             def request_reset(status=None, **login):
-                started = time.monotonic()
+                started = time.perf_counter()
                 result = call(reset, None, status, extra=metadata, otp_type=2, **login)
                 if status is None:
-                    assert time.monotonic() - started >= 0.095
+                    assert time.perf_counter() - started >= 0.095
                 return result
 
             assert (
@@ -1012,6 +1056,13 @@ wait "$signer"
                 assert uuid.UUID(request_reset(username="missing").reset_id)
             limit = request_reset("FAILED_PRECONDITION", username="fixture")
             assert 0 < int(limit["x-retry-after-seconds"]) <= 3600
+            from accounts import check_accounts
+
+            check_accounts(call, sql, db, metadata)
+            check_registration_policy(call, metadata, policy)
+            from auth import check_auth
+
+            check_auth(call, sql, db, metadata, legacy, password, secret)
             token = signer.user(1)
             # A stalled Users call must not delay revocation checks by other services.
             with ThreadPoolExecutor(4) as pool:
@@ -1056,17 +1107,67 @@ wait "$signer"
             batch = {x.device_id: x for x in call(feed, service).sessions}
             assert batch["desk"].max_session_id == 51 and not batch["device"].HasField("max_session_id")
             assert batch["desk"].expires_at.seconds - batch["desk"].revoked_at.seconds == 960
+            if mailbox:
+                check_outbox(mailbox, sql, db)
             server.stop(0).wait()
             error = call(add, signer.user(1, "other"), "UNKNOWN", permission_token="unused")
             assert error["x-error-code"] == unexpected
             assert len(call("GetActiveSessions", signer.user(1, "other")).sessions) == 1
+            confirm_reset = "ConfirmResetPassword"
+            reset_code = sql(db, 'SELECT "OtpCode" FROM "ResetPasswords"')
+
+            def confirm(status=None, code=reset_code, **kw):
+                return call(confirm_reset, None, status, extra=metadata, reset_id=issued, otp_code=code, **kw)
+
+            assert confirm("FAILED_PRECONDITION")["x-error-code"] == "803B632C-4457-4B05-9435-9C3DD0F41E00"
+            sql(db, 'UPDATE "ResetPasswords" SET "OtpAttempts"=0')
+            assert (
+                confirm("FAILED_PRECONDITION", code="bad")["x-error-code"]
+                == "803B632C-4457-4B05-9435-9C3DD0F41E00"
+            )
+            assert confirm("FAILED_PRECONDITION")["x-otp-method"] == "authenticator"
+            sql(db, 'UPDATE "AuthUserProperties" SET "OtpEnabled"=false WHERE "UserId"=1')
+            assert confirm("FAILED_PRECONDITION")["x-error-code"] == "C806D28E-4F95-4EE7-86A8-8CAB6125730A"
+            sql(db, 'UPDATE "ResetPasswords" SET "OtpAttempts"=0')
+            sql(db, 'ALTER TABLE "RevokedSessions" DROP CONSTRAINT "RevokedSessions_DeviceId_check"')
+            sql(db, 'INSERT INTO "WebAuthnCredentials" ("UserId") VALUES (1)')
+            sql(
+                db,
+                'ALTER TABLE "PendingNotifications" ADD CONSTRAINT reject_change CHECK ("Type"<>8) NOT VALID',
+            )
+            confirm("UNKNOWN", new_password="reset1")
+            assert sql(db, 'SELECT "IsApproved" FROM "ResetPasswords"') == "f"
+            assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "UserId"=1') == "1"
+            sql(db, 'ALTER TABLE "PendingNotifications" DROP CONSTRAINT reject_change')
+            prior_device = sql(db, 'SELECT "DeviceId" FROM "RefreshTokens" WHERE "UserId"=1')
+            metadata.append(("x-device-id", base64.b64encode(prior_device.encode()).decode()))
+            pair = confirm(new_password="reset1", revoke_other_sessions=False, reset_passkeys=False)
+            assert len(pair.refresh_token.value) == 43
+            assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "UserId"=1') == "2"
+            assert sql(db, 'SELECT count(*) FROM "WebAuthnCredentials" WHERE "UserId"=1') == "1"
+            assert (
+                confirm("FAILED_PRECONDITION", new_password="reset2")["x-error-code"]
+                == "BE708516-BF40-44F9-A6D1-A7F30AB02BED"
+            )
+            sql(db, 'UPDATE "ResetPasswords" SET "IsApproved"=false,"OtpAttempts"=0')
+            assert (
+                confirm("FAILED_PRECONDITION", new_password="reset1")["x-error-code"]
+                == "730737E2-64C9-492B-BE0C-459191C13F76"
+            )
+            latest = confirm(new_password="reset2")
+            assert sql(db, 'SELECT count(*) FROM "WebAuthnCredentials" WHERE "UserId"=1') == "0"
+            assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "UserId"=1') == "1"
+            call(otp, pair.access_token.value, "UNAUTHENTICATED")
+            call(otp, latest.access_token.value)
             if linux_helper:
                 (Path(td) / "alive.stop").touch()
                 time.sleep(0.4)
             crypto.terminate()
             crypto.wait(timeout=5)
             call(issue, None, "UNAVAILABLE", credential="fixture=key", target_service=1)
-            assert call(feed, service).sessions
+            assert proc.wait(timeout=5) != 0
             print("Identity contract passed")
         finally:
+            if mailbox:
+                mailbox.close()
             alive.unlink()

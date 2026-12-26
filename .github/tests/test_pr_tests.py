@@ -20,8 +20,13 @@ class PrTestSelectionTests(unittest.TestCase):
         self.assertEqual({name for name, enabled in selected.items() if enabled}, set(expected))
 
     def test_rattle_builds_in_script_suite(self):
-        for service in ('Configuration', 'Files', 'Users', 'Transcoder', 'Notification'):
+        for service in ('Configuration', 'Files', 'Users', 'Transcoder', 'Notification', 'Identity'):
             self.assert_suites([f'Backend/BarkCloud.{service}.Rattle/src/main.rt'], ['scripts'])
+
+    def test_identity_crypto_builds_with_linked_dependencies(self):
+        self.assert_suites(['Backend/BarkCloud.Identity.Rattle/Crypto/Program.cs'], ['scripts'])
+        self.assert_suites(['Backend/BarkCloud.Identity/Services/PasswordHasher.cs'], ['scripts', 'backend'])
+        self.assertTrue(select_suites(['Shared/BarkCloud.Proto/identity_api.proto'])['scripts'])
 
     def test_platform_sources_select_their_own_suite(self):
         for path, suites in [

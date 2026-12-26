@@ -50,11 +50,11 @@ impl Tokens {
         let mut bytes = line.as_bytes();
         while !bytes.is_empty() {
             let count = io::write(1, bytes).unwrap_or(0);
-            if count == 0 { return Err(unavailable()); }
+            if count == 0 { std::process::exit(1); }
             bytes = bytes.get(count..).unwrap_or(&[]);
         }
         let mut response = String::new();
-        if io::stdin().read_line(&mut response).unwrap_or(0) == 0 { return Err(unavailable()); }
+        if io::stdin().read_line(&mut response).unwrap_or(0) == 0 { std::process::exit(1); }
         guard.unlock();
         Json::parse(response.trim()).filter(|j| !j.is_null()).ok_or_else(unavailable)
     }

@@ -16,9 +16,9 @@ cd "$(dirname "$0")"
 # Stage the shared native drivers without writing into either source tree.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp src/*.rt ../BarkCloud.Users.Rattle/src/config.rt "$stage/"
+cp src/*.rt src/descriptors.txt ../BarkCloud.Users.Rattle/src/config.rt "$stage/"
 shared=../BarkCloud.Files.Rattle/src
-cp "$shared"/{bytes,clock,crypto,failure,frames,hpack,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
+cp "$shared"/{amqp,bytes,clock,crypto,failure,frames,hpack,http,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
 for module in pg log metrics; do
   sed -e 's/BarkCloud[.]Files/BarkCloud.Identity/g' -e 's/io::stdout()/io::stderr()/g' "$shared/$module.rt" > "$stage/$module.rt"
 done

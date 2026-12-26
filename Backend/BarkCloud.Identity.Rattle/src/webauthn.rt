@@ -53,7 +53,7 @@ pub fn begin(pg: &mut Connection, tokens: &Tokens, source: &str) -> Result<Messa
 pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, source: &str,
     args: &crate::proto::Arguments, headers: &crate::hpack::Request) -> Result<Message, Failure> {
     use crate::passkeys::EXPIRED;
-    reserve(pg, &format!("webauthn-ip:ip:{source}"),60)?;
+    reserve(pg, &format!("webauthn-ip:ip:{}",crate::service::limit_ip(headers,source)),60)?;
     let challenge = id::parse(args.text(1)).ok_or(Failure::Refused(EXPIRED))?;
     let rows = pg.query(r#"SELECT "OptionsJson","ExpiresAt" FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "Type"=1"#,
         &[Parameter::Id(challenge)])?;
@@ -67,6 +67,7 @@ pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, sourc
     }
     let verified = verify(pg,sessions,options,args.text(2),None,challenge)?;
     let user = verified.user;
+    let location = crate::location::lookup(&crate::sessions::notification_ip(headers,source),&sessions.metrics);
     crate::passkeys::lock(pg,user)?;
     let now = clock::now();
     if pg.execute(r#"DELETE FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "Type"=1 AND "ExpiresAt"=$2 AND "ExpiresAt">$3"#,
@@ -74,7 +75,7 @@ pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, sourc
         return Err(Failure::Refused(EXPIRED));
     }
     advance(pg,verified,now)?;
-    let response = sessions.issue(pg,user,headers,source)?;
+    let response = sessions.issue(pg,user,headers,source,location)?;
     crate::log::info("Identity", &format!("Passkey login for user {user}"));
     Ok(response)
 }

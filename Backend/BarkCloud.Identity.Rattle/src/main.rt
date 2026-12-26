@@ -1,17 +1,28 @@
 #![targets("x86_64-linux")]
 
-//! Identity local contract host.
+//! Identity gRPC host.
 mod revocations;
 mod profile;
 mod passkeys;
 mod reauth;
 mod password;
 mod reset;
+mod auth;
+mod accounts;
+mod settings;
+mod otp;
 mod email;
 mod sessions;
 mod tokens;
 mod webauthn;
 
+mod http;
+mod location;
+mod amqp;
+mod consumers;
+mod outbox;
+mod reflection;
+mod web;
 mod app;
 mod config;
 mod id;
@@ -99,10 +110,18 @@ fn connection_parts(text: &str) -> Vec<(String, String)> {
 
 #[unconfined]
 fn run() -> Result<(), String> {
-    let config = config::load(1, true)?;
+    let production = variable("IDENTITY_PRODUCTION").as_deref()==Some("true");
+    let config = config::load(1, !production)?;
     let database = database_settings(&config.text("IdentityDb"));
-    if database.host != "127.0.0.1" || !database.database.starts_with("identity_test_") {
+    if !production && (database.host != "127.0.0.1" || !database.database.starts_with("identity_test_")) {
         return Err("Expected a local identity_test_ database".to_string());
+    }
+    {
+        let mut pg = pg::Connection::open(&database).map_err(|error| error.message())?;
+        if pg.query(r#"SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId"='20261207063658_EnforceUniqueAuthUserPropertiesUserId'"#,&[])
+            .map_err(|error| error.message())?.is_empty() {
+            return Err("Identity database requires migration 20261207063658_EnforceUniqueAuthUserPropertiesUserId".to_string());
+        }
     }
     let key = config.text("JwtSettings:PublicKeyFile");
     let issuer = config.text("JwtSettings:Issuer");
@@ -111,14 +130,15 @@ fn run() -> Result<(), String> {
         return Err("JWT public key, issuer and audience required".to_string());
     }
     let verifier = jwt::Verifier::new(&key, &issuer, &audience)?;
-    let port = variable("RunSettings__Port").and_then(|p| p.parse::<u16>().ok()).ok_or("Missing port".to_string())?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Listen failed: {e}"))?;
+    let port = config.text("RunSettings:Port").parse::<u16>().map_err(|_| "Invalid port".to_string())?;
+    let listener = TcpListener::bind((if production { "0.0.0.0" } else { "127.0.0.1" }, port)).map_err(|e| format!("Listen failed: {e}"))?;
     let metrics = Arc::new(Metrics::new());
     let sessions = sessions::Sessions::new(&config, metrics.clone())?;
     let service = Arc::new(Service::new(sessions, verifier, metrics, database));
     metrics::start_reports(service.metrics.clone());
+    consumers::start(&service,&config);
     service::start_workers(&service);
-    http2::listen(&listener, &service, None);
+    http2::listen(&listener, &service, Some(reflection::route));
     Ok(())
 }
 

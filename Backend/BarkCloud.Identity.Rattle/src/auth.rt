@@ -1,0 +1,201 @@
+use crate::{clock,crypto,passkeys,password,webauthn};
+use crate::failure::{Failure,Refusal};
+use crate::hpack::Request;
+use crate::json::Json;
+use crate::pg::{Connection,Parameter};
+use crate::proto::{Arguments,Message};
+use crate::sessions::{header,Notification,Sessions};
+
+const INVALID: Refusal = Refusal {code:"21BFB9B5-C377-45D1-9B15-6B7F3432B397",message:"Неверный логин или пароль"};
+const LOCKED: Refusal = Refusal {code:"3C8E5A17-6D42-4B90-A1F3-7E2B9D0C4A58",message:"Слишком много неверных попыток ввода пароля. Повторите позже"};
+
+#[unconfined]
+fn reserve(pg: &mut Connection, key: &str, limit: i32) -> Result<bool,Failure> {
+    match webauthn::reserve(pg,key,limit) {
+        Ok(()) => Ok(true),
+        Err(Failure::Detailed(_,_,_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[unconfined]
+fn missing(sessions: &Sessions) -> Failure {
+    sessions.metrics.increment("auth_login_failed");
+    sessions.metrics.increment("auth_login_failed_user_not_found");
+    Failure::Refused(INVALID)
+}
+
+#[unconfined]
+fn issue_code(pg: &mut Connection, sessions: &Sessions, user: i64, headers: &Request, peer: &str) -> Result<Message,Failure> {
+    let mut request = Message::new();
+    request.long(1,user);
+    sessions.request("GetUserContacts",request)?;
+    let code = sessions.tokens.exchange("code",Vec::new())?.get("value").optional_text()
+        .filter(|value| value.len()==6).ok_or(Failure::Other("Invalid code reply".to_string()))?;
+    passkeys::lock(pg,user)?;
+    let now = clock::now();
+    let updated = pg.execute(r#"UPDATE "AuthUserProperties" SET "LastEmailAuthCode"=$2,"EmailAuthCodePurpose"=1,
+        "EmailAuthCodeRequestId"=NULL,"EmailAuthCodeIssuedAt"=$3,"EmailAuthCodeExpiresAt"=$4,"EmailAuthCodeAttempts"=0
+        WHERE "UserId"=$1 AND NOT "OtpEnabled" AND "EmailOtpEnabled" AND ("EmailAuthCodePurpose" IS DISTINCT FROM 1
+        OR "EmailAuthCodeRequestId" IS NOT NULL OR "EmailAuthCodeIssuedAt" IS NULL OR "EmailAuthCodeIssuedAt"<=$5)"#,
+        &[Parameter::Long(user),Parameter::Text(&code),Parameter::Time(now),Parameter::Time(now+5*clock::MINUTE),
+          Parameter::Time(now-clock::MINUTE)])?;
+    let issued = if updated==1 {
+        if sessions.email_enabled { sessions.enqueue(pg,user,headers,peer,Notification::LoginCode(code),now)?; }
+        now
+    } else {
+        let rows = pg.query(r#"SELECT "EmailAuthCodeIssuedAt" FROM "AuthUserProperties"
+            WHERE "UserId"=$1 AND "EmailAuthCodePurpose"=1 AND "EmailAuthCodeRequestId" IS NULL
+            AND NOT "OtpEnabled" AND "EmailOtpEnabled""#,&[Parameter::Long(user)])?;
+        rows.first().ok_or(Failure::Refused(INVALID))?.long()
+    };
+    pg.commit()?;
+    if updated==1 {
+        if sessions.email_enabled { sessions.metrics.increment("notification_outbox_enqueued"); }
+        sessions.metrics.increment("otp_email_codes_sent");
+    }
+    sessions.metrics.increment("auth_otp_required");
+    let seconds = ((issued+clock::MINUTE-clock::now()+999999)/1000000).max(1);
+    let status = if updated==1 { "sent" } else { "existing" };
+    Err(Failure::Detailed("C1576884-12D8-4722-A7EE-9F9789AD1265","Необходимо 2FA ввести код".to_string(),
+        vec![("x-otp-method","email".to_string()),("x-otp-retry-after-seconds",seconds.to_string()),
+        ("x-otp-mail-status",status.to_string())]))
+}
+
+// Charge attempts before the session transaction. Only a successful transaction consumes the code.
+#[unconfined]
+fn verify_email(pg: &mut Connection, user: i64, candidate: &str) -> Result<(i64,i64),Failure> {
+    let rows = pg.query(r#"UPDATE "AuthUserProperties" SET "EmailAuthCodeAttempts"="EmailAuthCodeAttempts"+1
+        WHERE "UserId"=$1 AND "EmailAuthCodeRequestId" IS NULL AND "EmailAuthCodePurpose"=1
+        AND "LastEmailAuthCode" IS NOT NULL AND "EmailAuthCodeIssuedAt" IS NOT NULL
+        AND "EmailAuthCodeExpiresAt">$2 AND "EmailAuthCodeAttempts"<5
+        RETURNING "LastEmailAuthCode","EmailAuthCodeIssuedAt","EmailAuthCodeExpiresAt""#,
+        &[Parameter::Long(user),Parameter::Time(clock::now())])?;
+    let mut row = rows.first().ok_or(Failure::Refused(password::OTP))?;
+    if !crypto::are_equal(row.text().as_bytes(),candidate.as_bytes()) { return Err(Failure::Refused(password::OTP)); }
+    Ok((row.long(),row.long()))
+}
+
+#[unconfined]
+fn factors(pg: &mut Connection, user: i64) -> Result<(bool,bool),Failure> {
+    let rows = pg.query(r#"SELECT "OtpEnabled","EmailOtpEnabled" FROM "AuthUserProperties" WHERE "UserId"=$1"#,
+        &[Parameter::Long(user)])?;
+    if let Some(mut row) = rows.first() { return Ok((row.bool(),row.bool())); }
+    Ok((false,false))
+}
+
+#[unconfined]
+pub fn run(pg: &mut Connection, sessions: &Sessions, args: &Arguments, headers: &Request, peer: &str) -> Result<Message,Failure> {
+    sessions.metrics.increment("auth_login_attempts");
+    let username = args.text(1).trim();
+    let email = args.text(2).trim();
+    if username.is_empty() && email.is_empty() {
+        return Err(Failure::Refused(Refusal {code:"55872FA3-4F77-4C5A-B471-C25699BA20C0",message:"Не передан ни логин ни email"}));
+    }
+    if args.text(3).is_empty() { return Err(Failure::Refused(INVALID)); }
+    if header(headers,"x-device-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"4E98408C-C969-4737-936B-A2AABB05B88D",message:"Этот запрос требует передачу x-device-name"}));
+    }
+    if header(headers,"x-os-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"575EBB8D-5687-40F5-BFBB-93CD46D7564B",message:"Этот запрос требует передачу x-os-name"}));
+    }
+    if header(headers,"x-app-name").is_empty() || header(headers,"x-app-version").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"FFE79950-5668-4786-A834-6B490650FE62",message:"Этот запрос требует передачи x-app-name и x-app-version"}));
+    }
+    webauthn::reserve(pg,&format!("auth-ip:ip:{}",crate::service::limit_ip(headers,peer)),60)?;
+    let mut lookup = Message::new();
+    if username.is_empty() { lookup.text(2,email); } else { lookup.text(1,username); }
+    let result = match sessions.request("FindByLogin",lookup) {
+        Ok(result) => result,
+        Err(Failure::Refused(reason)) if reason.code=="A4DAB334-1067-4838-A782-C4257DC838F7" => return Err(missing(sessions)),
+        Err(error) => return Err(error),
+    };
+    let info = Arguments::read(&result).and_then(|a| a.nested(1)).ok_or_else(|| missing(sessions))?;
+    let user = info.long(1);
+    let account = format!("login:{user}");
+    if !reserve(pg,&account,10)? {
+        sessions.metrics.increment("auth_login_failed");
+        sessions.metrics.increment("auth_login_failed_locked");
+        return Err(Failure::Refused(LOCKED));
+    }
+    let owner = [Parameter::Long(user)];
+    let passwords = pg.query(r#"SELECT "SecurityStateVersion","PasswordHash" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&owner)?;
+    let (version,hash) = if let Some(mut row) = passwords.first() { (row.long(),row.text()) } else { (0,String::new()) };
+    if hash.is_empty() || sessions.tokens.exchange("verify",vec![
+        ("password",Json::Text(args.text(3).to_string())),("hash",Json::Text(hash))])?.get("valid").bool()!=Some(true) {
+        sessions.metrics.increment("auth_login_failed");
+        sessions.metrics.increment("auth_login_failed_invalid_password");
+        if reserve(pg,&format!("failed-login-mail:{user}"),1)? && sessions.email_enabled {
+            match sessions.enqueue(pg,user,headers,peer,Notification::FailedLogin,clock::now()) {
+                Ok(()) => sessions.metrics.increment("notification_outbox_enqueued"),
+                Err(_) => crate::log::warning("Identity","Could not queue failed login notification"),
+            }
+        }
+        return Err(Failure::Refused(INVALID));
+    }
+    let code = args.text(4);
+    let (totp,mail) = factors(pg,user)?;
+    if code.is_empty() {
+        if totp {
+            sessions.metrics.increment("auth_otp_required");
+            return Err(password::needed("authenticator"));
+        }
+        if mail { return issue_code(pg,sessions,user,headers,peer); }
+    }
+    let proof = if totp {
+        match password::factor(pg,sessions,user,code) {
+            Ok(value) => {
+                if !matches!(&value,password::Factor::Totp {..}) { return Err(Failure::Refused(INVALID)); }
+                Some(value)
+            }
+            Err(Failure::Refused(reason)) if reason.code==password::OTP.code => {
+                sessions.metrics.increment("auth_login_failed");
+                sessions.metrics.increment("otp_authenticator_failed");
+                return Err(Failure::Refused(reason));
+            }
+            Err(error) => return Err(error),
+        }
+    } else { None };
+    let validated = if !totp && mail {
+        match verify_email(pg,user,code) {
+            Ok(value) => Some(value),
+            Err(Failure::Refused(reason)) => {
+                sessions.metrics.increment("auth_login_failed");
+                sessions.metrics.increment("otp_email_failed");
+                return Err(Failure::Refused(reason));
+            }
+            Err(error) => return Err(error),
+        }
+    } else { None };
+    let location = crate::location::lookup(&crate::sessions::notification_ip(headers,peer),&sessions.metrics);
+    passkeys::lock(pg,user)?;
+    let current = pg.query(r#"SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&owner)?;
+    if current.first().ok_or(Failure::Refused(INVALID))?.long()!=version || factors(pg,user)?!=(totp,mail) {
+        return Err(Failure::Refused(INVALID));
+    }
+    if let Some(value) = proof {
+        match password::consume(pg,user,value) {
+            Ok(()) => (),
+            Err(Failure::Refused(_)) => return Err(Failure::Refused(password::OTP)),
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some((issued,expires)) = validated {
+        if pg.execute(r#"UPDATE "AuthUserProperties" SET "EmailAuthCodeAttempts"=0,"LastEmailAuthCode"=NULL,
+            "EmailAuthCodeRequestId"=NULL,"EmailAuthCodePurpose"=NULL,"EmailAuthCodeIssuedAt"=NULL,"EmailAuthCodeExpiresAt"=NULL
+            WHERE "UserId"=$1 AND "EmailAuthCodeRequestId" IS NULL AND "EmailAuthCodePurpose"=1 AND "LastEmailAuthCode"=$2
+            AND "EmailAuthCodeIssuedAt"=$3 AND "EmailAuthCodeExpiresAt"=$4 AND "EmailAuthCodeExpiresAt">$5 AND "EmailAuthCodeAttempts"<=5"#,
+            &[Parameter::Long(user),Parameter::Text(code),Parameter::Time(issued),Parameter::Time(expires),Parameter::Time(clock::now())])? != 1 {
+            return Err(Failure::Refused(password::OTP));
+        }
+    }
+    pg.execute(r#"DELETE FROM "AuthAttemptCounters" WHERE "Key"=$1"#,&[Parameter::Text(&account)])?;
+    let response = sessions.issue(pg,user,headers,peer,location)?;
+    if totp { sessions.metrics.increment("otp_authenticator_verified"); }
+    else if mail { sessions.metrics.increment("otp_email_verified"); }
+    sessions.metrics.increment("auth_login_success");
+    sessions.metrics.increment("tokens_refreshed");
+    sessions.metrics.increment("sessions_created");
+    if sessions.email_enabled { sessions.metrics.increment("notification_outbox_enqueued"); }
+    Ok(response)
+}
