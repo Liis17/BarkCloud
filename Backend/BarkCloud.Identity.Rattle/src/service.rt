@@ -240,7 +240,7 @@ impl Service {
         let anonymous = issue || refresh || assertion || login;
         let passkey = matches!(name, "identity.IdentityApi/BeginReauthentication" | "identity.IdentityApi/CompleteReauthentication" | "identity.IdentityApi/RemoveWebAuthnCredential"
             | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
-        if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
+        if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/SetPassword" | "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         }
@@ -291,6 +291,10 @@ impl Service {
             self.sessions.tokens.issue(&arguments)
         } else {
             worker.connection().and_then(|pg| {
+                if name == "identity.IdentityApi/SetPassword" {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    return crate::password::set(pg,&self.sessions,user,sid,&arguments,&job.request,&ip);
+                }
                 if name == "identity.IdentityApi/BeginReauthentication" {
                     let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
                     return crate::reauth::begin(pg,&self.sessions,user,sid.ok_or(Failure::Refused(crate::passkeys::REQUIRED))?,&arguments,&job.request,&ip);

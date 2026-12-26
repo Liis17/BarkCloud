@@ -71,7 +71,7 @@ pub fn begin(pg: &mut Connection, sessions: &Sessions, req: Request, existing: O
             &[Parameter::Long(user),Parameter::Id(permission)])?.scalar_long()
     };
     let queued = updated==1 && sessions.email_enabled;
-    if queued { sessions.enqueue(pg,user,headers,peer,Some(code),now)?; }
+    if queued { sessions.enqueue(pg,user,headers,peer,crate::sessions::Notification::Confirmation(code),now)?; }
     pg.commit()?;
     if queued { sessions.metrics.increment("notification_outbox_enqueued"); }
     let mut response = Message::new();

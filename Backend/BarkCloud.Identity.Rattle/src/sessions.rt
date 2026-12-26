@@ -9,6 +9,9 @@ use std::sync::Arc;
 use crate::metrics::Metrics;
 
 #[derive(Drop)]
+pub enum Notification { Login, Confirmation(String), PasswordChanged }
+
+#[derive(Drop)]
 pub struct Sessions {
     pub metrics: Arc<Metrics>,
     users: rpc::Target,
@@ -155,7 +158,7 @@ impl Sessions {
             Parameter::Text(&refresh),Parameter::Time(now),Parameter::Time(expires)])?;
         let access = self.tokens.access(user, device.clone(), rows.scalar_long())?;
         if self.email_enabled {
-            self.enqueue(pg,user,headers,peer,None,now)?;
+            self.enqueue(pg,user,headers,peer,Notification::Login,now)?;
         }
         pg.commit()?;
         let mut register = Message::new();
@@ -176,22 +179,29 @@ impl Sessions {
     }
 
     #[unconfined]
-    pub fn enqueue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str, code: Option<String>, now: i64) -> Result<(),Failure> {
+    pub fn enqueue(&self, pg: &mut Connection, user: i64, headers: &crate::hpack::Request, peer: &str, event: Notification, now: i64) -> Result<(),Failure> {
         use crate::json::Json;
-        let (kind,title,field,value) = match code {
-            Some(value) => (3,"Код повторной аутентификации","confirmation_code",value),
-            None => (7,"Успешный вход в аккаунт","location","-".to_string()),
-        };
         let (year, month, day) = clock::date_of(now);
         let (_, time) = clock::date_and_time(clock::to_unix(now).0);
-        let payload = Json::Object(vec![
+        let mut fields = vec![
             ("ip".to_string(), Json::Text(notification_ip(headers, peer))),
             ("devicename".to_string(), Json::Text(header(headers,"x-device-name"))),
             ("os".to_string(), Json::Text(header(headers,"x-os-name"))),
             ("appname".to_string(), Json::Text(format!("{} v.{}",header(headers,"x-app-name"),header(headers,"x-app-version")))),
             ("datetime".to_string(), Json::Text(format!("{day:02}.{month:02}.{year:04} {time}"))),
-            (field.to_string(), Json::Text(value)),
-        ]).show();
+        ];
+        let (kind,title) = match event {
+            Notification::Confirmation(code) => {
+                fields.push(("confirmation_code".to_string(),Json::Text(code)));
+                (3,"Код повторной аутентификации")
+            }
+            Notification::Login => {
+                fields.push(("location".to_string(),Json::Text("-".to_string())));
+                (7,"Успешный вход в аккаунт")
+            }
+            Notification::PasswordChanged => (8,"Пароль успешно изменен"),
+        };
+        let payload = Json::Object(fields).show();
         pg.execute(r#"INSERT INTO "PendingNotifications" ("Id","UserId","Type","Title","PayloadJson","CreatedAt","NextAttemptAt","Attempts")
             VALUES ($1,$2,$5,$6,$3,$4,$4,0)"#,
             &[Parameter::Id(crate::id::new()),Parameter::Long(user),Parameter::Text(&payload),Parameter::Time(now),
