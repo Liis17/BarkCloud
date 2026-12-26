@@ -11,6 +11,7 @@
   <ItemGroup>
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <EmbeddedResource Include="../../Backend/migrate-secrets.sh" LogicalName="BarkCloud.Builder.migrate-secrets.sh" />
+    <EmbeddedResource Include="../../Backend/update" LogicalName="BarkCloud.Builder.update" />
     <EmbeddedResource Include="../../Backend/provision-isolation.sh" LogicalName="BarkCloud.Builder.provision-isolation.sh" />
     <EmbeddedResource Include="../../Backend/provision-postgres.sql" LogicalName="BarkCloud.Builder.provision-postgres.sql" />
     <EmbeddedResource Include="../../Backend/provision-postgres-ownership.sql" LogicalName="BarkCloud.Builder.provision-postgres-ownership.sql" />

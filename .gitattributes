@@ -1,4 +1,5 @@
 Backend/migrate-secrets.sh text eol=lf
+Backend/update text eol=lf
 Backend/provision-isolation.sh text eol=lf
 Backend/provision-rabbitmq.sh text eol=lf
 Backend/postgres-isolation-smoke.sh text eol=lf

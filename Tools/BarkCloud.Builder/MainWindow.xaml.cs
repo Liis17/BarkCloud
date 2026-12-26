@@ -175,7 +175,7 @@ namespace BarkCloud.Builder
                     }
                 }
 
-                SetStatus($"Готово: docker-compose.yml, .env, migrate-secrets.sh{extra} записаны в {dir}", error: false);
+                SetStatus($"Готово: docker-compose.yml, .env, update, migrate-secrets.sh{extra} записаны в {dir}", error: false);
             }
             catch (Exception ex)
             {
