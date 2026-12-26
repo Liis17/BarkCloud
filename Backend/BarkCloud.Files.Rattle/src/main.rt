@@ -209,7 +209,7 @@ fn run() -> Result<(), String> {
     bus::start(&app);
     service::start_workers(&app);
     log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
-    http2::listen(&listener, &app);
+    http2::listen(&listener, &app, None);
     Ok(())
 }
 

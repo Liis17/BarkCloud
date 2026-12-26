@@ -346,6 +346,24 @@ impl<'a> Arguments<'a> {
     }
 
     /// A repeated number, packed or not.
+    pub fn longs(&self, field: u64) -> Vec<i64> {
+        let mut found = Vec::new();
+        for (number, value) in &self.fields {
+            if *number != field {
+                continue;
+            }
+            if let Some(bytes) = value.bytes() {
+                let mut reader = Reader::new(bytes);
+                while let Some(number) = read_number(&mut reader) {
+                    found.push(Value::Number(number).long().unwrap_or(0));
+                }
+            } else if let Some(number) = value.long() {
+                found.push(number);
+            }
+        }
+        found
+    }
+
     pub fn ints(&self, field: u64) -> Vec<i32> {
         let mut found = Vec::new();
         for (number, value) in &self.fields {

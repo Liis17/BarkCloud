@@ -13,14 +13,15 @@ output=$(realpath -m "$2")
 shift 2
 cd "$(dirname "$0")"
 
-# Reuse the existing native transport and PostgreSQL driver without changing Configuration.
+# Stage the shared native drivers without writing into either source tree.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp src/*.rt "$stage/"
-for module in bytes clock failure http2 log metrics pg proto text; do
-  sed 's/BarkCloud[.]Configuration/BarkCloud.Users/g' "../BarkCloud.Configuration.Rattle/src/$module.rt" > "$stage/$module.rt"
+cp src/*.rt src/schema.sql src/descriptors.txt "$stage/"
+shared=../BarkCloud.Files.Rattle/src
+cp "$shared"/{amqp,bytes,clock,crypto,failure,hpack,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
+for module in pg log metrics; do
+  sed 's/BarkCloud[.]Files/BarkCloud.Users/g' "$shared/$module.rt" > "$stage/$module.rt"
 done
-cp ../BarkCloud.Files.Rattle/src/{crypto,hpack,json,jwt}.rt "$stage/"
 library=$rattle/library
 "${COMPILER:-$rattle/build/rattle}" build --unproved --crate-name users --output "$output" \
   --library-crates core,os,access,heap,global,alloc,std "$@" \

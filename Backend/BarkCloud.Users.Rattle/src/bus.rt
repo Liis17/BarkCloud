@@ -1,0 +1,327 @@
+//! MassTransit outbox. Only remove messages after RabbitMQ confirms the entire batch.
+use crate::amqp::{Delivery, Input, Link, Outgoing, Settings, Value};
+use crate::app::App;
+use crate::clock;
+use crate::config::{Config, variable};
+use crate::failure::Failure;
+use crate::id::{self, Id};
+use crate::json::Json;
+use crate::log;
+use crate::pg::{Connection, Parameter};
+use crate::text;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const SOURCE: &str = "Bus";
+const CONTENT_TYPE: &str = "application/vnd.masstransit+json";
+const URN: &str = "urn:message:";
+const BATCH: usize = 32;
+const STACK_SIZE: usize = 1_048_576;
+
+/// Tells a thread that there may be something to do.
+#[derive(Drop)]
+struct Signal {
+    is_set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn new() -> Signal {
+        Signal { is_set: Mutex::new(false), changed: Condvar::new() }
+    }
+
+    #[unconfined]
+    fn set(&self) {
+        *self.is_set.lock() = true;
+        self.changed.notify_all();
+    }
+
+    #[unconfined]
+    fn wait(&self) {
+        loop {
+            let mut is_set = self.is_set.lock();
+            if *is_set {
+                *is_set = false;
+                return;
+            }
+            let listener = self.changed.listen();
+            is_set.unlock();
+            listener.wait();
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Bus {
+    settings: Settings,
+    /// `rabbitmq://host/vhost`.
+    address: String,
+    /// The address that we give as ours.
+    source: String,
+    link: Mutex<Option<Arc<Link>>>,
+    outbox: Signal,
+}
+
+impl Bus {
+    pub fn new(config: &Config) -> Bus {
+        let settings = Settings {
+            host: config.text("RabbitMQ:Host"),
+            port: 5672,
+            virtual_host: config.text("RabbitMQ:VirtualHost"),
+            username: config.text("RabbitMQ:Username"),
+            password: config.text("RabbitMQ:Password"),
+        };
+        let host = text::trim_slashes(&settings.virtual_host);
+        let address =
+            if host.is_empty() { format!("rabbitmq://{}", settings.host) } else { format!("rabbitmq://{}/{host}", settings.host) };
+        let source = format!("{address}/bark-users-bus-{}?temporary=true", id::show_plain(id::new()));
+        Bus {
+            settings,
+            address,
+            source,
+            link: Mutex::new(None),
+            outbox: Signal::new(),
+        }
+    }
+
+    /// Has the outbox delivered soon.
+    #[unconfined]
+    pub fn deliver(&self) {
+        self.outbox.set();
+    }
+
+    #[unconfined]
+    fn link(&self) -> Option<Arc<Link>> {
+        match &*self.link.lock() {
+            Some(link) if !link.is_closed() => Some(link.clone()),
+            _ => None,
+        }
+    }
+}
+
+// Envelopes
+
+fn text_or_null(text: Option<&str>) -> Json {
+    match text {
+        Some(text) => Json::Text(text.to_string()),
+        None => Json::Null,
+    }
+}
+
+fn field(name: &str, value: Json) -> (String, Json) {
+    (name.to_string(), value)
+}
+
+fn host() -> Json {
+    Json::Object(vec![
+        field("machineName", Json::Text(variable("HOSTNAME").unwrap_or("users".to_string()))),
+        field("processName", Json::Text("BarkCloud.Users".to_string())),
+        field("processId", Json::Number("1".to_string())),
+        field("assembly", Json::Text("BarkCloud.Users".to_string())),
+        field("assemblyVersion", Json::Text("1.0.0.0".to_string())),
+        field("frameworkVersion", Json::Text("10.0.0".to_string())),
+        field("massTransitVersion", Json::Text("8.5.2.0".to_string())),
+        field("operatingSystemVersion", Json::Text("Unix".to_string())),
+    ])
+}
+
+/// What an envelope says besides its message.
+#[derive(Clone, Copy)]
+struct Envelope<'a> {
+    id: Id,
+    conversation: &'a str,
+    source: &'a str,
+    destination: Option<&'a str>,
+    kind: &'a str,
+}
+
+fn wrap(envelope: Envelope<'_>, message: Json, headers: Vec<(String, Json)>) -> Json {
+    Json::Object(vec![
+        field("messageId", Json::Text(id::show(envelope.id))),
+        field("requestId", Json::Null),
+        field("correlationId", Json::Null),
+        field("conversationId", Json::Text(envelope.conversation.to_string())),
+        field("initiatorId", Json::Null),
+        field("sourceAddress", Json::Text(envelope.source.to_string())),
+        field("destinationAddress", text_or_null(envelope.destination)),
+        field("responseAddress", Json::Null),
+        field("faultAddress", Json::Null),
+        field("messageType", Json::List(vec![Json::Text(format!("{URN}{}", envelope.kind))])),
+        field("message", message),
+        field("expirationTime", Json::Null),
+        field("sentTime", Json::Text(clock::iso(clock::now()))),
+        field("headers", Json::Object(headers)),
+        field("host", host()),
+    ])
+}
+
+/// The headers of an envelope as those of the transport.
+fn as_values(headers: &[(String, Json)]) -> Vec<(String, Value)> {
+    let mut values = Vec::new();
+    for (name, value) in headers {
+        match value {
+            Json::Text(text) => values.push((name.clone(), Value::Text(text.clone()))),
+            Json::Number(_) => values.push((name.clone(), Value::Long(value.long().unwrap_or(0)))),
+            _ => {}
+        }
+    }
+    values
+}
+
+/// The exchange that an address such as `rabbitmq://host/vhost/name?bind=true` or `queue:name` leads to.
+fn exchange_of(address: &str) -> &str {
+    let path = address.split('?').next().unwrap_or("");
+    let name = path.rsplit('/').next().unwrap_or("");
+    for scheme in ["queue:", "exchange:", "topic:"] {
+        if let Some(name) = name.strip_prefix(scheme) {
+            return name;
+        }
+    }
+    name
+}
+
+#[unconfined]
+pub fn enqueue(bus: &Bus, pg: &mut Connection, event: &str, user: i64, values: &[(&str, &str)]) -> Result<(), Failure> {
+    let kind = format!("BarkCloud.Shared.Queue.Users:{event}");
+    let kind = kind.as_str();
+    let mut fields = vec![field("userId", Json::Number(user.to_string()))];
+    for (name, value) in values {
+        fields.push(field(name, Json::Text(value.to_string())));
+    }
+    let message = Json::Object(fields);
+    let (key, outbox, conversation) = (id::new(), id::new(), id::new());
+    let destination = format!("{}/{kind}", bus.address);
+    let envelope = Envelope {
+        id: key,
+        conversation: &id::show(conversation),
+        source: &bus.source,
+        destination: Some(&destination),
+        kind: kind,
+    };
+    let body = wrap(envelope, message, Vec::new()).show();
+    let now = clock::now();
+    pg.push(
+        r#"INSERT INTO "OutboxState" ("OutboxId", "LockId", "Created")
+        VALUES ($1, '00000000-0000-0000-0000-000000000000', $2)"#,
+        &[Parameter::Id(outbox), Parameter::Time(now)],
+    );
+    pg.push(
+        r#"INSERT INTO "OutboxMessage" ("SentTime", "Headers", "Properties", "OutboxId", "MessageId", "ContentType",
+            "MessageType", "Body", "ConversationId", "SourceAddress", "DestinationAddress")
+        VALUES ($1, '{}', $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+        &[
+            Parameter::Time(now),
+            Parameter::Text(&format!("{{\"RMQ-Exchange\":\"{kind}\"}}")),
+            Parameter::Id(outbox),
+            Parameter::Id(key),
+            Parameter::Text(CONTENT_TYPE),
+            Parameter::Text(&format!("{URN}{kind}")),
+            Parameter::Text(&body),
+            Parameter::Id(conversation),
+            Parameter::Text(&bus.source),
+            Parameter::Text(&destination),
+        ],
+    );
+    pg.finish()?;
+    Ok(())
+}
+
+/// Delivers some of what lies in the outbox. Gives how many transactions it was from.
+#[unconfined]
+fn empty_outbox(app: &App, link: &Link) -> Result<usize, Failure> {
+    let mut pg = Connection::open(&app.database)?;
+    pg.begin();
+    let sql = format!(r#"SELECT "OutboxId" FROM "OutboxState" ORDER BY "Created" LIMIT {BATCH} FOR UPDATE SKIP LOCKED"#);
+    let found = pg.query(&sql, &[])?.all_ids();
+    if found.is_empty() {
+        pg.commit()?;
+        return Ok(0);
+    }
+    let of_found = [Parameter::Ids(&found)];
+    let rows = pg.query(
+        r#"SELECT "MessageId", "ContentType", "Headers", "DestinationAddress", "Body" FROM "OutboxMessage"
+        WHERE "OutboxId" = ANY ($1) ORDER BY "SequenceNumber""#,
+        &of_found,
+    )?;
+    let mut messages = Vec::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let message_id = id::show(row.id());
+        let content_type = row.text();
+        let headers = match Json::parse(&row.text()) {
+            Some(headers) => as_values(headers.fields()),
+            None => Vec::new(),
+        };
+        let destination = row.text();
+        messages.push(Outgoing {
+            exchange: exchange_of(&destination).to_string(),
+            content_type,
+            message_id,
+            headers,
+            body: row.text(),
+        });
+    }
+    if !messages.is_empty() {
+        link.publish(&messages)?;
+    }
+    pg.push(r#"DELETE FROM "OutboxMessage" WHERE "OutboxId" = ANY ($1)"#, &of_found);
+    pg.push(r#"DELETE FROM "OutboxState" WHERE "OutboxId" = ANY ($1)"#, &of_found);
+    pg.finish()?;
+    pg.commit()?;
+    Ok(found.len())
+}
+
+#[unconfined]
+fn deliver_outbox(app: &Arc<App>) {
+    loop {
+        app.bus.outbox.wait();
+        while let Some(link) = app.bus.link() {
+            match empty_outbox(app, &link) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(failure) => {
+                    log::error(SOURCE, &format!("Не удалось доставить сообщения из outbox. {}", failure.message()));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn connect(bus: &Bus) -> Result<Input, Failure> {
+    let mut input = Input::open(&bus.settings)?;
+    for name in ["UserChangedName", "UserChangedUsername", "UserChangedAvatar", "UserChangedBio", "UserDeleted"] {
+        input.declare_exchange(&format!("BarkCloud.Shared.Queue.Users:{name}"))?;
+    }
+    Ok(input)
+}
+
+#[unconfined]
+pub fn start(app: &Arc<App>) {
+    let sender = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || deliver_outbox(&sender));
+    let timer = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+        thread::sleep(Duration::from_secs(5));
+        if let Some(link) = timer.bus.link() {
+            link.beat();
+            timer.bus.deliver();
+        }
+    });
+    let app = app.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || loop {
+        match connect(&app.bus) {
+            Ok(mut input) => {
+                *app.bus.link.lock() = Some(input.link.clone());
+                app.bus.deliver();
+                let error = input.run(|_delivery: Delivery| {});
+                *app.bus.link.lock() = None;
+                log::warning(SOURCE, &error.message());
+            }
+            Err(error) => log::warning(SOURCE, &error.message()),
+        }
+        thread::sleep(Duration::from_secs(5));
+    });
+}

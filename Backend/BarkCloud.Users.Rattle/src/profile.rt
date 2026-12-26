@@ -1,35 +1,80 @@
-//! Client views of profiles and per-user privacy settings.
+//! Profile lookups and the visibility rules of ProfileVisibilityPolicy.
+use crate::api::{Method, Reply};
 use crate::failure::Failure;
 use crate::pg::{Connection, Parameter};
 use crate::proto::{Arguments, Message};
+use crate::text;
+
+const SELECT: &str = r#"SELECT u."Id", u."FirstName", u."LastName", u."Username", u."RegistrationDate",
+    u."ProfilePicture", u."ProfilePicturePreviewUrl", u."StorageLimitGb", u."Bio",
+    COALESCE(p."ProfileVisibility", 0), c."Email"
+    FROM "Users" u LEFT JOIN "UserPrivacies" p ON p."UserId" = u."Id"
+    LEFT JOIN "UserContacts" c ON c."UserId" = u."Id" "#;
 
 #[unconfined]
-pub fn get(pg: &mut Connection, viewer: i64, requested: i64) -> Result<Option<Message>, Failure> {
-    let id = if requested == 0 { viewer } else { requested };
-    let rows = pg.query(
-        "SELECT u.\"FirstName\", u.\"LastName\", u.\"Username\", u.\"RegistrationDate\", u.\"ProfilePicture\", \
-         u.\"ProfilePicturePreviewUrl\", u.\"StorageLimitGb\", u.\"Bio\", COALESCE(p.\"ProfileVisibility\", 0) \
-         FROM \"Users\" u LEFT JOIN \"UserPrivacies\" p ON p.\"UserId\" = u.\"Id\" WHERE u.\"Id\" = $1",
-        &[Parameter::Long(id)],
-    )?;
-    if rows.len() == 0 {
+pub fn read(pg: &mut Connection, method: Method, viewer: i64, args: &Arguments<'_>) -> Reply {
+    let mut reply = Message::new();
+    let rows = match method {
+        Method::SearchUsers => {
+            let term = text::to_lower(args.text(1).trim());
+            if text::utf16_length(&term) < 2 {
+                return Ok(Some(reply));
+            }
+            let limit = if args.int(2) <= 0 { 20 } else { args.int(2).min(50) };
+            pg.query(&format!(r#"{SELECT} WHERE NOT u."IsDraft" AND u."Id" <> $1
+                AND COALESCE(p."SearchableByUsername", true)
+                AND (strpos(lower(u."Username"), $2) > 0 OR (COALESCE(p."ProfileVisibility", 0) = 0 AND
+                    (strpos(lower(u."FirstName"), $2) > 0 OR strpos(lower(u."LastName"), $2) > 0)))
+                ORDER BY u."Username" LIMIT $3"#),
+                &[Parameter::Long(viewer), Parameter::Text(&term), Parameter::Int(limit)])?
+        }
+        Method::ListByIds => pg.query(&format!(r#"{SELECT} WHERE u."Id" = ANY($1)"#),
+            &[Parameter::Longs(&args.longs(1))])?,
+        Method::FindByLogin => {
+            let by_email = !args.text(2).trim().is_empty();
+            let column = if by_email { r#"c."Email""# } else { r#"u."Username""# };
+            let term = text::to_lower(args.text(if by_email { 2 } else { 1 }).trim());
+            if term.is_empty() {
+                return Ok(None);
+            }
+            pg.query(&format!("{SELECT} WHERE lower({column}) = $1 LIMIT 1"), &[Parameter::Text(&term)])?
+        }
+        _ => {
+            let id = if matches!(method, Method::GetUser) && args.long(1) == 0 { viewer } else { args.long(1) };
+            pg.query(&format!(r#"{SELECT} WHERE u."Id" = $1"#), &[Parameter::Long(id)])?
+        }
+    };
+    if rows.is_empty() && !matches!(method, Method::ListByIds | Method::SearchUsers) {
         return Ok(None);
     }
-    let mut user = Message::new();
-    user.long(1, id);
-    // Contacts also hides personal fields until Users supports contact relationships.
-    if viewer == id || rows.int(0, 8) == 0 {
-        user.text(2, rows.text(0, 0));
-        user.text(3, rows.text(0, 1));
-        user.text(6, rows.text(0, 4));
-        user.text(7, rows.text(0, 5));
-        user.text(9, rows.text(0, 7));
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let id = row.long();
+        let first = row.text();
+        let last = row.text();
+        let mut user = Message::new();
+        user.long(1, id);
+        user.text(4, &row.text());
+        user.time(5, row.long());
+        let picture = row.text();
+        let preview = row.text();
+        user.int(8, row.int());
+        let bio = row.text();
+        let visibility = row.int();
+        if method.permission().is_some() || viewer == id || visibility == 0 {
+            user.text(2, &first);
+            user.text(3, &last);
+            user.text(6, &picture);
+            user.text(7, &preview);
+            user.text(9, &bio);
+        }
+        reply.message(1, &user);
+        if matches!(method, Method::GetUserContacts) {
+            let mut contact = Message::new();
+            contact.text(1, &row.text());
+            reply.message(2, &contact);
+        }
     }
-    user.text(4, rows.text(0, 2));
-    user.time(5, rows.long(0, 3));
-    user.int(8, rows.int(0, 6));
-    let mut reply = Message::new();
-    reply.message(1, &user);
     Ok(Some(reply))
 }
 
@@ -63,10 +108,11 @@ pub fn privacy(pg: &mut Connection, viewer: i64, change: Option<&Arguments<'_>>)
         }
     }
     let mut settings = Message::new();
-    settings.int(1, rows.int(0, 0));
-    settings.int(2, rows.int(0, 1));
-    settings.int(3, rows.int(0, 2));
-    settings.bool(4, rows.bool(0, 3));
+    let mut row = rows.row(0);
+    settings.int(1, row.int());
+    settings.int(2, row.int());
+    settings.int(3, row.int());
+    settings.bool(4, row.bool());
     let mut reply = Message::new();
     reply.message(1, &settings);
     Ok(Some(reply))

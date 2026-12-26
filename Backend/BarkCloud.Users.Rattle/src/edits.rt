@@ -1,0 +1,203 @@
+//! Account registration and profile writes. The outbox shares the write transaction.
+use crate::api::{Method, Reply};
+use crate::failure::{self, Failure, Refusal};
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use crate::service::Service;
+use crate::{bus, id, text};
+
+const DRAFT: Refusal = Refusal {
+    code: "91D75288-8314-4658-AA0E-EC1D01779D58",
+    message: "Пользователь с такими параметрами есть, но он не подтвержден",
+};
+const EMAIL: Refusal = Refusal {
+    code: "7599F3F1-C2EC-4D05-BF38-A1A60D40BA4E",
+    message: "Пользователь с таким емейлом зарегристирован",
+};
+const TAKEN: Refusal = Refusal {
+    code: "DB157CD8-98A3-4A35-9857-33821813D422",
+    message: "Пользователь с таким именем пользователя существует",
+};
+const RESERVED: Refusal = Refusal {
+    code: "A3F1B2C4-7D8E-4F5A-9B6C-1E2D3F4A5B6C",
+    message: "Это имя пользователя зарезервировано и не может быть использовано",
+};
+const BIO: Refusal = Refusal {
+    code: "1A652492-87A4-4B8B-B758-E7FBE1F39DDF",
+    message: "Био не должно превышать 200 символов",
+};
+const AVATAR: Refusal = Refusal {
+    code: "7097703F-977C-4E28-8C85-1A287B3FF8AD",
+    message: "Переданный file-id содержит файл не с типом Изображение профиля пользователя.",
+};
+
+fn conflict(error: Failure) -> Failure {
+    if error.violates(&["UX_Users_Username_Lower"]) {
+        Failure::Refused(TAKEN)
+    } else if error.violates(&["UX_UserContacts_Email_Lower"]) {
+        Failure::Refused(EMAIL)
+    } else {
+        error.while_saving()
+    }
+}
+
+#[unconfined]
+fn draft(service: &Service, pg: &mut Connection, replace: bool, args: &Arguments<'_>) -> Reply {
+    let first = args.text(1).trim();
+    let last = args.text(2).trim();
+    let name = args.text(3).trim();
+    let email = args.text(4).trim();
+    if !replace && service.reserved.contains(&text::to_lower(name)) {
+        return failure::refuse(RESERVED);
+    }
+    let lookup = r#"SELECT u."Id", u."IsDraft" FROM "Users" u JOIN "UserContacts" c ON u."Id" = c."UserId"
+        WHERE lower(c."Email") = lower($1) LIMIT 1"#;
+    let address = [Parameter::Text(email)];
+    let found = pg.query(lookup, &address)?;
+    let owner = if let Some(mut row) = found.first() {
+        let id = row.long();
+        if !row.bool() {
+            return failure::refuse(EMAIL);
+        }
+        if !replace {
+            return failure::refuse(DRAFT);
+        }
+        Some(id)
+    } else if replace {
+        return Ok(None);
+    } else { None };
+    let taken = pg.query(r#"SELECT "Id" FROM "Users" WHERE lower("Username") = lower($1)"#, &[Parameter::Text(name)])?;
+    if !taken.is_empty() && owner != Some(taken.scalar_long()) {
+        return failure::refuse(TAKEN);
+    }
+    let result = if let Some(id) = owner {
+        pg.query(r#"WITH updated AS (
+            UPDATE "Users" u SET "Username"=$1, "FirstName"=$2, "LastName"=$3, "ProfilePicture"=NULL, "RegistrationDate"=now()
+            WHERE "Id"=$5 AND "IsDraft" AND EXISTS
+            (SELECT 1 FROM "UserContacts" WHERE "UserId"=$5 AND lower("Email")=lower($4)) RETURNING "Id")
+            UPDATE "UserContacts" SET "Email"=$4 WHERE "UserId" IN (SELECT "Id" FROM updated) RETURNING "UserId""#,
+            &[Parameter::Text(name), Parameter::Text(first), Parameter::Text(last), Parameter::Text(email), Parameter::Long(id)])
+    } else {
+        pg.query(r#"WITH added AS (
+            INSERT INTO "Users" ("Username","FirstName","LastName","RegistrationDate","IsDraft","StorageLimitGb")
+            VALUES ($1,$2,$3,now(),true,0) RETURNING "Id")
+            INSERT INTO "UserContacts" ("Email","UserId") SELECT $4,"Id" FROM added RETURNING "UserId""#,
+            &[Parameter::Text(name), Parameter::Text(first), Parameter::Text(last), Parameter::Text(email)])
+    };
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(error) => {
+            if !replace && error.is_unique_violation() {
+                if let Some(mut row) = pg.query(lookup, &address)?.first() {
+                    row.skip(1);
+                    if row.bool() {
+                        return failure::refuse(DRAFT);
+                    }
+                }
+            }
+            return Err(conflict(error));
+        }
+    };
+    if rows.is_empty() {
+        return failure::refuse(EMAIL);
+    }
+    let mut reply = Message::new();
+    reply.long(1, rows.scalar_long());
+    Ok(Some(reply))
+}
+
+#[unconfined]
+fn avatar(service: &Service, user: i64, file: &str) -> Result<(String, String), Failure> {
+    if file.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let Some(key) = id::parse(file) else { return failure::other("Unrecognized Guid format.") };
+    let Some(access) = &service.access else { return failure::status(14, "Files is unavailable") };
+    let mut request = Message::new();
+    request.text(1, &id::show(key));
+    request.long(2, user);
+    let bytes = access.ask_files("GetFileData", request)?;
+    let Some(response) = Arguments::read(&bytes) else { return failure::status(13, "Invalid file response") };
+    let Some(info) = response.nested(1) else { return failure::other("Object reference not set to an instance of an object.") };
+    if info.int(6) != 1 {
+        return failure::refuse(AVATAR);
+    }
+    Ok((info.text(8).to_string(), info.text(9).to_string()))
+}
+
+#[unconfined]
+pub fn run(service: &Service, pg: &mut Connection, method: Method, viewer: i64, args: &Arguments<'_>) -> Reply {
+    let user = if method.permission().is_some() { args.long(1) } else { viewer };
+    let key = Parameter::Long(user);
+    let first = args.text(1).trim();
+    let last = args.text(2).trim();
+    let mut fields = Vec::new();
+    let picture;
+    let preview;
+    let (event, count) = match method {
+        Method::AddDraftUser | Method::OverrideDraftUser => {
+            return draft(service, pg, matches!(method, Method::OverrideDraftUser), args);
+        }
+        Method::ConfirmUser => {
+            let count = pg.execute(r#"UPDATE "Users" SET "IsDraft"=false WHERE "Id"=$1"#, &[key])?;
+            return Ok(if count == 0 { None } else { Some(Message::new()) });
+        }
+        Method::ChangeUsername => {
+            if service.reserved.contains(&text::to_lower(first)) {
+                return failure::refuse(RESERVED);
+            }
+            fields.push(("newUsername", first));
+            pg.begin();
+            ("UserChangedUsername", pg.execute(r#"UPDATE "Users" SET "Username"=$2 WHERE "Id"=$1"#,
+                &[key, Parameter::Text(first)]).map_err(conflict)?)
+        }
+        Method::ChangeName => {
+            fields.push(("newFirstName", first));
+            fields.push(("newLastName", last));
+            pg.begin();
+            ("UserChangedName", pg.execute(r#"UPDATE "Users" SET "FirstName"=$2, "LastName"=$3 WHERE "Id"=$1"#,
+                &[key, Parameter::Text(first), Parameter::Text(last)])?)
+        }
+        Method::ChangeBio => {
+            if text::utf16_length(first) > 200 {
+                return failure::refuse(BIO);
+            }
+            fields.push(("newBio", first));
+            pg.begin();
+            ("UserChangedBio", pg.execute(r#"UPDATE "Users" SET "Bio"=NULLIF($2,'') WHERE "Id"=$1"#,
+                &[key, Parameter::Text(first)])?)
+        }
+        Method::DeleteAccount => {
+            pg.begin();
+            ("UserDeleted", pg.execute(r#"DELETE FROM "Users" WHERE "Id"=$1"#, &[key])?)
+        }
+        Method::SetProfilePicture | Method::SetProfilePictureServer => {
+            (picture, preview) = if matches!(method, Method::SetProfilePictureServer) {
+                (args.text(2).to_string(), args.text(3).to_string())
+            } else { avatar(service, user, args.text(1))? };
+            fields.push(("profilePictureUrl", picture.as_str()));
+            fields.push(("profilePictureUrlPreview", preview.as_str()));
+            pg.begin();
+            ("UserChangedAvatar", pg.execute(r#"UPDATE "Users" SET "ProfilePicture"=$2,
+                "ProfilePicturePreviewUrl"=$3 WHERE "Id"=$1"#, &[key, Parameter::Text(&picture), Parameter::Text(&preview)])?)
+        }
+        _ => return failure::status(12, "Method is unimplemented."),
+    };
+    if count == 0 {
+        pg.rollback();
+        return Ok(None);
+    }
+    bus::enqueue(&service.bus, pg, event, user, &fields)?;
+    pg.commit()?;
+    service.bus.deliver();
+    let counter = match method {
+        Method::ChangeName => "user_name_changed_published",
+        Method::ChangeUsername => "user_username_changed_published",
+        Method::ChangeBio => "user_bio_changed_published",
+        Method::SetProfilePicture | Method::SetProfilePictureServer => "user_avatar_changed_published",
+        _ => return Ok(Some(Message::new())),
+    };
+    service.metrics.increment("user_events_published");
+    service.metrics.increment(counter);
+    Ok(Some(Message::new()))
+}

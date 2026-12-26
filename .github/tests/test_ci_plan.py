@@ -40,7 +40,9 @@ class CiPlanTests(unittest.TestCase):
     def test_rattle_inputs(self):
         self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/tools.sh']), ['files-rattle'])
         self.assertEqual(built(['Backend/BarkCloud.Configuration.Rattle/src/main.rt']), ['configuration-rattle'])
-        self.assertEqual(built(['.github/rattle/build.sh']), ['configuration-rattle', 'files-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Users.Rattle/src/api.rt']), ['users-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/src/rpc.rt']), ['files-rattle', 'users-rattle'])
+        self.assertEqual(built(['.github/rattle/build.sh']), ['configuration-rattle', 'files-rattle', 'users-rattle'])
 
     def test_shared_inputs_rebuild_only_images_that_build_from_them(self):
         everything = sorted(s['name'] for s in SERVICES)

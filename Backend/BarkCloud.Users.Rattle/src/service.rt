@@ -1,6 +1,8 @@
 //! gRPC over the HTTP/2 connections: the queue of calls, the threads that answer them, and their statuses.
 
 use crate::api;
+use crate::access::Access;
+use crate::bus::Bus;
 use crate::failure::Failure;
 use crate::hpack::{self, Request};
 use crate::http2::{self, Client, Response};
@@ -14,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
 
-const PREFIX: &str = "/barkcloud.users.UsersApi/";
+const PREFIX: &str = "/barkcloud.users.";
 const PREFIX_SIZE: usize = 5;
 /// How many calls use the database at a time.
 const WORKERS: usize = 32;
@@ -39,10 +41,12 @@ pub struct Job {
 
 #[derive(Drop)]
 pub struct Service {
+    pub access: Option<Arc<Access>>,
+    pub bus: Bus,
     verifier: Option<Verifier>,
     pub reserved: Vec<String>,
     pub metrics: Arc<Metrics>,
-    database: pg::Settings,
+    pub database: pg::Settings,
     jobs: Mutex<VecDeque<Job>>,
     changed: Condvar,
 }
@@ -50,7 +54,7 @@ pub struct Service {
 /// A thread's connection to the database, which opens when it is first needed.
 #[derive(Drop)]
 pub struct Worker {
-    database: pg::Settings,
+    pub database: pg::Settings,
     connection: Option<Connection>,
 }
 
@@ -137,8 +141,8 @@ fn milliseconds_since(start: Instant) -> i64 {
 }
 
 impl Service {
-    pub fn new(verifier: Option<Verifier>, reserved: Vec<String>, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
-        Service { verifier, reserved, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    pub fn new(access: Option<Arc<Access>>, bus: Bus, verifier: Option<Verifier>, reserved: Vec<String>, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
+        Service { access, bus, verifier, reserved, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
     }
 
     fn new_worker(&self) -> Worker {
@@ -195,6 +199,12 @@ impl Service {
                 hpack::encode(&mut tail, "grpc-status", "0");
                 job.client.respond(job.stream, Response { head, body, tail });
             }
+            Err(refusal) if refusal.status == 16 => {
+                let mut head = http2::response_head(401);
+                hpack::encode(&mut head, "www-authenticate", &refusal.message);
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+            Err(refusal) if refusal.status == 7 => respond_with_status(job, 403),
             Err(refusal) => {
                 hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
                 hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
@@ -215,28 +225,57 @@ impl Service {
         let Some(method) = api::find(name) else {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         };
+        let mut device = String::new();
         let viewer = if method.anonymous() {
             0
         } else {
             let token = job.request.get("x-auth-token").or_else(|| {
                 job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
             });
-            let Some(claims) = self.verifier.as_ref().and_then(|v| token.and_then(|t| v.verify(t.trim()))) else {
-                return Err(refusal(16, "Unauthenticated"));
+            let Some(token) = token else { return Err(refusal(16, "Bearer")) };
+            let Some(claims) = self.verifier.as_ref().and_then(|v| v.verify(token.trim())) else {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
             };
             let id = claims.user_id.unwrap_or(0);
-            if !claims.is_user || id <= 0 {
+            if self.access.as_ref().is_some_and(|access| access.is_revoked(&claims)) {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
+            }
+            if let Some(permission) = method.permission() {
+                let known = matches!(claims.service_id.as_str(),
+                    "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7");
+                if !claims.is_service || !known || claims.target_service.as_str() != "2"
+                    || !claims.permissions.as_ref().is_some_and(|p| p.split(' ').any(|item| item == permission)) {
+                    return Err(refusal(7, "Permission denied"));
+                }
+            } else if !claims.is_user || id <= 0 {
                 return Err(refusal(7, "Permission denied"));
             }
+            device = claims.device_id.clone();
             id
         };
+        for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
+            let encoded = job.request.get(field).unwrap_or("");
+            if !encoded.is_empty() && (encoded.len() % 4 != 0 || crate::crypto::from_base64(encoded).is_none()) {
+                return Err(Refusal {
+                    status: UNKNOWN,
+                    message: "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.".to_string(),
+                    code: Some(UNEXPECTED),
+                });
+            }
+        }
         let Some(arguments) = Arguments::read(message_in(job)?) else {
             return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
         };
 
         self.metrics.increment("grpc_requests_total");
         let start = Instant::now();
-        let result = method.run(self, worker, viewer, &arguments);
+        let result = method.run(self, worker, viewer, &device, &arguments);
+        let succeeded = matches!(&result, Ok(Some(_)));
+        match method {
+            api::Method::AddDraftUser => self.metrics.increment(if succeeded { "drafts_created" } else { "drafts_create_errors" }),
+            api::Method::ConfirmUser => self.metrics.increment(if succeeded { "users_confirmed" } else { "users_confirm_errors" }),
+            _ => {}
+        }
         self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
         match result {
             Ok(Some(message)) => Ok(message.into_framed()),
@@ -246,6 +285,13 @@ impl Service {
                 code: Some("A4DAB334-1067-4838-A782-C4257DC838F7"),
             }),
             Err(failure) => {
+                if let Failure::Refused(reason) = &failure {
+                    self.metrics.increment("grpc_requests_failed");
+                    return Err(Refusal { status: 9, message: reason.message.to_string(), code: Some(reason.code) });
+                }
+                if let Failure::Status(status, detail) = &failure {
+                    return Err(refusal(*status, detail));
+                }
                 self.metrics.increment("grpc_requests_errors");
                 let message = failure.message();
                 log::error(
@@ -264,4 +310,9 @@ pub fn start_workers(service: &Arc<Service>) {
         let service = service.clone();
         thread::spawn_detached_with_stack(STACK_SIZE, move || service.work());
     }
+}
+
+#[unconfined]
+pub fn accept(service: &Service, job: Job) {
+    service.accept(job);
 }

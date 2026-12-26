@@ -1,7 +1,7 @@
 //! The client's side of unary gRPC calls, each over a connection of its own.
 
 use crate::bytes::Reader;
-use crate::failure::Failure;
+use crate::failure::{Failure, Refusal};
 use crate::hpack::{self, Decoder, Request};
 use crate::http2::{self, HEADER_SIZE};
 use crate::proto::Message;
@@ -45,6 +45,19 @@ pub fn call(
     metadata: &[(&str, &str)],
     message: Message,
     timeout: Duration,
+) -> Result<Vec<u8>, Failure> {
+    call_with_errors(target, path, metadata, message, timeout, &[])
+}
+
+/// Restore only the business errors declared by the caller, as ExceptionClientInterceptor does.
+#[unconfined]
+pub fn call_with_errors(
+    target: &Target,
+    path: &str,
+    metadata: &[(&str, &str)],
+    message: Message,
+    timeout: Duration,
+    errors: &[Refusal],
 ) -> Result<Vec<u8>, Failure> {
     let start = Instant::now();
     let mut socket = match TcpStream::connect(target.address.as_str()) {
@@ -127,7 +140,7 @@ pub fn call(
                 }
             }
             if is_end {
-                return finish(&fields, &content);
+                return finish(&fields, &content, errors);
             }
         }
         input.drain(..read);
@@ -182,12 +195,19 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).to_string()
 }
 
-fn finish(fields: &Request, content: &[u8]) -> Result<Vec<u8>, Failure> {
+fn finish(fields: &Request, content: &[u8], errors: &[Refusal]) -> Result<Vec<u8>, Failure> {
     let status = match fields.get("grpc-status") {
         Some(status) => status.parse::<u8>().unwrap_or(2),
         None => 2,
     };
     if status != 0 {
+        if let Some(code) = fields.get("x-error-code") {
+            for error in errors {
+                if error.code == code {
+                    return Err(Failure::Refused(*error));
+                }
+            }
+        }
         return Err(Failure::Status(status, percent_decode(fields.get("grpc-message").unwrap_or(""))));
     }
     match content.get(5..) {
