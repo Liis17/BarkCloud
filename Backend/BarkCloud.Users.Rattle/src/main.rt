@@ -1,0 +1,90 @@
+#![targets("x86_64-linux")]
+
+//! Read-only Users API for isolated compatibility tests.
+
+mod api;
+mod bytes;
+mod clock;
+mod crypto;
+mod failure;
+mod hpack;
+mod http2;
+mod log;
+mod metrics;
+mod pg;
+mod proto;
+mod service;
+mod text;
+
+use metrics::Metrics;
+use service::Service;
+use std::env;
+use std::net::TcpListener;
+use std::sync::Arc;
+
+#[unconfined]
+fn variable(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+#[unconfined]
+fn port_in(name: &str) -> Option<u16> {
+    let port = text::parse_int(&variable(name)?)?;
+    if port > 0 { u16::try_from(port).ok() } else { None }
+}
+
+#[unconfined]
+fn database_settings() -> Result<pg::Settings, String> {
+    let settings = pg::Settings {
+        host: variable("USERS_HOST").unwrap_or(String::new()),
+        port: port_in("USERS_DBPORT").unwrap_or(5432),
+        database: variable("USERS_DATABASE").unwrap_or(String::new()),
+        username: variable("USERS_USERNAME").unwrap_or(String::new()),
+        password: variable("USERS_PASSWORD").unwrap_or(String::new()),
+    };
+    for value in [&settings.host, &settings.database, &settings.username, &settings.password] {
+        if text::is_blank(value) {
+            return Err("Database settings are not configured. Set USERS_HOST, USERS_DATABASE, \
+                 USERS_USERNAME, USERS_PASSWORD."
+                .to_string());
+        }
+    }
+    Ok(settings)
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let database = database_settings()?;
+    let mut reserved = Vec::new();
+    let names = variable("ReservedNames__Usernames").unwrap_or(String::new());
+    for name in names.split(",") {
+        if !text::is_blank(name) {
+            reserved.push(text::to_lower(name.trim()));
+        }
+    }
+    let metrics = Arc::new(Metrics::new());
+    metrics::start_reports(metrics.clone());
+    let port = port_in("SERVICE_PORT").unwrap_or(57004);
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(error) => return Err(format!("Failed to bind to port {port}: {error}")),
+    };
+    let service = Arc::new(Service::new(reserved, metrics, database));
+    service::start_workers(&service);
+    log::info("Program", &format!("Now listening on: http://127.0.0.1:{port}"));
+    http2::listen(&listener, &service);
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let console = variable("ConsoleOutput");
+    log::configure(console.as_deref());
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("Program", &message);
+            1
+        }
+    }
+}

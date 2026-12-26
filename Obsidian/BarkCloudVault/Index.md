@@ -21,6 +21,7 @@
 | [[Backend/SessionRevocation]] | Долговечный отзыв сессий и синхронизация реплик |
 | [[Backend/Notification]] | RabbitMQ → SMTP |
 | [[Backend/Users]] | Профили, устройства, контакты |
+| [[Backend/UsersRattle]] | Экспериментальная проверка доступности имени и почты на Rattle |
 | [[Backend/AccountDeletionOutbox]] | Атомарность профиля и доставка удаления аккаунта |
 | [[Backend/GrpcServer]] | Общий хостинг gRPC-сервисов |
 | [[Backend/Files]] | Файлы, медиа, альбомы, API Files |

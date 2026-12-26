@@ -1,0 +1,46 @@
+//! Anonymous availability checks. A draft does not occupy a username or email.
+
+use crate::failure::Failure;
+use crate::pg::Parameter;
+use crate::proto::{Arguments, Message};
+use crate::service::{Service, Worker};
+use crate::text;
+
+#[derive(Clone, Copy)]
+pub enum Method {
+    Username,
+    Email,
+}
+
+pub fn find(name: &str) -> Option<Method> {
+    match name {
+        "CheckExistUsername" => Some(Method::Username),
+        "CheckExistEmail" => Some(Method::Email),
+        _ => None,
+    }
+}
+
+impl Method {
+    #[unconfined]
+    pub fn run(self, service: &Service, worker: &mut Worker, args: &Arguments<'_>) -> Result<Message, Failure> {
+        service.metrics.increment("existence_checks");
+        let value = text::to_lower(args.text(1).trim());
+        let mut reply = Message::new();
+        let sql = match self {
+            Method::Username => {
+                if service.reserved.iter().any(|name| name == &value) {
+                    reply.bool(1, true);
+                    return Ok(reply);
+                }
+                "SELECT NOT \"IsDraft\" FROM \"Users\" WHERE lower(\"Username\") = $1 LIMIT 1"
+            }
+            Method::Email => {
+                "SELECT NOT u.\"IsDraft\" FROM \"UserContacts\" c JOIN \"Users\" u ON u.\"Id\" = c.\"UserId\" \
+                 WHERE lower(c.\"Email\") = $1 LIMIT 1"
+            }
+        };
+        let rows = worker.connection()?.query(sql, &[Parameter::Text(&value)])?;
+        reply.bool(1, rows.len() != 0 && rows.bool(0, 0));
+        Ok(reply)
+    }
+}
