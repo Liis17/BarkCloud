@@ -1,0 +1,74 @@
+//! Reflection descriptors come from the .NET Users server, including its transitive imports.
+use crate::crypto;
+use crate::hpack::Request;
+use crate::http2::Handler;
+use crate::proto::{Arguments, Message};
+
+const FILES: &str = include_str!("descriptors.txt");
+
+pub fn route(request: &Request) -> Option<Handler> {
+    if request.get(":method") == Some("POST")
+        && request.get("content-type").unwrap_or("").starts_with("application/grpc")
+        && matches!(request.path(), "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+            | "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo") {
+        return Some(answer);
+    }
+    None
+}
+
+fn descriptor(name: &str, symbol: bool) -> Option<(&'static str, Vec<u8>)> {
+    for line in FILES.lines() {
+        let mut parts = line.split(' ');
+        let file = parts.next()?;
+        let package = parts.next()?;
+        let names = parts.next()?;
+        let found = if symbol {
+            name.strip_prefix(package).and_then(|suffix| suffix.strip_prefix("."))
+                .is_some_and(|key| names.split(',').any(|item| item == key))
+        } else { name == file };
+        if found {
+            return Some((file, crypto::from_base64(parts.next()?)?));
+        }
+    }
+    None
+}
+
+fn answer(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Message::new();
+    let mut content = Message::new();
+    if let Some(args) = Arguments::read(bytes) {
+        if args.optional_text(7).is_some() {
+            for name in ["grpc.reflection.v1alpha.ServerReflection", "grpc.reflection.v1.ServerReflection",
+                         "barkcloud.users.UsersServerApi", "barkcloud.users.UsersApi"] {
+                let mut entry = Message::new();
+                entry.text(1, name);
+                content.message(1, &entry);
+            }
+            result.message(6, &content);
+            return result.into_framed();
+        }
+        let symbol = args.optional_text(4).is_some();
+        if let Some(name) = args.optional_text(4).or(args.optional_text(3)) {
+            if let Some((file, data)) = descriptor(name, symbol) {
+                content.bytes(1, &data);
+                if file == "users_api.proto" {
+                    for dependency in ["google/protobuf/timestamp.proto", "shared.proto"] {
+                        if let Some((_, dep)) = descriptor(dependency, false) {
+                            content.bytes(1, &dep);
+                        }
+                    }
+                }
+                result.message(4, &content);
+            } else {
+                content.int(1, 5);
+                content.text(2, if symbol { "Symbol not found." } else { "File not found." });
+                result.message(7, &content);
+            }
+            return result.into_framed();
+        }
+    }
+    content.int(1, 12);
+    content.text(2, "Request type not supported by C# reflection service.");
+    result.message(7, &content);
+    result.into_framed()
+}

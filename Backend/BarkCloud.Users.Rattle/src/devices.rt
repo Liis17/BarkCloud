@@ -1,0 +1,78 @@
+//! Device ownership is always checked together with the device id.
+use crate::api::{Method, Reply};
+use crate::failure::{self, Failure};
+use crate::id;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+
+const COLUMNS: &str = r#""Id", "UserId", "OriginalName", "CustomName", "AuthorizedAt", "AppName", "OperationSystem", "Location""#;
+
+#[unconfined]
+pub fn run(pg: &mut Connection, method: Method, viewer: i64, current: &str, args: &Arguments<'_>) -> Reply {
+    let mut reply = Message::new();
+    let user = match method {
+        Method::RegisterDevice | Method::DeleteUserDevice => args.long(2),
+        Method::GetUserDevices => args.long(1),
+        _ => viewer,
+    };
+    let rows = if matches!(method, Method::GetDevices | Method::GetUserDevices) {
+        pg.query(&format!(r#"SELECT {COLUMNS} FROM "UserDevices" WHERE "UserId" = $1 ORDER BY "AuthorizedAt" DESC"#),
+            &[Parameter::Long(user)])?
+    } else {
+        let raw = if matches!(method, Method::GetCurrentDevice | Method::SetFirebaseToken) { current } else { args.text(1) };
+        let Some(device) = id::parse(raw) else {
+            return match method {
+                Method::GetCurrentDevice => Ok(Some(reply)),
+                Method::SetFirebaseToken => failure::other("Текущее устройство не определено"),
+                _ => failure::other("Unrecognized Guid format."),
+            };
+        };
+        let key = [Parameter::Id(device), Parameter::Long(user)];
+        match method {
+            Method::RegisterDevice => pg.query(&format!(r#"INSERT INTO "UserDevices"
+                ("Id","UserId","OriginalName","AppName","OperationSystem","Location","AuthorizedAt")
+                VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT ("Id") DO UPDATE SET
+                "OriginalName" = $3, "AppName" = $4, "OperationSystem" = $5, "Location" = $6, "AuthorizedAt" = now()
+                WHERE "UserDevices"."UserId" = $2 RETURNING {COLUMNS}"#),
+                &[Parameter::Id(device), Parameter::Long(user), Parameter::Text(args.text(3)),
+                  Parameter::Text(args.text(4)), Parameter::Text(args.text(5)), Parameter::Text(args.text(6))])
+                .map_err(|e| e.while_saving())?,
+            Method::GetCurrentDevice => pg.query(&format!(r#"SELECT {COLUMNS} FROM "UserDevices"
+                WHERE "Id" = $1 AND "UserId" = $2"#), &key)?,
+            Method::DeleteDevice | Method::DeleteUserDevice => {
+                pg.execute(r#"DELETE FROM "UserDevices" WHERE "Id" = $1 AND "UserId" = $2"#, &key)?;
+                return Ok(Some(reply));
+            }
+            _ => {
+                let (column, value) = if matches!(method, Method::RenameDevice) {
+                    (r#""CustomName" = $3"#, args.text(2))
+                } else {
+                    (r#""FirebaseToken" = NULLIF($3, '')"#, args.text(1))
+                };
+                let changed = pg.execute(&format!(r#"UPDATE "UserDevices" SET {column} WHERE "Id" = $1 AND "UserId" = $2"#),
+                    &[Parameter::Id(device), Parameter::Long(user), Parameter::Text(value)])?;
+                if changed == 0 {
+                    return failure::other("Устройство не найдено");
+                }
+                return Ok(Some(reply));
+            }
+        }
+    };
+    if rows.is_empty() && matches!(method, Method::RegisterDevice) {
+        return Err(Failure::Other(failure::SAVE_FAILED.to_string()));
+    }
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut device = Message::new();
+        device.text(1, &id::show(row.id()));
+        device.long(2, row.long());
+        device.text(3, &row.text());
+        device.text(4, &row.text());
+        device.time(5, row.long());
+        device.text(6, &row.text());
+        device.text(7, &row.text());
+        device.text(8, &row.text());
+        reply.message(1, &device);
+    }
+    Ok(Some(reply))
+}

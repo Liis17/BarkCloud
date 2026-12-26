@@ -1,0 +1,170 @@
+#![targets("x86_64-linux")]
+
+//! Users gRPC service.
+
+mod access;
+mod amqp;
+mod api;
+mod app;
+mod bus;
+mod config;
+mod devices;
+mod edits;
+mod id;
+mod rpc;
+mod reflection;
+mod uri;
+mod bytes;
+mod clock;
+mod crypto;
+mod failure;
+mod hpack;
+mod http2;
+mod json;
+mod jwt;
+mod log;
+mod profile;
+mod metrics;
+mod pg;
+mod proto;
+mod service;
+mod text;
+
+use metrics::Metrics;
+use service::Service;
+use config::variable;
+use std::net::TcpListener;
+use std::sync::Arc;
+
+fn database_settings(text: &str) -> pg::Settings {
+    let mut settings = pg::Settings {
+        host: String::new(),
+        port: 5432,
+        database: String::new(),
+        username: String::new(),
+        password: String::new(),
+    };
+    for (name, value) in connection_parts(text) {
+        match text::to_lower(name.trim()).replace(" ", "").as_str() {
+            "host" | "server" => settings.host = value,
+            "port" => settings.port = value.trim().parse::<u16>().unwrap_or(5432),
+            "database" | "db" => settings.database = value,
+            "username" | "userid" | "uid" | "user" => settings.username = value,
+            "password" | "pwd" | "psw" => settings.password = value,
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// Splits `name=value;..`, where a value may be in quotes, which are doubled inside.
+fn connection_parts(text: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((name, after)) = rest.split_once("=") {
+        let after = after.trim_start();
+        let mut value = String::new();
+        let quote = after.chars().next().unwrap_or(' ');
+        if quote == '"' || quote == '\'' {
+            let mut end = 1usize;
+            let mut is_open = true;
+            let inner = after.get(1..).unwrap_or("");
+            let mut characters = inner.chars().peekable();
+            while let Some(character) = characters.next() {
+                end = end.saturating_add(character.len_utf8());
+                if character == quote {
+                    if characters.peek().copied() != Some(quote) {
+                        is_open = false;
+                        break;
+                    }
+                    characters.next();
+                    end = end.saturating_add(1);
+                }
+                value.push(character);
+            }
+            let after = after.get(end..).unwrap_or("");
+            rest = if is_open { "" } else { after.split_once(";").unwrap_or(("", "")).1 };
+        } else {
+            let (plain, after) = after.split_once(";").unwrap_or((after, ""));
+            value = plain.trim().to_string();
+            rest = after;
+        }
+        parts.push((name.trim_start_matches(';').trim().to_string(), value));
+    }
+    parts
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let config = config::load()?;
+    let connected = variable("USERS_TEST_LOCAL").as_deref() != Some("1");
+    let database = if connected {
+        database_settings(&config.text("UsersDb"))
+    } else {
+        pg::Settings {
+            host: config.text("USERS_HOST"),
+            port: config.text("USERS_DBPORT").parse::<u16>().unwrap_or(5432),
+            database: config.text("USERS_DATABASE"),
+            username: config.text("USERS_USERNAME"),
+            password: config.text("USERS_PASSWORD"),
+        }
+    };
+    let mut reserved = Vec::new();
+    let names = config.text("ReservedNames:Usernames");
+    for name in names.split(",") {
+        if !text::is_blank(name) {
+            reserved.push(text::to_lower(name.trim()));
+        }
+    }
+    let key = config.get("JwtSettings:PublicKeyFile").unwrap_or(config.text("JWT_PUBLIC_KEY_FILE"));
+    let verifier = if !connected && key.is_empty() {
+        None
+    } else {
+        let issuer = config.text("JwtSettings:Issuer");
+        let audience = config.text("JwtSettings:Audience");
+        if text::is_blank(&issuer) || text::is_blank(&audience) {
+            return Err("JWT issuer and audience are required".to_string());
+        }
+        Some(jwt::Verifier::new(&key, &issuer, &audience)?)
+    };
+    let access = if connected {
+        let credential = config.get("ServiceAuth:Credential").unwrap_or(config.text("SERVICE_CREDENTIAL"));
+        if text::is_blank(&credential) {
+            return Err("Service credential required".to_string());
+        }
+        let access = Arc::new(access::Access::new(&config.text("IdentityService:Host"), &config.text("FilesService:Host"), credential)?);
+        let mut pg = pg::Connection::open(&database).map_err(|e| e.message())?;
+        pg.run_script(include_str!("schema.sql")).map_err(|e| e.message())?;
+        access::start(&access).map_err(|e| e.message())?;
+        Some(access)
+    } else { None };
+    let metrics = Arc::new(Metrics::new());
+    metrics.set("service_started_unix", clock::unix_seconds());
+    metrics.set("db_migration_healthy", if connected { 1 } else { 0 });
+    metrics::start_reports(metrics.clone());
+    let port = config.text("RunSettings:Port").parse::<u16>().map_err(|_| "Invalid port".to_string())?;
+    let host = if connected { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((host, port)).map_err(|e| format!("Listen failed: {e}"))?;
+    let bus = bus::Bus::new(&config);
+    let service = Arc::new(Service::new(access, bus, verifier, reserved, metrics, database));
+    if connected {
+        bus::start(&service);
+    }
+    service::start_workers(&service);
+    log::info("Program", &format!("Now listening on: http://{host}:{port}"));
+    http2::listen(&listener, &service, Some(reflection::route));
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let console = variable("ConsoleOutput");
+    log::configure(console.as_deref());
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("Program", &message);
+            1
+        }
+    }
+}

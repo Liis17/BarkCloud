@@ -16,7 +16,7 @@ jobs:
         run: python3 -m unittest discover -s .github/tests -p 'test_*.py'
       - name: Проверка сборки образов Rattle без публикации
         run: |
-          for service in Configuration Files; do
+          for service in Configuration Files Users; do
             dir="Backend/BarkCloud.$service.Rattle"
             bash .github/rattle/build.sh "$dir/build.sh"
             docker build -f "$dir/Dockerfile" -t "barkcloud-${service,,}-rattle:check" .

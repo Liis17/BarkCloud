@@ -1,0 +1,193 @@
+//! What this service is told by Identity and Files: revoked sessions, tokens for services and files' limits.
+
+use crate::clock;
+use crate::failure::{self, Failure};
+use crate::jwt::Claims;
+use crate::log;
+use crate::proto::{Arguments, Message};
+use crate::rpc::{self, Target};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+
+const IDENTITY: i32 = 1;
+const FILES: i32 = 5;
+const FULL_SYNC: i64 = clock::MINUTE;
+
+#[derive(Drop, Clone)]
+struct Revocation {
+    revoked_at: Option<i64>,
+    max_session: Option<i64>,
+    expires_at: i64,
+}
+
+#[derive(Drop)]
+pub struct Access {
+    revoked: RwLock<HashMap<(i64, String), Revocation>>,
+    identity: Target,
+    files: Target,
+    credential: String,
+    /// The tokens for Identity and Files, with the times when they expire.
+    tokens: Mutex<[Option<(String, i64)>; 6]>,
+    /// Held while a token is asked for, so that only one request does.
+    exchange: Mutex<()>,
+}
+
+fn latest(one: Option<i64>, other: Option<i64>) -> Option<i64> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.max(other)),
+        (Some(one), None) => Some(one),
+        (None, other) => other,
+    }
+}
+
+impl Access {
+    pub fn new(identity: &str, files: &str, credential: String) -> Result<Access, String> {
+        Ok(Access {
+            revoked: RwLock::new(HashMap::new()),
+            identity: Target::parse(identity)?,
+            files: Target::parse(files)?,
+            credential,
+            tokens: Mutex::new([None, None, None, None, None, None]),
+            exchange: Mutex::new(()),
+        })
+    }
+
+    pub fn is_revoked(&self, claims: &Claims) -> bool {
+        let Some(user) = claims.user_id else { return false };
+        if !claims.is_user || claims.device_id.is_empty() {
+            return false;
+        }
+        let revoked = self.revoked.read();
+        let Some(entry) = revoked.get(&(user, claims.device_id.clone())) else { return false };
+        let issued_at = clock::from_unix(claims.issued_at, 0);
+        if entry.revoked_at.is_some_and(|time| issued_at <= time) {
+            return true;
+        }
+        match (entry.max_session, claims.session_id) {
+            (Some(max), Some(session)) => session <= max,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    fn cached(&self, service: i32, margin: i64) -> Option<String> {
+        let tokens = self.tokens.lock();
+        let Some(Some((token, expires_at))) = tokens.get(usize::try_from(service).unwrap_or(0)) else { return None };
+        if expires_at.wrapping_sub(margin) > clock::now() { Some(token.clone()) } else { None }
+    }
+
+    #[unconfined]
+    fn token(&self, service: i32) -> Result<String, Failure> {
+        if let Some(token) = self.cached(service, clock::MINUTE) {
+            return Ok(token);
+        }
+        let _exchange = self.exchange.lock();
+        if let Some(token) = self.cached(service, clock::MINUTE) {
+            return Ok(token);
+        }
+        let mut request = Message::new();
+        request.text(1, &self.credential);
+        request.int(2, service);
+        let path = "/barkcloud.identity.ServiceCredentialsApi/GetServiceToken";
+        let answer = match rpc::call(&self.identity, path, &[], request, Duration::from_secs(10)) {
+            Ok(answer) => answer,
+            Err(failure) => return self.cached(service, 0).ok_or(failure),
+        };
+        let Some(answer) = Arguments::read(&answer) else { return Err(malformed()) };
+        let token = answer.text(1).to_string();
+        let expires_at = answer.time(2).unwrap_or(0);
+        if let Some(place) = self.tokens.lock().get_mut(usize::try_from(service).unwrap_or(0)) {
+            *place = Some((token.clone(), expires_at));
+        }
+        Ok(token)
+    }
+
+    /// Calls a method of `FilesServerApi`.
+    #[unconfined]
+    pub fn ask_files(&self, method: &str, request: Message) -> Result<Vec<u8>, Failure> {
+        let token = self.token(FILES)?;
+        let path = format!("/barkcloud.files.FilesServerApi/{method}");
+        rpc::call_with_errors(
+            &self.files, &path, &[("x-auth-token", token.as_str())], request, Duration::from_secs(100),
+            &[failure::FILE_NOT_FOUND, failure::FILE_NOT_READY, failure::CLOUD_ACCESS_DENIED],
+        )
+    }
+
+    /// Asks for the sessions revoked since a time, or for all of them, and gives the server's time.
+    #[unconfined]
+    fn sync(&self, since: Option<i64>) -> Result<i64, Failure> {
+        let token = self.token(IDENTITY)?;
+        let mut request = Message::new();
+        request.optional_time(1, since);
+        let path = "/barkcloud.session_revocation.SessionRevocationApi/GetRevokedSessions";
+        let metadata = [("x-auth-token", token.as_str())];
+        let answer = rpc::call(&self.identity, path, &metadata, request, Duration::from_secs(10))?;
+        let Some(answer) = Arguments::read(&answer) else { return Err(malformed()) };
+        let mut revoked = self.revoked.write();
+        for session in answer.all(1) {
+            let Some(session) = Arguments::read(session) else { return Err(malformed()) };
+            let max_session = session.optional_long(5);
+            let revoked_at = if max_session.is_some() { None } else { session.time(3) };
+            let mut entry = Revocation { revoked_at, max_session, expires_at: session.time(4).unwrap_or(0) };
+            let key = (session.long(1), session.text(2).to_string());
+            if let Some(known) = revoked.get(&key) {
+                entry.revoked_at = latest(known.revoked_at, entry.revoked_at);
+                entry.max_session = latest(known.max_session, entry.max_session);
+                entry.expires_at = known.expires_at.max(entry.expires_at);
+            }
+            revoked.insert(key, entry);
+        }
+        let now = clock::now();
+        revoked.retain(|_, entry| entry.expires_at >= now);
+        Ok(answer.time(2).unwrap_or(0))
+    }
+}
+
+fn malformed() -> Failure {
+    Failure::Status(13, "The response is malformed.".to_string())
+}
+
+/// Loads the whole list before the service starts, and then keeps it up to date.
+#[unconfined]
+pub fn start(access: &Arc<Access>) -> Result<(), Failure> {
+    let mut attempt = 1u32;
+    let mut server_time = loop {
+        match access.sync(None) {
+            Ok(time) => break time,
+            Err(failure) if attempt >= 6 => return Err(failure),
+            Err(failure) => log::warning(
+                "RevocationSyncService",
+                &format!("Не удалось загрузить снимок отзывов сессий, попытка {attempt}: {}", failure.message()),
+            ),
+        }
+        thread::sleep(Duration::from_secs(1u64.wrapping_shl(attempt.wrapping_sub(1))));
+        attempt = attempt.wrapping_add(1);
+    };
+    let access = access.clone();
+    thread::spawn_endless(move || {
+        let mut last_full = clock::now();
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            let is_full = clock::now().wrapping_sub(last_full) >= FULL_SYNC;
+            let since = if is_full { None } else { Some(server_time.wrapping_sub(clock::MINUTE)) };
+            match access.sync(since) {
+                Ok(time) => {
+                    server_time = time;
+                    if is_full {
+                        last_full = clock::now();
+                    }
+                }
+                Err(failure) => log::warning(
+                    "RevocationSyncService",
+                    &format!(
+                        "Не удалось обновить отзывы сессий; сохранён предыдущий кэш: {}",
+                        failure.message()
+                    ),
+                ),
+            }
+        }
+    });
+    Ok(())
+}

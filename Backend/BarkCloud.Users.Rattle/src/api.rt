@@ -1,0 +1,150 @@
+//! Client RPCs. Only availability checks may be called anonymously.
+
+use crate::failure::Failure;
+use crate::pg::Parameter;
+use crate::proto::{Arguments, Message};
+use crate::service::{Service, Worker};
+use crate::{profile, text};
+
+use crate::{devices, edits};
+
+pub type Reply = Result<Option<Message>, Failure>;
+
+#[derive(Clone, Copy)]
+pub enum Method {
+    GetUser,
+    SetProfilePicture,
+    CheckExistUsername,
+    CheckExistEmail,
+    ChangeName,
+    ChangeUsername,
+    ChangeBio,
+    SearchUsers,
+    DeleteAccount,
+    GetPrivacySettings,
+    UpdatePrivacySettings,
+    GetDevices,
+    GetCurrentDevice,
+    RenameDevice,
+    DeleteDevice,
+    SetFirebaseToken,
+    FindByLogin,
+    AddDraftUser,
+    OverrideDraftUser,
+    ConfirmUser,
+    GetById,
+    GetUserContacts,
+    ListByIds,
+    RegisterDevice,
+    GetUserDevices,
+    DeleteUserDevice,
+    SetProfilePictureServer,
+}
+
+pub fn find(name: &str) -> Option<Method> {
+    match name {
+        "UsersApi/GetUser" => Some(Method::GetUser),
+        "UsersApi/SetProfilePicture" => Some(Method::SetProfilePicture),
+        "UsersApi/CheckExistUsername" => Some(Method::CheckExistUsername),
+        "UsersApi/CheckExistEmail" => Some(Method::CheckExistEmail),
+        "UsersApi/ChangeName" => Some(Method::ChangeName),
+        "UsersApi/ChangeUsername" => Some(Method::ChangeUsername),
+        "UsersApi/ChangeBio" => Some(Method::ChangeBio),
+        "UsersApi/SearchUsers" => Some(Method::SearchUsers),
+        "UsersApi/DeleteAccount" => Some(Method::DeleteAccount),
+        "UsersApi/GetPrivacySettings" => Some(Method::GetPrivacySettings),
+        "UsersApi/UpdatePrivacySettings" => Some(Method::UpdatePrivacySettings),
+        "UsersApi/GetDevices" => Some(Method::GetDevices),
+        "UsersApi/GetCurrentDevice" => Some(Method::GetCurrentDevice),
+        "UsersApi/RenameDevice" => Some(Method::RenameDevice),
+        "UsersApi/DeleteDevice" => Some(Method::DeleteDevice),
+        "UsersApi/SetFirebaseToken" => Some(Method::SetFirebaseToken),
+        "UsersServerApi/FindByLogin" => Some(Method::FindByLogin),
+        "UsersServerApi/AddDraftUser" => Some(Method::AddDraftUser),
+        "UsersServerApi/OverrideDraftUser" => Some(Method::OverrideDraftUser),
+        "UsersServerApi/ConfirmUser" => Some(Method::ConfirmUser),
+        "UsersServerApi/GetById" => Some(Method::GetById),
+        "UsersServerApi/GetUserContacts" => Some(Method::GetUserContacts),
+        "UsersServerApi/ListByIds" => Some(Method::ListByIds),
+        "UsersServerApi/RegisterDevice" => Some(Method::RegisterDevice),
+        "UsersServerApi/GetUserDevices" => Some(Method::GetUserDevices),
+        "UsersServerApi/DeleteUserDevice" => Some(Method::DeleteUserDevice),
+        "UsersServerApi/SetProfilePictureServer" => Some(Method::SetProfilePictureServer),
+        _ => None,
+    }
+}
+
+impl Method {
+    pub fn anonymous(self) -> bool {
+        matches!(self, Method::CheckExistEmail | Method::CheckExistUsername)
+    }
+
+    pub fn permission(self) -> Option<&'static str> {
+        match self {
+            Method::FindByLogin | Method::GetById | Method::GetUserContacts | Method::ListByIds
+            | Method::GetUserDevices => Some("users-server.read"),
+            Method::RegisterDevice | Method::DeleteUserDevice | Method::AddDraftUser | Method::OverrideDraftUser
+            | Method::ConfirmUser | Method::SetProfilePictureServer => Some("users-server.write"),
+            _ => None,
+        }
+    }
+
+    #[unconfined]
+    pub fn run(self, service: &Service, worker: &mut Worker, viewer: i64, device: &str, args: &Arguments<'_>) -> Reply {
+        service.metrics.increment(match self {
+            Method::SetProfilePicture if args.text(1).is_empty() => "profile_avatar_removals",
+            Method::GetUser | Method::GetById | Method::ListByIds => "user_lookups",
+            Method::SetProfilePicture | Method::SetProfilePictureServer => "profile_avatar_updates",
+            Method::CheckExistEmail | Method::CheckExistUsername => "existence_checks",
+            Method::ChangeName => "profile_name_updates",
+            Method::ChangeUsername => "profile_username_updates",
+            Method::ChangeBio => "profile_bio_updates",
+            Method::SearchUsers => "user_searches",
+            Method::DeleteAccount => "account_deletions",
+            Method::GetPrivacySettings => "privacy_lookups",
+            Method::UpdatePrivacySettings => "privacy_updates",
+            Method::GetDevices | Method::GetCurrentDevice | Method::GetUserDevices => "device_lookups",
+            Method::RenameDevice => "device_renames",
+            Method::DeleteDevice => "device_self_deletions",
+            Method::SetFirebaseToken => "firebase_token_updates",
+            Method::FindByLogin => "login_lookups",
+            Method::AddDraftUser => "drafts_create_requests",
+            Method::ConfirmUser => "users_confirm_requests",
+            Method::GetUserContacts => "contact_lookups",
+            Method::OverrideDraftUser => "drafts_overridden",
+            Method::RegisterDevice => "device_registrations",
+            Method::DeleteUserDevice => "device_deletions",
+        });
+        let pg = worker.connection()?;
+        match self {
+            Method::CheckExistEmail | Method::CheckExistUsername => {
+                let value = text::to_lower(args.text(1).trim());
+                let exists = if matches!(self, Method::CheckExistUsername) {
+                    service.reserved.contains(&value) || pg.query(
+                        r#"SELECT NOT "IsDraft" FROM "Users" WHERE lower("Username") = $1 LIMIT 1"#,
+                        &[Parameter::Text(&value)])?.scalar_bool()
+                } else {
+                    pg.query(r#"SELECT NOT u."IsDraft" FROM "UserContacts" c JOIN "Users" u ON u."Id" = c."UserId"
+                        WHERE lower(c."Email") = $1 LIMIT 1"#, &[Parameter::Text(&value)])?.scalar_bool()
+                };
+                let mut reply = Message::new();
+                reply.bool(1, exists);
+                Ok(Some(reply))
+            }
+            Method::GetPrivacySettings => profile::privacy(pg, viewer, None),
+            Method::UpdatePrivacySettings => {
+                let bytes = args.bytes(1);
+                let Some(settings) = Arguments::read(bytes) else {
+                    return Err(Failure::Status(13, "Malformed privacy settings".to_string()));
+                };
+                profile::privacy(pg, viewer, Some(&settings))
+            }
+            Method::GetUser | Method::GetById | Method::GetUserContacts | Method::ListByIds
+            | Method::FindByLogin | Method::SearchUsers => profile::read(pg, self, viewer, args),
+            Method::GetDevices | Method::GetCurrentDevice | Method::RenameDevice | Method::DeleteDevice
+            | Method::SetFirebaseToken | Method::RegisterDevice | Method::GetUserDevices
+            | Method::DeleteUserDevice => devices::run(pg, self, viewer, device, args),
+            _ => edits::run(service, pg, self, viewer, args),
+        }
+    }
+}

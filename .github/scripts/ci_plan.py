@@ -71,7 +71,7 @@ def service(name, dockerfile='Dockerfile.slim', extra=(), node=None):
     }
 
 
-def rattle_service(name):
+def rattle_service(name, extra=()):
     directory = f'Backend/BarkCloud.{name.capitalize()}.Rattle'
     return {
         'name': f'{name}-rattle',
@@ -79,13 +79,14 @@ def rattle_service(name):
         'project': f'{directory}/build.sh',
         'dockerfile': f'./{directory}/Dockerfile',
         'node_dir': '', 'node_version': '', 'rattle': True,
-        'sources': [f'{directory}/**', '.github/rattle/**', '.dockerignore'],
+        'sources': [f'{directory}/**', '.github/rattle/**', '.dockerignore', *extra],
     }
 
 
 SERVICES = [
     rattle_service('configuration'),
     rattle_service('files'),
+    rattle_service('users', extra=('Backend/BarkCloud.Files.Rattle/src/**',)),
     service('configuration'),
     service('files'),
     service('identity'),

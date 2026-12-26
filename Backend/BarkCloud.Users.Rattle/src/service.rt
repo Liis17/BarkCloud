@@ -1,0 +1,318 @@
+//! gRPC over the HTTP/2 connections: the queue of calls, the threads that answer them, and their statuses.
+
+use crate::api;
+use crate::access::Access;
+use crate::bus::Bus;
+use crate::failure::Failure;
+use crate::hpack::{self, Request};
+use crate::http2::{self, Client, Response};
+use crate::log;
+use crate::metrics::Metrics;
+use crate::pg::{self, Connection};
+use crate::proto::Arguments;
+use std::collections::VecDeque;
+use crate::jwt::Verifier;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const PREFIX: &str = "/barkcloud.users.";
+const PREFIX_SIZE: usize = 5;
+/// How many calls use the database at a time.
+const WORKERS: usize = 32;
+const STACK_SIZE: usize = 524_288;
+/// `BaseGrpcException`'s own code, which any unexpected failure gets.
+const UNEXPECTED: &str = "BDF4009D-24D0-4E0C-A10C-AEF33E0D0022";
+
+const UNKNOWN: u8 = 2;
+const RESOURCE_EXHAUSTED: u8 = 8;
+const UNIMPLEMENTED: u8 = 12;
+const INTERNAL: u8 = 13;
+
+/// A request that came whole.
+#[derive(Drop)]
+pub struct Job {
+    pub client: Arc<Client>,
+    pub stream: u32,
+    pub request: Request,
+    pub body: Vec<u8>,
+    pub is_too_long: bool,
+}
+
+#[derive(Drop)]
+pub struct Service {
+    pub access: Option<Arc<Access>>,
+    pub bus: Bus,
+    verifier: Option<Verifier>,
+    pub reserved: Vec<String>,
+    pub metrics: Arc<Metrics>,
+    pub database: pg::Settings,
+    jobs: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+}
+
+/// A thread's connection to the database, which opens when it is first needed.
+#[derive(Drop)]
+pub struct Worker {
+    pub database: pg::Settings,
+    connection: Option<Connection>,
+}
+
+impl Worker {
+    #[unconfined]
+    pub fn connection(&mut self) -> Result<&mut Connection, Failure> {
+        if self.connection.is_none() {
+            self.connection = Some(Connection::open(&self.database)?);
+        }
+        match &mut self.connection {
+            Some(connection) => Ok(connection),
+            None => Err(Failure::Lost("Failed to connect".to_string())),
+        }
+    }
+
+    /// Ends what the last call left open.
+    #[unconfined]
+    fn reset(&mut self) {
+        let is_broken = match &mut self.connection {
+            Some(connection) => {
+                connection.reset();
+                connection.is_broken()
+            }
+            None => false,
+        };
+        if is_broken {
+            self.connection = None;
+        }
+    }
+}
+
+/// An error status, and whether `x-error-code` goes with it.
+#[derive(Drop)]
+struct Refusal {
+    status: u8,
+    message: String,
+    code: Option<&'static str>,
+}
+
+fn refusal(status: u8, message: &str) -> Refusal {
+    Refusal { status, message: message.to_string(), code: None }
+}
+
+/// `grpc-message` is ASCII, with the other bytes percent-encoded.
+fn percent_encode(message: &str) -> String {
+    let mut encoded = String::new();
+    for byte in message.as_bytes() {
+        if matches!(*byte, b' '..=b'~') && *byte != b'%' {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    encoded
+}
+
+fn respond_with_status(job: &Job, status: u16) {
+    let head = http2::response_head(status);
+    job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+}
+
+/// The bytes of the only message in a request.
+fn message_in(job: &Job) -> Result<&[u8], Refusal> {
+    if job.is_too_long {
+        let message = "Received message exceeds the maximum configured message size.";
+        return Err(refusal(RESOURCE_EXHAUSTED, message));
+    }
+    let Some((prefix, message)) = job.body.split_at_checked(PREFIX_SIZE) else {
+        return Err(refusal(INTERNAL, "Incomplete message."));
+    };
+    let [is_compressed, a, b, c, d] = prefix else { return Err(refusal(INTERNAL, "Incomplete message.")) };
+    if *is_compressed != 0 {
+        return Err(refusal(UNIMPLEMENTED, "Compressed messages are not supported."));
+    }
+    let length = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX);
+    match message.get(..length) {
+        Some(message) => Ok(message),
+        None => Err(refusal(INTERNAL, "Incomplete message.")),
+    }
+}
+
+fn milliseconds_since(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_millis()).unwrap_or(0)
+}
+
+impl Service {
+    pub fn new(access: Option<Arc<Access>>, bus: Bus, verifier: Option<Verifier>, reserved: Vec<String>, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
+        Service { access, bus, verifier, reserved, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    }
+
+    fn new_worker(&self) -> Worker {
+        Worker { database: self.database.clone(), connection: None }
+    }
+
+    /// Takes a request from a connection's reader, which doesn't wait for the answer.
+    #[unconfined]
+    pub fn accept(&self, job: Job) {
+        self.jobs.lock().push_back(job);
+        self.changed.notify_one();
+    }
+
+    #[unconfined]
+    fn next_job(&self) -> Job {
+        loop {
+            let mut jobs = self.jobs.lock();
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            let listener = self.changed.listen();
+            jobs.unlock();
+            listener.wait();
+        }
+    }
+
+    #[unconfined]
+    fn work(&self) {
+        let mut worker = self.new_worker();
+        loop {
+            let job = self.next_job();
+            self.answer(&job, &mut worker);
+            worker.reset();
+        }
+    }
+
+    #[unconfined]
+    fn answer(&self, job: &Job, worker: &mut Worker) {
+        let path = job.request.path();
+        if !job.request.get("content-type").unwrap_or("").starts_with("application/grpc") {
+            respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
+            return;
+        }
+        if job.request.get(":method") != Some("POST") {
+            respond_with_status(job, 405);
+            return;
+        }
+
+        let mut head = http2::response_head(200);
+        hpack::encode(&mut head, "content-type", "application/grpc");
+        match self.call(job, path, worker) {
+            Ok(body) => {
+                let mut tail = Vec::new();
+                hpack::encode(&mut tail, "grpc-status", "0");
+                job.client.respond(job.stream, Response { head, body, tail });
+            }
+            Err(refusal) if refusal.status == 16 => {
+                let mut head = http2::response_head(401);
+                hpack::encode(&mut head, "www-authenticate", &refusal.message);
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+            Err(refusal) if refusal.status == 7 => respond_with_status(job, 403),
+            Err(refusal) => {
+                hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
+                hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
+                if let Some(code) = refusal.code {
+                    hpack::encode(&mut head, "x-error-code", code);
+                }
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+        }
+    }
+
+    /// Gives the response's message with its prefix.
+    #[unconfined]
+    fn call(&self, job: &Job, path: &str, worker: &mut Worker) -> Result<Vec<u8>, Refusal> {
+        let Some(name) = path.strip_prefix(PREFIX) else {
+            return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
+        };
+        let Some(method) = api::find(name) else {
+            return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
+        };
+        let mut device = String::new();
+        let viewer = if method.anonymous() {
+            0
+        } else {
+            let token = job.request.get("x-auth-token").or_else(|| {
+                job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
+            });
+            let Some(token) = token else { return Err(refusal(16, "Bearer")) };
+            let Some(claims) = self.verifier.as_ref().and_then(|v| v.verify(token.trim())) else {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
+            };
+            let id = claims.user_id.unwrap_or(0);
+            if self.access.as_ref().is_some_and(|access| access.is_revoked(&claims)) {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
+            }
+            if let Some(permission) = method.permission() {
+                let known = matches!(claims.service_id.as_str(),
+                    "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7");
+                if !claims.is_service || !known || claims.target_service.as_str() != "2"
+                    || !claims.permissions.as_ref().is_some_and(|p| p.split(' ').any(|item| item == permission)) {
+                    return Err(refusal(7, "Permission denied"));
+                }
+            } else if !claims.is_user || id <= 0 {
+                return Err(refusal(7, "Permission denied"));
+            }
+            device = claims.device_id.clone();
+            id
+        };
+        for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
+            let encoded = job.request.get(field).unwrap_or("");
+            if !encoded.is_empty() && (encoded.len() % 4 != 0 || crate::crypto::from_base64(encoded).is_none()) {
+                return Err(Refusal {
+                    status: UNKNOWN,
+                    message: "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.".to_string(),
+                    code: Some(UNEXPECTED),
+                });
+            }
+        }
+        let Some(arguments) = Arguments::read(message_in(job)?) else {
+            return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
+        };
+
+        self.metrics.increment("grpc_requests_total");
+        let start = Instant::now();
+        let result = method.run(self, worker, viewer, &device, &arguments);
+        let succeeded = matches!(&result, Ok(Some(_)));
+        match method {
+            api::Method::AddDraftUser => self.metrics.increment(if succeeded { "drafts_created" } else { "drafts_create_errors" }),
+            api::Method::ConfirmUser => self.metrics.increment(if succeeded { "users_confirmed" } else { "users_confirm_errors" }),
+            _ => {}
+        }
+        self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
+        match result {
+            Ok(Some(message)) => Ok(message.into_framed()),
+            Ok(None) => Err(Refusal {
+                status: 9,
+                message: "Пользователь не найден".to_string(),
+                code: Some("A4DAB334-1067-4838-A782-C4257DC838F7"),
+            }),
+            Err(failure) => {
+                if let Failure::Refused(reason) = &failure {
+                    self.metrics.increment("grpc_requests_failed");
+                    return Err(Refusal { status: 9, message: reason.message.to_string(), code: Some(reason.code) });
+                }
+                if let Failure::Status(status, detail) = &failure {
+                    return Err(refusal(*status, detail));
+                }
+                self.metrics.increment("grpc_requests_errors");
+                let message = failure.message();
+                log::error(
+                    "ServerExceptionInterceptor",
+                    &format!("КРИТИЧЕСКАЯ ОШИБКА при вызове {path}. {message}"),
+                );
+                Err(Refusal { status: UNKNOWN, message, code: Some(UNEXPECTED) })
+            }
+        }
+    }
+}
+
+#[unconfined]
+pub fn start_workers(service: &Arc<Service>) {
+    for _ in 0..WORKERS {
+        let service = service.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || service.work());
+    }
+}
+
+#[unconfined]
+pub fn accept(service: &Service, job: Job) {
+    service.accept(job);
+}

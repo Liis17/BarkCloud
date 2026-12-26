@@ -1,4 +1,4 @@
-//! The server's side of HTTP/2 without TLS, from RFC 9113, as far as unary gRPC calls need it.
+//! The server's side of HTTP/2 without TLS, from RFC 9113, for unary and bidirectional gRPC calls.
 //!
 //! Each connection has a thread that reads. Whoever has a response writes it, under the connection's lock.
 
@@ -139,12 +139,50 @@ impl Sending {
             self.window = self.window.saturating_sub(signed(count));
             stream.window = stream.window.saturating_sub(signed(count));
         }
+        if tail.is_empty() {
+            stream.rest = None;
+            return false;
+        }
         put_headers(out, tail.as_slice(), id, END_STREAM, self.frame_size);
         true
     }
 }
 
 impl Client {
+    /// A streaming call can receive more requests before its response window opens.
+    #[unconfined]
+    fn send_part(&self, id: u32, first: bool, bytes: &[u8], end: bool) -> bool {
+        let mut sending = self.sending.lock();
+        let size = sending.frame_size;
+        let Some(stream) = sending.streams.get_mut(&id) else { return false };
+        let mut out = Vec::new();
+        if first {
+            let mut head = response_head(200);
+            hpack::encode(&mut head, "content-type", "application/grpc");
+            put_headers(&mut out, &head, id, 0, size);
+        }
+        if stream.rest.is_none() {
+            stream.rest = Some((Vec::new(), 0, Vec::new()));
+        }
+        let Some((body, sent, tail)) = &mut stream.rest else { return false };
+        if body.len().saturating_add(bytes.len()) > MAX_BODY {
+            *body = body.get(*sent..).unwrap_or(&[]).to_vec();
+            *sent = 0;
+            if body.len().saturating_add(bytes.len()) > MAX_BODY {
+                return false;
+            }
+        }
+        body.extend_from_slice(bytes);
+        if end {
+            hpack::encode(tail, "grpc-status", "0");
+        }
+        if sending.advance(id, &mut out) {
+            sending.streams.remove(&id);
+        }
+        self.write(&mut sending, &out);
+        true
+    }
+
     /// Answers a stream. It does nothing if the client gave up on it.
     #[unconfined]
     pub fn respond(&self, id: u32, response: Response) {
@@ -294,9 +332,14 @@ impl Client {
     }
 }
 
+pub type Handler = fn(&[u8]) -> Vec<u8>;
+type Route = fn(&Request) -> Option<Handler>;
+
 /// A request whose end hasn't come yet.
 #[derive(Drop)]
 struct Incoming {
+    handler: Option<Handler>,
+    first: bool,
     request: Request,
     body: Vec<u8>,
     is_too_long: bool,
@@ -304,6 +347,7 @@ struct Incoming {
 
 #[derive(Drop)]
 struct Connection {
+    route: Option<Route>,
     client: Arc<Client>,
     app: Arc<App>,
     decoder: Decoder,
@@ -417,7 +461,8 @@ impl Connection {
             self.client.reset(id, REFUSED_STREAM);
             return Ok(());
         }
-        self.incoming.insert(id, Incoming { request, body: Vec::new(), is_too_long: false });
+        let handler = match self.route { Some(route) => route(&request), None => None };
+        self.incoming.insert(id, Incoming { first: true, handler, request, body: Vec::new(), is_too_long: false });
         if end != 0 {
             self.end_request(id);
         }
@@ -445,6 +490,30 @@ impl Connection {
         if !incoming.is_too_long {
             incoming.body.extend_from_slice(data);
         }
+        if let Some(handler) = incoming.handler {
+            let mut reader = Reader::new(&incoming.body);
+            let mut rest = reader.rest();
+            while let Some(flag) = reader.byte() && let Some(size) = reader.u32() {
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                if flag != 0 || size > MAX_BODY {
+                    incoming.is_too_long = true;
+                    break;
+                }
+                let Some(message) = reader.take(size) else { break };
+                if !self.client.send_part(id, incoming.first, &handler(message), false) {
+                    incoming.is_too_long = true;
+                    break;
+                }
+                incoming.first = false;
+                rest = reader.rest();
+            }
+            if rest.len() != incoming.body.len() {
+                incoming.body = rest.to_vec();
+            }
+            if flags & END_STREAM == 0 && !incoming.is_too_long && !payload.is_empty() {
+                self.client.send(WINDOW_UPDATE, 0, id, &u32::try_from(payload.len()).unwrap_or(0).to_be_bytes());
+            }
+        }
         if incoming.is_too_long || flags & END_STREAM != 0 {
             self.end_request(id);
         }
@@ -454,7 +523,13 @@ impl Connection {
     #[unconfined]
     fn end_request(&mut self, id: u32) {
         if let Some(incoming) = self.incoming.remove(&id) {
-            let Incoming { request, body, is_too_long } = incoming;
+            let Incoming { handler, first, request, body, is_too_long } = incoming;
+            if handler.is_some() {
+                if is_too_long || !body.is_empty() || !self.client.send_part(id, first, &[], true) {
+                    self.client.reset(id, PROTOCOL_ERROR);
+                }
+                return;
+            }
             let job = service::Job { client: self.client.clone(), stream: id, request, body, is_too_long };
             service::accept(&self.app, job);
         }
@@ -531,7 +606,7 @@ impl Connection {
 }
 
 #[unconfined]
-fn serve(socket: TcpStream, app: Arc<App>) {
+fn serve(socket: TcpStream, app: Arc<App>, route: Option<Route>) {
     let _ = socket.set_nodelay(true);
     let _ = socket.set_read_timeout(Some(IDLE));
     let _ = socket.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -553,6 +628,7 @@ fn serve(socket: TcpStream, app: Arc<App>) {
     client.send(WINDOW_UPDATE, 0, 0, &CONNECTION_WINDOW.to_be_bytes());
 
     let mut connection = Connection {
+        route,
         client: client.clone(),
         app,
         decoder: Decoder::new(),
@@ -572,12 +648,12 @@ fn serve(socket: TcpStream, app: Arc<App>) {
 
 /// Accepts connections until the process ends.
 #[unconfined]
-pub fn listen(listener: &TcpListener, app: &Arc<App>) {
+pub fn listen(listener: &TcpListener, app: &Arc<App>, route: Option<Route>) {
     loop {
         match listener.accept() {
             Ok((socket, _)) => {
                 let app = app.clone();
-                thread::spawn_detached_with_stack(STACK_SIZE, move || serve(socket, app));
+                thread::spawn_detached_with_stack(STACK_SIZE, move || serve(socket, app, route));
             }
             // Most likely there are too many open files, so give the others time to close theirs.
             Err(_) => thread::sleep(Duration::from_millis(20)),

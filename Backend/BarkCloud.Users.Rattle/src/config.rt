@@ -1,0 +1,153 @@
+//! The settings: those that the Configuration service gives, then the environment, then the defaults.
+
+use crate::failure::Failure;
+use crate::proto::{Arguments, Message};
+use crate::rpc::{self, DEADLINE_EXCEEDED, Target, UNAVAILABLE};
+use crate::{log, text};
+use std::collections::BTreeMap;
+use std::env;
+use std::thread;
+use std::time::Duration;
+
+const USERS: i32 = 2;
+const MAX_ATTEMPTS: i32 = 5;
+const DEFAULTS: [(&str, &str); 2] = [
+    ("RunSettings:Port", "57004"),
+    ("ConfigurationServiceAddr", "http://localhost:7003"),
+];
+
+/// Names compare without their case, so they are found by their lowercase, but are kept as they were written.
+#[derive(Drop)]
+pub struct Config {
+    values: BTreeMap<String, (String, String)>,
+}
+
+#[unconfined]
+pub fn variable(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+impl Config {
+    #[unconfined]
+    fn new() -> Config {
+        let mut config = Config { values: BTreeMap::new() };
+        for (name, value) in DEFAULTS {
+            config.set(name, value);
+        }
+        for (name, value) in env::vars() {
+            config.set(&name.replace("__", ":"), &value);
+        }
+        config
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        self.values.insert(text::to_lower(name), (name.to_string(), value.to_string()));
+    }
+
+    pub fn get(&self, name: &str) -> Option<String> {
+        match self.values.get(text::to_lower(name).as_str()) {
+            Some((_, value)) => Some(value.clone()),
+            None => None,
+        }
+    }
+
+    pub fn text(&self, name: &str) -> String {
+        self.get(name).unwrap_or(String::new())
+    }
+
+    #[unconfined]
+    fn load(&mut self) -> Result<(), String> {
+        let address = match variable("CONFIGURATION_SERVICE_URL") {
+            Some(address) => address,
+            None => self.text("ConfigurationServiceAddr"),
+        };
+        let source = Source {
+            target: Target::parse(&address)?,
+            key: variable("CONFIGURATION_ACCESS_KEY").unwrap_or(String::new()),
+        };
+        source.wait(&address)?;
+
+        let mut request = Message::new();
+        request.int(1, USERS);
+        let answer = source.ask("GetConfiguration", request, 100).map_err(|failure| failure.message())?;
+        let Some(answer) = Arguments::read(&answer) else { return Err("GetConfiguration: malformed".to_string()) };
+        for item in answer.all(1) {
+            let Some(item) = Arguments::read(item) else { continue };
+            let mut name = item.text(1).to_string();
+            if !text::is_blank(item.text(2)) {
+                name.push(':');
+                name.push_str(item.text(2));
+            }
+            self.set(&name, item.text(3));
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Source {
+    target: Target,
+    key: String,
+}
+
+impl Source {
+    #[unconfined]
+    fn ask(&self, method: &str, message: Message, seconds: u64) -> Result<Vec<u8>, Failure> {
+        let path = format!("/barkcloud.configuration.ConfigurationApi/{method}");
+        let metadata = [("x-config-access-key", self.key.as_str())];
+        let metadata = if self.key.is_empty() { &[] } else { metadata.as_slice() };
+        rpc::call(&self.target, &path, metadata, message, Duration::from_secs(seconds))
+    }
+
+    #[unconfined]
+    fn wait(&self, address: &str) -> Result<(), String> {
+        let mut attempt = 1i32;
+        loop {
+            let reason = match self.ask("GetReadiness", Message::new(), 2) {
+                Ok(answer) => {
+                    if Arguments::read(&answer).is_some_and(|answer| answer.bool(1)) {
+                        return Ok(());
+                    }
+                    "Configuration ещё не завершил инициализацию"
+                }
+                Err(Failure::Status(UNAVAILABLE, _)) => "Unavailable",
+                Err(Failure::Status(DEADLINE_EXCEEDED, _)) => "DeadlineExceeded",
+                Err(failure) => {
+                    return Err(format!(
+                        "[Users] Проверка готовности Configuration ({address}) завершилась ошибкой: {}. \
+                         Проверьте bootstrap-ключ и версию Configuration.",
+                        failure.message()
+                    ));
+                }
+            };
+            if attempt == MAX_ATTEMPTS {
+                return Err(format!(
+                    "[Users] Configuration ({address}) не готов после {MAX_ATTEMPTS} проверок. \
+                     Последняя причина: {reason}."
+                ));
+            }
+            log::warning(
+                "Program",
+                &format!(
+                    "Configuration ({address}): {reason} (попытка {attempt}/{MAX_ATTEMPTS}). Повтор через 5 с."
+                ),
+            );
+            thread::sleep(Duration::from_secs(5));
+            attempt = attempt.saturating_add(1);
+        }
+    }
+}
+
+/// The error is what the original writes to the log before it stops.
+#[unconfined]
+pub fn load() -> Result<Config, String> {
+    let mut config = Config::new();
+    if variable("USERS_TEST_LOCAL").as_deref() != Some("1") {
+        config.load()?;
+    }
+    if let Some(port) = variable("SERVICE_PORT") && text::parse_int(&port).is_some_and(|p| p > 0) {
+        config.set("RunSettings:Port", &port);
+    }
+    Ok(config)
+}
