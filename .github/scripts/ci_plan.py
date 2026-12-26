@@ -87,6 +87,10 @@ SERVICES = [
     rattle_service('configuration'),
     rattle_service('files'),
     rattle_service('users', extra=('Backend/BarkCloud.Files.Rattle/src/**',)),
+    rattle_service('transcoder', extra=tuple(
+        f'Backend/BarkCloud.Files.Rattle/src/{module}.rt'
+        for module in ('crypto', 'failure', 'http', 'json', 'text')
+    )),
     service('configuration'),
     service('files'),
     service('identity'),

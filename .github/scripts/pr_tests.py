@@ -74,7 +74,7 @@ def select(paths, projects=None):
         if path in SELECTOR_FILES:
             return dict.fromkeys(SUITES, True), None
         if path.startswith(('Backend/BarkCloud.Configuration.Rattle/', 'Backend/BarkCloud.Files.Rattle/',
-                            'Backend/BarkCloud.Users.Rattle/')):
+                            'Backend/BarkCloud.Users.Rattle/', 'Backend/BarkCloud.Transcoder.Rattle/')):
             selected['scripts'] = True
             continue
         users = {name for name, (_, _, inputs) in projects.items() if depends(path, inputs)}

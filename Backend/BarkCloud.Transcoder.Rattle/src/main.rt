@@ -1,0 +1,216 @@
+#![targets("x86_64-linux")]
+mod crypto;
+mod failure;
+mod http;
+mod json;
+mod runner;
+mod text;
+mod web;
+
+use json::Json;
+use std::{env, fs, thread};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Drop)]
+struct Job {
+    id: String,
+    generation: i64,
+    status: &'static str,
+    progress: i32,
+    error: Option<String>,
+    cancel: bool,
+}
+
+impl Job {
+    fn snapshot(&self) -> String {
+        Json::Object(vec![
+            ("id".to_string(), Json::Text(self.id.clone())),
+            ("generation".to_string(), Json::Number(self.generation.to_string())),
+            ("status".to_string(), Json::Text(self.status.to_string())),
+            ("progress".to_string(), Json::Number(self.progress.to_string())),
+            ("error".to_string(), self.error.clone().map(Json::Text).unwrap_or(Json::Null)),
+        ]).show()
+    }
+}
+
+#[derive(Drop)]
+struct Manager {
+    current: Mutex<Option<Arc<Mutex<Job>>>>,
+    runtime: String,
+    root: String,
+    token: String,
+    threads: i32,
+}
+
+#[unconfined]
+fn identifier() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = std::os::linux::getrandom(&mut bytes, 0);
+    let mut id = String::new();
+    for (i, byte) in bytes.iter().enumerate() {
+        let b = match i { 6 => (*byte & 15) | 64, 8 => (*byte & 63) | 128, _ => *byte };
+        id.push_str(&format!("{b:02x}"));
+    }
+    id
+}
+
+fn argument(message: &str) -> String {
+    format!("{message} (Parameter 'relativePath')")
+}
+
+// A link can point to a new output. Resolve its parent before checking the volume boundary.
+#[unconfined]
+fn link_target(path: &str) -> Option<String> {
+    if let Ok(target) = fs::canonicalize(path) {
+        return Some(target.as_path().to_str()?.to_string());
+    }
+    let link = fs::read_link(path).ok()?;
+    let name = link.as_path().to_str()?;
+    let (dir, _) = path.rsplit_once('/')?;
+    let target = if name.starts_with('/') { name.to_string() } else { format!("{dir}/{name}") };
+    let (parent, leaf) = target.rsplit_once('/')?;
+    if leaf.is_empty() || leaf == "." || leaf == ".." { return None; }
+    let parent = fs::canonicalize(parent).ok()?;
+    let parent = parent.as_path().to_str()?;
+    let target = format!("{parent}/{leaf}");
+    match fs::symlink_metadata(target.as_str()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(target),
+        _ => None,
+    }
+}
+
+#[unconfined]
+fn resolve(root: &str, relative: Option<&str>) -> Result<String, String> {
+    let relative = relative.ok_or_else(|| argument("Value cannot be null."))?;
+    if relative.trim().is_empty() {
+        return Err(argument("The value cannot be an empty string or composed entirely of whitespace."));
+    }
+    let path = relative.replace("\\", "/");
+    if path.starts_with('/') || path.contains('\0') ||
+        (path.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic()) && path.as_bytes().get(1) == Some(&b':')) {
+        return Err(argument("Путь должен быть относительным."));
+    }
+    let mut full = root.to_string();
+    for segment in path.split('/') {
+        if segment.is_empty() { continue; }
+        if segment == "." || segment == ".." || segment.contains(':') {
+            return Err(argument("Путь содержит недопустимый сегмент."));
+        }
+        full.push('/');
+        full.push_str(segment);
+        if fs::symlink_metadata(full.as_str()).is_ok_and(|info| info.file_type().is_symlink()) {
+            full = link_target(&full).ok_or_else(|| argument("Не удалось разрешить символическую ссылку."))?;
+            if full != root && !full.starts_with(&format!("{root}/")) {
+                return Err(argument("Путь выходит за пределы рабочей папки."));
+            }
+        }
+    }
+    Ok(full)
+}
+
+impl Manager {
+    #[unconfined]
+    fn start(&self, input: Option<&str>, output: Option<&str>, height: i32, generation: i64) -> Result<Option<(String, String)>, String> {
+        if generation < 1 {
+            return Err("Поколение задания должно быть положительным. (Parameter 'Generation')".to_string());
+        }
+        if runner::crf(height).is_none() {
+            return Err("Высота не входит в поддерживаемую лестницу. (Parameter 'Height')".to_string());
+        }
+        let mut current = self.current.lock();
+        if current.as_ref().is_some_and(|job| job.lock().status == "running") {
+            return Ok(None);
+        }
+        let source = resolve(&self.root, input)?;
+        if !fs::metadata(source.as_str()).is_ok_and(|info| info.is_file()) {
+            return Err("Входной файл не найден.".to_string());
+        }
+        let target = resolve(&self.root, output)?;
+        if fs::metadata(target.as_str()).is_ok_and(|info| info.is_dir()) {
+            return Err(argument("Путь выходного файла указывает на каталог."));
+        }
+        let (parent, _) = target.rsplit_once('/').ok_or(argument("Не удалось определить каталог выходного файла."))?;
+        fs::create_dir_all(parent).map_err(|_| argument("Не удалось создать каталог выходного файла."))?;
+        let target = resolve(&self.root, output)?;
+        let id = identifier();
+        let job = Job { id: id.clone(), generation, status: "running", progress: 0, error: None, cancel: false };
+        let initial = job.snapshot();
+        let job = Arc::new(Mutex::new(job));
+        let runtime = self.runtime.clone();
+        let threads = self.threads;
+        let _ = fs::remove_file(format!("{runtime}/cancel").as_str());
+        *current = Some(job.clone());
+        thread::spawn_detached_with_stack(1048576, move || {
+            let result = runner::run(&job, &runtime, &source, &target, height, threads);
+            let mut state = job.lock();
+            if state.cancel {
+                state.status = "cancelled";
+            } else if let Err(error) = result {
+                state.status = "failed";
+                state.error = Some(error);
+            } else {
+                state.progress = 100;
+                state.status = "completed";
+            }
+        });
+        Ok(Some((id, initial)))
+    }
+
+    #[unconfined]
+    fn get(&self, id: Option<&str>, cancel: bool) -> Option<String> {
+        let job = self.current.lock().as_ref()?.clone();
+        loop {
+            let mut state = job.lock();
+            if id.is_some_and(|key| key != state.id.as_str()) { return None; }
+            if !cancel || state.status != "running" { return Some(state.snapshot()); }
+            if !state.cancel {
+                state.cancel = true;
+                let _ = fs::File::create(format!("{}/cancel", self.runtime).as_str());
+            }
+            state.unlock();
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let token = env::var("TRANSCODER_TOKEN").unwrap_or(String::new());
+    if token.trim().is_empty() { eprintln!("Не задан обязательный TRANSCODER_TOKEN."); return 1; }
+    let raw = env::var("TRANSCODER_THREADS").unwrap_or(String::new());
+    let threads = if raw.trim().is_empty() { 2 } else { raw.trim().parse::<i32>().unwrap_or(0) };
+    if threads < 1 || threads > 64 { eprintln!("TRANSCODER_THREADS должен быть числом от 1 до 64."); return 1; }
+    let Ok(runtime) = env::var("TRANSCODER_RUNTIME") else { return 1 };
+    if fs::create_dir_all("/mnt/transcode").is_err() { return 1; }
+    let Ok(root) = fs::canonicalize("/mnt/transcode") else { return 1 };
+    let Some(root) = root.as_path().to_str() else { return 1 };
+    let service = Arc::new(Manager { current: Mutex::new(None), runtime, token, threads, root: root.to_string() });
+    let ports = env::var("ASPNETCORE_HTTP_PORTS").unwrap_or("8080".to_string());
+    let mut listeners = Vec::new();
+    for port in ports.split(';') {
+        if port.trim().is_empty() { continue; }
+        let Ok(port) = port.trim().parse::<u16>() else { return 1 };
+        let binding = TcpListener::bind(format!("[::]:{port}").as_str())
+            .or_else(|_| TcpListener::bind(format!("0.0.0.0:{port}").as_str()));
+        let Ok(listener) = binding else { return 1 };
+        listeners.push(listener);
+    }
+    let Some(primary) = listeners.pop() else { return 1 };
+    for listener in listeners {
+        let service = service.clone();
+        thread::spawn_endless(move || listen(listener, service));
+    }
+    listen(primary, service)
+}
+
+#[unconfined]
+fn listen(listener: TcpListener, service: Arc<Manager>) -> ! {
+    loop {
+        if let Ok((socket, _)) = listener.accept() {
+            let service = service.clone();
+            thread::spawn_detached_with_stack(1048576, move || web::serve(&service, socket));
+        }
+    }
+}

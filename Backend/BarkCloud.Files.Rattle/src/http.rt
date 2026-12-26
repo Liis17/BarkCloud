@@ -75,7 +75,7 @@ impl Stream {
 
     /// A line without its end.
     #[unconfined]
-    fn line(&mut self) -> Option<String> {
+    pub fn line(&mut self) -> Option<String> {
         let mut searched = 0usize;
         loop {
             let found = {
