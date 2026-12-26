@@ -5,7 +5,7 @@ namespace BarkCloud.Builder.Tests;
 public sealed class MigrationScriptWriterTests
 {
     [Fact]
-    public void WriteTo_CopiesMigrationAndIsolationScriptsIntoDeploymentOutput()
+    public void WriteTo_CopiesDeploymentArtifactsIntoOutput()
     {
         var directory = Path.Combine(Path.GetTempPath(), "barkcloud-script-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -16,6 +16,7 @@ public sealed class MigrationScriptWriterTests
             foreach (var (resourceName, fileName) in new[]
                      {
                          ("BarkCloud.Builder.migrate-secrets.sh", "migrate-secrets.sh"),
+                         ("BarkCloud.Builder.update", "update"),
                          ("BarkCloud.Builder.provision-isolation.sh", "provision-isolation.sh"),
                          ("BarkCloud.Builder.provision-postgres.sql", "provision-postgres.sql"),
                          ("BarkCloud.Builder.provision-postgres-ownership.sql", "provision-postgres-ownership.sql"),

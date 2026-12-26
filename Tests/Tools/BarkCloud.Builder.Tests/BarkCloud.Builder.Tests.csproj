@@ -16,6 +16,7 @@
     <Compile Include="../../../Tools/BarkCloud.Builder/JwtKeyFileWriter.cs" Link="JwtKeyFileWriter.cs" />
     <Compile Include="../../../Tools/BarkCloud.Builder/MigrationScriptWriter.cs" Link="MigrationScriptWriter.cs" />
     <EmbeddedResource Include="../../../Backend/migrate-secrets.sh" LogicalName="BarkCloud.Builder.migrate-secrets.sh" />
+    <EmbeddedResource Include="../../../Backend/update" LogicalName="BarkCloud.Builder.update" />
     <EmbeddedResource Include="../../../Backend/provision-isolation.sh" LogicalName="BarkCloud.Builder.provision-isolation.sh" />
     <EmbeddedResource Include="../../../Backend/provision-postgres.sql" LogicalName="BarkCloud.Builder.provision-postgres.sql" />
     <EmbeddedResource Include="../../../Backend/provision-postgres-ownership.sql" LogicalName="BarkCloud.Builder.provision-postgres-ownership.sql" />

@@ -29,6 +29,10 @@ For a later service-password rotation, stop the applications, update the corresp
 
 Rollback after provisioning requires stopping applications and restoring the previous compose file, `.env`, backend images, PostgreSQL backup, and RabbitMQ backup/definitions as a coordinated set. Restoring images alone is insufficient. Existing Identity refresh-session rows are not deleted by this migration; validate session behavior under the selected rollback/upgrade state rather than assuming they were invalidated.
 
+## Routine image updates after provisioning
+
+Run `./update` beside `docker-compose.yml` and `.env`. If the files came from Windows, run `chmod +x ./update` once. The script pulls published images, rebuilds local Lognara wrappers with fresh base images and agent downloads, then runs `docker compose up -d`. It keeps the configured tags. A failed pull or build stops the update before containers are recreated.
+
 ## Trust boundary and smoke checks
 
 Configuration is the trusted secrets authority and receives the service passwords needed to seed service-scoped settings. The Web container remains a trusted administrator: it intentionally receives the full `.env`, runs as root, and mounts `/var/run/docker.sock`. This deployment does not isolate Web compromise from infrastructure administration.

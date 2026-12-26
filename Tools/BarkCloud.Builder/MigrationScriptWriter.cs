@@ -8,6 +8,7 @@ internal static class MigrationScriptWriter
     internal const string ResourceName = "BarkCloud.Builder.migrate-secrets.sh";
     private static readonly (string ResourceName, string FileName)[] DeploymentArtifacts =
     [
+        ("BarkCloud.Builder.update", "update"),
         ("BarkCloud.Builder.provision-isolation.sh", "provision-isolation.sh"),
         ("BarkCloud.Builder.provision-postgres.sql", "provision-postgres.sql"),
         ("BarkCloud.Builder.provision-postgres-ownership.sql", "provision-postgres-ownership.sql"),
