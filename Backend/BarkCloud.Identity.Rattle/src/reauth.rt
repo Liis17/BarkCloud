@@ -25,8 +25,28 @@ pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args
         3 if args.text(3).is_empty() => None,
         _ => return Err(Failure::Refused(REQUIRED)),
     };
-    if !args.text(3).is_empty() || !args.text(5).is_empty() {
+    if !args.text(5).is_empty() {
         return Err(Failure::Status(12,"Method is unimplemented.".to_string()));
+    }
+    if !args.text(3).is_empty() {
+        crate::password::verify(pg,sessions,user,args.text(3))?;
+        let factor = crate::password::factor(pg,sessions,user,args.text(4))?;
+        let token = permission_token(sessions)?;
+        let hash = crypto::sha256(token.as_bytes());
+        passkeys::lock(pg,user)?;
+        if active_version(pg,user,sid)? != version { return Err(Failure::Refused(REQUIRED)); }
+        crate::password::consume(pg,user,factor)?;
+        let now = clock::now();
+        cleanup(pg,now)?;
+        pg.execute(r#"INSERT INTO "ReauthPermissions" ("Id","UserId","SessionId","Action","CredentialId","SecurityStateVersion",
+            "Status","CreatedAt","ExpiresAt","PermissionTokenHash") VALUES ($1,$2,$3,$4,$5,$6,2,$7,$8,$9)"#,
+            &[Parameter::Id(id::new()),Parameter::Long(user),Parameter::Long(sid),Parameter::Int(action),Parameter::OptionalLong(target),
+              Parameter::Long(version),Parameter::Time(now),Parameter::Time(now+5*clock::MINUTE),Parameter::Bytes(&hash)])?;
+        pg.commit()?;
+        sessions.metrics.increment("reauth_password_success");
+        let mut message = Message::new();
+        message.text(1,&token);
+        return Ok(message);
     }
     let credentials = pg.query(r#"SELECT "Id","CredentialId" FROM "WebAuthnCredentials" WHERE "UserId"=$1"#, &[Parameter::Long(user)])?;
     let mut allowed = Vec::new();
@@ -45,10 +65,7 @@ pub fn begin(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args
     if active_version(pg,user,sid)? != version { return Err(Failure::Refused(REQUIRED)); }
     let now = clock::now();
     let expires = now + 5*clock::MINUTE;
-    pg.execute(r#"DELETE FROM "ReauthPermissions" WHERE "ExpiresAt"<=$1"#, &[Parameter::Time(now)])?;
-    pg.execute(r#"DELETE FROM "WebAuthnChallenges" c WHERE c."ExpiresAt"<=$1 OR
-        (c."Type"=2 AND NOT EXISTS(SELECT 1 FROM "ReauthPermissions" p WHERE p."Id"=c."ReauthPermissionId" AND p."ExpiresAt">$1))"#,
-        &[Parameter::Time(now)])?;
+    cleanup(pg,now)?;
     pg.execute(r#"INSERT INTO "ReauthPermissions" ("Id","UserId","SessionId","Action","CredentialId","SecurityStateVersion",
         "Status","CreatedAt","ExpiresAt","WebAuthnChallengeId") VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9)"#,
         &[Parameter::Id(permission),Parameter::Long(user),Parameter::Long(sid),Parameter::Int(action),Parameter::OptionalLong(target),
@@ -76,8 +93,7 @@ pub fn complete(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, a
     let version = row.long();
     let permission = row.id();
     let verified = webauthn::verify(pg,sessions,options,args.text(2),Some(user),challenge)?;
-    let token = sessions.tokens.exchange("refresh",Vec::new())?.get("value").optional_text()
-        .filter(|value| value.len()==43).ok_or(Failure::Refused(INVALID))?;
+    let token = permission_token(sessions)?;
     let hash = crypto::sha256(token.as_bytes());
     passkeys::lock(pg,user)?;
     if active_version(pg,user,sid)? != version { return Err(Failure::Refused(REQUIRED)); }
@@ -98,4 +114,20 @@ pub fn complete(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, a
     let mut message = Message::new();
     message.text(1,&token);
     Ok(message)
+}
+
+#[unconfined]
+fn permission_token(sessions: &Sessions) -> Result<String,Failure> {
+    let token = sessions.tokens.exchange("refresh",Vec::new())?.get("value").optional_text()
+        .filter(|value| value.len()==43).ok_or(Failure::Refused(INVALID))?;
+    Ok(token)
+}
+
+#[unconfined]
+fn cleanup(pg: &mut Connection, now: i64) -> Result<(),Failure> {
+    pg.execute(r#"DELETE FROM "ReauthPermissions" WHERE "ExpiresAt"<=$1"#, &[Parameter::Time(now)])?;
+    pg.execute(r#"DELETE FROM "WebAuthnChallenges" c WHERE c."ExpiresAt"<=$1 OR
+        (c."Type"=2 AND NOT EXISTS(SELECT 1 FROM "ReauthPermissions" p WHERE p."Id"=c."ReauthPermissionId" AND p."ExpiresAt">$1))"#,
+        &[Parameter::Time(now)])?;
+    Ok(())
 }

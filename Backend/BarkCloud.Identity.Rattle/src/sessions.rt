@@ -10,7 +10,7 @@ use crate::metrics::Metrics;
 
 #[derive(Drop)]
 pub struct Sessions {
-    metrics: Arc<Metrics>,
+    pub metrics: Arc<Metrics>,
     users: rpc::Target,
     pub tokens: crate::tokens::Tokens,
     lifetime: i64,
