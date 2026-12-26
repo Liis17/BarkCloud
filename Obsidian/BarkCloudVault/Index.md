@@ -27,6 +27,7 @@
 | [[Backend/Files]] | Файлы, медиа, альбомы, API Files |
 | [[Backend/FilesRattle]] | Экспериментальный перенос Files на Rattle |
 | [[Backend/VideoVariants]] | AV1/WebM-варианты, очередь транскодирования и выбор качества |
+| [[Backend/TranscoderRattle]] | Transcoder на Rattle, HTTP и запуск FFmpeg |
 | [[Backend/FilesCloud]] | Облачная иерархия папок |
 | [[Backend/DynamicFolders]] | Динамические папки |
 | [[Backend/ResumableUpload]] | Upload 2.0 — загрузка частями с возобновлением |

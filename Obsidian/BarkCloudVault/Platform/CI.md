@@ -34,7 +34,7 @@ Parent: [[Architecture]] · See also: [[Platform/Testing]] · [[Platform/Infrast
 
 ## Образы Rattle
 
-В PR изменения каталогов портов Rattle включают проверку скриптов. В ней `test-scripts.yml` собирает три образа без публикации. В dev матрица `ci_plan.py` выбирает изменённый сервис, при изменениях `.github/rattle/` — все три. Изменения в `Backend/BarkCloud.Files.Rattle/src/` также запускают сборку Users на Rattle. В папке `.github/rattle/` находятся скрипт сборки и сжатые компилятор и библиотека с проверкой SHA-256. В master переносится проверенный digest из dev. Версии SemVer и `latest` ведутся отдельно от .NET.
+В PR изменения каталогов портов Rattle включают проверку скриптов. В ней `test-scripts.yml` собирает четыре образа без публикации. В dev матрица `ci_plan.py` выбирает изменённый сервис, при изменениях `.github/rattle/` — все четыре. Изменения в `Backend/BarkCloud.Files.Rattle/src/` также запускают сборку Users на Rattle. Изменения общих модулей crypto, failure, http, json и text запускают сборку Transcoder. В папке `.github/rattle/` находятся скрипт сборки и сжатые компилятор и библиотека с проверкой SHA-256. В master переносится проверенный digest из dev. Версии SemVer и `latest` ведутся отдельно от .NET.
 
 В `image` сервиса Compose добавьте `-rattle` перед `:latest`. Для возврата к .NET уберите суффикс. Порты, переменные, тома и имена сервисов остаются прежними.
 
@@ -43,8 +43,9 @@ Parent: [[Architecture]] · See also: [[Platform/Testing]] · [[Platform/Infrast
 | [[Backend/ConfigurationRattle]] | `docker.barkfluff.com/barkcloud-configuration-dev-rattle:latest` | `docker.barkfluff.com/barkcloud-configuration-rattle:latest` |
 | [[Backend/FilesRattle]] | `docker.barkfluff.com/barkcloud-files-dev-rattle:latest` | `docker.barkfluff.com/barkcloud-files-rattle:latest` |
 | [[Backend/UsersRattle]] | `docker.barkfluff.com/barkcloud-users-dev-rattle:latest` | `docker.barkfluff.com/barkcloud-users-rattle:latest` |
+| [[Backend/TranscoderRattle]] | `docker.barkfluff.com/barkcloud-transcoder-dev-rattle:latest` | `docker.barkfluff.com/barkcloud-transcoder-rattle:latest` |
 
-Для master также публикуются имена `barkcloud-configuration-master-rattle`, `barkcloud-files-master-rattle` и `barkcloud-users-master-rattle` с тем же digest. Перед переключением проверьте наличие образов в реестре. Сначала используйте отдельный стенд с копией данных. Образы экспериментальные, Linux amd64 с AVX2, сборка с `--unproved`. Все три сервиса при старте применяют миграции, возврат имени образа не откатывает БД.
+Для master также публикуются имена `barkcloud-configuration-master-rattle`, `barkcloud-files-master-rattle`, `barkcloud-users-master-rattle` и `barkcloud-transcoder-master-rattle` с тем же digest. Перед переключением проверьте наличие образов в реестре. Сначала используйте отдельный стенд с копией данных. Образы экспериментальные, Linux amd64 с AVX2, сборка с `--unproved`. Configuration, Files и Users при старте применяют миграции, возврат имени образа не откатывает БД.
 
 ## Ограничения и решения
 

@@ -1,0 +1,66 @@
+use crate::Job;
+use std::sync::{Arc, Mutex};
+use std::{fs, io};
+
+pub fn crf(height: i32) -> Option<i32> {
+    match height {
+        360 => Some(36), 720 => Some(34), 1080 => Some(32),
+        1440 => Some(30), 2160 => Some(28), _ => None,
+    }
+}
+
+#[unconfined]
+fn command(job: &Arc<Mutex<Job>>, runtime: &str, args: &[&str], duration: f64) -> Result<f64, String> {
+    if job.lock().cancel { return Err(String::new()); }
+    let mut request = String::new();
+    for arg in args {
+        request.push_str(arg);
+        request.push('\0');
+    }
+    request.push('\0');
+    let mut bytes = request.as_bytes();
+    while !bytes.is_empty() {
+        let count = io::write(1, bytes).unwrap_or(0);
+        if count == 0 { return Err("Process launcher unavailable".to_string()); }
+        bytes = bytes.get(count..).unwrap_or(&[]);
+    }
+    let mut seconds = 0.0;
+    loop {
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+            return Err("Process launcher stopped".to_string());
+        }
+        let line = line.trim();
+        if let Some(code) = line.strip_prefix("exit=") {
+            if code == "0" { return Ok(seconds); }
+            let raw = fs::read(format!("{runtime}/error").as_str()).unwrap_or(Vec::new());
+            let message = String::from_utf8_lossy(&raw).to_string();
+            let message = message.trim();
+            if message.is_empty() && args.first().copied() == Some("ffmpeg") {
+                return Err(format!("ffmpeg завершился с кодом {code}."));
+            }
+            let skip = message.chars().count().saturating_sub(1000);
+            return Err(message.chars().skip(skip).collect::<String>());
+        }
+        if let Some(value) = line.strip_prefix("out_time_us=").or(line.strip_prefix("out_time_ms=")) {
+            if duration > 0.0 && let Ok(us) = value.parse::<i64>() {
+                job.lock().progress = ((us as f64 / (duration * 10000.0)) as i32).clamp(0, 99);
+            }
+        } else if let Ok(n) = line.parse::<f64>() { seconds = n; }
+    }
+}
+
+#[unconfined]
+pub fn run(job: &Arc<Mutex<Job>>, runtime: &str, input: &str, output: &str, height: i32, threads: i32) -> Result<(), String> {
+    let seconds = command(job, runtime, &["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", input], 0.0)?;
+    let scale = format!("scale=w='if(gte(iw,ih),-2,{height})':h='if(gte(iw,ih),{height},-2)':flags=lanczos");
+    let mut lp = 1u32;
+    while lp < 6 && 1i32.wrapping_shl(lp) < threads { lp = lp.saturating_add(1); }
+    command(job, runtime, &["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", input,
+        "-map", "0:v:0", "-map", "0:a?", "-vf", &scale, "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le",
+        "-preset", "8", "-crf", &crf(height).unwrap_or(0).to_string(), "-threads", &threads.to_string(),
+        "-svtav1-params", &format!("lp={lp}"), "-c:a", "libopus", "-b:a", "128k", "-progress", "pipe:1",
+        "-nostats", "-f", "webm", output], seconds)?;
+    Ok(())
+}

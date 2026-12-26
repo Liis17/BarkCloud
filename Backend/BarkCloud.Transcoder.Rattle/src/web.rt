@@ -1,0 +1,128 @@
+use crate::{crypto, Manager};
+use crate::http::{self, Stream, Head};
+use crate::json::Json;
+use std::net::TcpStream;
+use std::time::Duration;
+
+#[unconfined]
+fn body(stream: &mut Stream, head: &Head) -> Option<Json> {
+    let chunks = head.is_chunked();
+    if chunks && head.get("content-length").is_some() { return None; }
+    if head.get("expect") == Some("100-continue") {
+        stream.send(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    let mut data = Vec::new();
+    loop {
+        let size = if chunks {
+            let line = stream.line()?;
+            usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?
+        } else { usize::try_from(head.length()?).ok()? };
+        if size == 0 {
+            // A last chunk ends with a trailer section, even when it is empty.
+            if chunks {
+                let mut remaining = 65_536usize;
+                loop {
+                    let trailer = stream.line()?;
+                    if trailer.is_empty() { break; }
+                    remaining = remaining.checked_sub(trailer.len().saturating_add(2))?;
+                    trailer.split_once(":")?;
+                }
+            }
+            break;
+        }
+        let start = data.len();
+        let length = start.checked_add(size)?;
+        if length > 30_000_000 { return None; }
+        data.resize(length, 0u8);
+        if http::fill_from(&mut |space| stream.take(space), data.get_mut(start..)?) != size { return None; }
+        if !chunks { break; }
+        if !stream.line()?.is_empty() { return None; }
+    }
+    Json::parse(std::str::from_utf8(&data).ok()?)
+}
+
+#[unconfined]
+fn respond(stream: &mut Stream, status: &str, extra: &str, content: &str) {
+    let length = content.len();
+    let mime = if length > 0 { "Content-Type: application/json; charset=utf-8\r\n" } else { "" };
+    let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {length}\r\n{mime}{extra}\r\n{content}");
+    stream.send(response.as_bytes());
+}
+
+fn field<'a>(request: &'a Json, name: &str) -> Option<&'a Json> {
+    for (key, value) in request.fields().iter().rev() {
+        if key.eq_ignore_ascii_case(name) { return Some(value); }
+    }
+    None
+}
+
+fn path<'a>(request: &'a Json, name: &str) -> Option<Option<&'a str>> {
+    match field(request, name) {
+        None | Some(Json::Null) => Some(None),
+        Some(Json::Text(value)) => Some(Some(value.as_str())),
+        _ => None,
+    }
+}
+
+fn number(request: &Json, name: &str) -> Option<i64> {
+    match field(request, name) {
+        None => Some(0),
+        Some(Json::Text(value)) => value.parse::<i64>().ok(),
+        Some(value) => value.long(),
+    }
+}
+
+#[unconfined]
+fn start(manager: &Manager, stream: &mut Stream, head: &Head) {
+    let mime = head.get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime != "application/json" && !mime.ends_with("+json") {
+        return respond(stream, "415 Unsupported Media Type", "", "");
+    }
+    let Some(request) = body(stream, head) else { return respond(stream, "400 Bad Request", "", "") };
+    let Some(generation) = number(&request, "generation") else { return respond(stream, "400 Bad Request", "", "") };
+    let Some(height) = number(&request, "height").and_then(|v| i32::try_from(v).ok()) else {
+        return respond(stream, "400 Bad Request", "", "");
+    };
+    if !matches!(&request, Json::Object(_)) { return respond(stream, "400 Bad Request", "", ""); }
+    let (Some(input), Some(output)) = (path(&request, "input"), path(&request, "output")) else {
+        return respond(stream, "400 Bad Request", "", "");
+    };
+    match manager.start(input, output, height, generation) {
+        Ok(Some((id, job))) => respond(stream, "202 Accepted", &format!("Location: /jobs/{id}\r\n"), &job),
+        Ok(None) => respond(stream, "409 Conflict", "", ""),
+        Err(error) => respond(stream, "400 Bad Request", "", &Json::Object(vec![("error".to_string(), Json::Text(error))]).show()),
+    }
+}
+
+#[unconfined]
+pub fn serve(manager: &Manager, socket: TcpStream) {
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = socket.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = Stream::new(socket);
+    let Some(head) = stream.head() else { return };
+    let supplied = head.get("x-transcoder-token").unwrap_or("");
+    if !crypto::are_equal(supplied.as_bytes(), manager.token.as_bytes())
+        || head.headers.iter().filter(|(k, _)| k == "x-transcoder-token").count() != 1 {
+        return respond(&mut stream, "401 Unauthorized", "", "");
+    }
+    let mut words = head.first.split(' ');
+    let method = words.next().unwrap_or("");
+    let path = words.next().unwrap_or("").split('?').next().unwrap_or("");
+    let path = path.strip_suffix("/").unwrap_or(path);
+    let mut parts = path.split('/');
+    let _ = parts.next();
+    let route = parts.next().unwrap_or("");
+    let id = parts.next();
+    if !route.eq_ignore_ascii_case("jobs") || parts.next().is_some() || id == Some("") {
+        return respond(&mut stream, "404 Not Found", "", "");
+    }
+    if method == "POST" && id.is_none() { return start(manager, &mut stream, &head); }
+    if method != "GET" && !(method == "DELETE" && id.is_some()) {
+        let allow = if id.is_some() { "Allow: GET, DELETE\r\n" } else { "Allow: POST, GET\r\n" };
+        return respond(&mut stream, "405 Method Not Allowed", allow, "");
+    }
+    match manager.get(id, method == "DELETE") {
+        Some(job) => respond(&mut stream, "200 OK", "", &job),
+        None => respond(&mut stream, "404 Not Found", "", ""),
+    }
+}
