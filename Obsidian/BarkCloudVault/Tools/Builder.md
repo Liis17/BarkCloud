@@ -28,7 +28,7 @@ Configuration получает внутренние порты Identity, Users, 
 
 | Контракт | Поведение |
 |---|---|
-| Выходные файлы | Создаёт `docker-compose.yml`, `.env`, `migrate-secrets.sh`, provisioning/smoke scripts и `isolation-guide.md` в выбранной существующей папке |
+| Выходные файлы | Создаёт `docker-compose.yml`, `.env`, `update`, `migrate-secrets.sh`, provisioning/smoke scripts и `isolation-guide.md` в выбранной существующей папке |
 | Открытие конфигурации | «Открыть» требует `docker-compose.yml` и `.env` в папке; значения берутся из `.env`, состав сервисов и канал образа — из compose, домен и пути сертификатов — из `nginx/cloud.barkfluff.conf`. Без nginx-конфига nginx считается выключенным (ошибка, если compose содержит `cloud-nginx`). Папка становится папкой вывода; локальные сертификаты Compose-режима указывают на уже лежащие в `certs/` файлы |
 | Режим без nginx | Создаёт только compose и env; Builder показывает предупреждение об отсутствии TLS reverse proxy |
 | Compose nginx | Добавляет контейнер `cloud-nginx`, публикует HTTPS/gRPC и выбранные порты консолей, создаёт `nginx/cloud.barkfluff.conf` и копирует выбранные сертификаты в `certs/` |

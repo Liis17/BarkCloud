@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+if [ ! -f docker-compose.yml ]; then
+    echo "Рядом с update не найден docker-compose.yml" >&2
+    exit 1
+fi
+
+docker compose pull --ignore-buildable --policy always
+# Обновляем и базовые образы, и агент Lognara, загружаемый в RUN при сборке.
+docker compose build --pull --no-cache
+docker compose up -d --no-build --pull never
