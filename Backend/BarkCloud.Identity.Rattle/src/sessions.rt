@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::metrics::Metrics;
 
 #[derive(Drop)]
-pub enum Notification { Login, Confirmation(String), PasswordChanged }
+pub enum Notification { Reset(String,String), Login, Confirmation(String), PasswordChanged }
 
 #[derive(Drop)]
 pub struct Sessions {
@@ -38,7 +38,7 @@ impl Sessions {
         let path = format!("/barkcloud.users.UsersServerApi/{method}");
         let token = self.tokens.users_token()?;
         let not_found = [Refusal { code: "A4DAB334-1067-4838-A782-C4257DC838F7", message: "Пользователь не найден" }];
-        let errors = if matches!(method,"GetById" | "GetUserContacts") { not_found.as_slice() } else { &[] };
+        let errors = if matches!(method,"GetById" | "GetUserContacts" | "FindByLogin") { not_found.as_slice() } else { &[] };
         match rpc::call_with_errors(&self.users, &path, &[("x-auth-token", token.as_str())],
             request, Duration::from_secs(10), errors) {
             // An upstream status describes our service call, not the user's authorization.
@@ -123,7 +123,7 @@ impl Sessions {
     }
 }
 
-fn header(request: &crate::hpack::Request, key: &str) -> String {
+pub fn header(request: &crate::hpack::Request, key: &str) -> String {
     request.get(key).and_then(crate::crypto::from_base64)
         .map(|value| String::from_utf8_lossy(&value).to_string()).unwrap_or_default()
 }
@@ -191,6 +191,11 @@ impl Sessions {
             ("datetime".to_string(), Json::Text(format!("{day:02}.{month:02}.{year:04} {time}"))),
         ];
         let (kind,title) = match event {
+            Notification::Reset(username,code) => {
+                fields.push(("username".to_string(),Json::Text(username)));
+                fields.push(("confirmation_code".to_string(),Json::Text(code)));
+                (4,"Код подтверждения для сброса пароля")
+            }
             Notification::Confirmation(code) => {
                 fields.push(("confirmation_code".to_string(),Json::Text(code)));
                 (3,"Код повторной аутентификации")

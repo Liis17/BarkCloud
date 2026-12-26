@@ -7,13 +7,18 @@ use crate::tokens::Tokens;
 // AuthLimits.WebAuthnByIp and OtpByAccount share a 15-minute window.
 #[unconfined]
 pub fn reserve(pg: &mut Connection, key: &str, limit: i32) -> Result<(), Failure> {
+    window(pg,key,limit,15)
+}
+
+#[unconfined]
+pub fn window(pg: &mut Connection, key: &str, limit: i32, minutes: i64) -> Result<(), Failure> {
     let now = clock::now();
     let reserved = pg.query(r#"INSERT INTO "AuthAttemptCounters" AS c ("Key","Count","WindowEndsAt")
         VALUES ($1,1,$3) ON CONFLICT ("Key") DO UPDATE SET
         "Count"=CASE WHEN c."WindowEndsAt"<=$2 THEN 1 ELSE c."Count"+1 END,
         "WindowEndsAt"=CASE WHEN c."WindowEndsAt"<=$2 THEN $3 ELSE c."WindowEndsAt" END
         WHERE c."WindowEndsAt"<=$2 OR c."Count"<$4 RETURNING "Count""#,
-        &[Parameter::Text(key), Parameter::Time(now), Parameter::Time(now + 15 * clock::MINUTE),Parameter::Int(limit)])?;
+        &[Parameter::Text(key), Parameter::Time(now), Parameter::Time(now + minutes * clock::MINUTE),Parameter::Int(limit)])?;
     if reserved.is_empty() {
         let window = pg.query(r#"SELECT "WindowEndsAt" FROM "AuthAttemptCounters" WHERE "Key"=$1"#,
             &[Parameter::Text(key)])?;

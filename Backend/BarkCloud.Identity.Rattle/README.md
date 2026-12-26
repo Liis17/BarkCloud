@@ -1,6 +1,6 @@
 # Identity на Rattle
 
-Локальная сборка для проверки переноса. Не подключать к рабочей БД и не подменять образ Identity. Доступны SetPassword, GetRevokedSessions, ListOtpVerification, ListWebAuthnCredentials, GetActiveSessions, RemoveActiveSession, Logout, GetServiceToken, CreateToken, BeginWebAuthnAssertion, CompleteWebAuthnAssertion, BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential. BeginReauthentication и CompleteReauthentication поддерживают подтверждение ключом и по почте. BeginReauthentication также принимает пароль с TOTP или без него. Остальные RPC возвращают UNIMPLEMENTED. Вход по паролю, регистрация учётной записи, изменение OTP и фоновые задания доставки уведомлений ещё не перенесены.
+Локальная сборка для проверки переноса. Не подключать к рабочей БД и не подменять образ Identity. Доступны ResetPassword, SetPassword, GetRevokedSessions, ListOtpVerification, ListWebAuthnCredentials, GetActiveSessions, RemoveActiveSession, Logout, GetServiceToken, CreateToken, BeginWebAuthnAssertion, CompleteWebAuthnAssertion, BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential. BeginReauthentication и CompleteReauthentication поддерживают подтверждение ключом и по почте. BeginReauthentication также принимает пароль с TOTP или без него. Остальные RPC возвращают UNIMPLEMENTED. Вход по паролю, регистрация учётной записи, изменение OTP и фоновые задания доставки уведомлений ещё не перенесены.
 
 Хост слушает 127.0.0.1 и требует локальную базу с префиксом identity_test_. Он проверяет подпись JWT публичным ключом. Отзывы проверяются запросом в PostgreSQL на каждый пользовательский вызов, поэтому применяются сразу. В .NET они распространяются через кеш. В тесте локальный gRPC-сервер Users проверяет подпись и права служебного JWT, выпущенного для Identity.
 
@@ -29,3 +29,6 @@ run.sh принимает путь к бинарнику Rattle и путь к �
 
     dotnet publish Backend/BarkCloud.Identity.Rattle/Crypto/Identity.Crypto.csproj -c Release -r linux-x64 --self-contained true -o "$env:TEMP/identity-crypto"
     $env:IDENTITY_LINUX_CRYPTO = wsl -d rattle --exec wslpath -a "$env:TEMP/identity-crypto/Identity.Crypto"
+
+
+ResetPassword сохраняет запрос и уведомление типа 4 в одной транзакции PostgreSQL. Ответ подтверждает постановку в очередь. Для доставки нужен NotificationOutboxWorker исходного Identity с доступом к той же БД, Users и RabbitMQ. Он получает актуальный адрес и геолокацию при обработке. Задержка доставки не продлевает пятиминутный срок кода. ConfirmResetPassword пока не перенесён.

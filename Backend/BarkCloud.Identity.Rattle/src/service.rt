@@ -237,7 +237,8 @@ impl Service {
         let refresh = name == "identity.IdentityApi/CreateToken";
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
         let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
-        let anonymous = issue || refresh || assertion || login;
+        let reset = name == "identity.IdentityApi/ResetPassword";
+        let anonymous = reset || issue || refresh || assertion || login;
         let passkey = matches!(name, "identity.IdentityApi/BeginReauthentication" | "identity.IdentityApi/CompleteReauthentication" | "identity.IdentityApi/RemoveWebAuthnCredential"
             | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
         if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/SetPassword" | "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
@@ -291,6 +292,11 @@ impl Service {
             self.sessions.tokens.issue(&arguments)
         } else {
             worker.connection().and_then(|pg| {
+                if reset {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    self.metrics.increment("password_reset_requests");
+                    return crate::reset::begin(pg,&self.sessions,&arguments,&job.request,&ip);
+                }
                 if name == "identity.IdentityApi/SetPassword" {
                     let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
                     return crate::password::set(pg,&self.sessions,user,sid,&arguments,&job.request,&ip);
