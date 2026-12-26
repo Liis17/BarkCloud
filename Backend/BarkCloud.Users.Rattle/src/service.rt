@@ -9,7 +9,7 @@ use crate::metrics::Metrics;
 use crate::pg::{self, Connection};
 use crate::proto::Arguments;
 use std::collections::VecDeque;
-use std::str;
+use crate::jwt::Verifier;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -39,6 +39,7 @@ pub struct Job {
 
 #[derive(Drop)]
 pub struct Service {
+    verifier: Option<Verifier>,
     pub reserved: Vec<String>,
     pub metrics: Arc<Metrics>,
     database: pg::Settings,
@@ -86,11 +87,11 @@ impl Worker {
 struct Refusal {
     status: u8,
     message: String,
-    is_unexpected: bool,
+    code: Option<&'static str>,
 }
 
 fn refusal(status: u8, message: &str) -> Refusal {
-    Refusal { status, message: message.to_string(), is_unexpected: false }
+    Refusal { status, message: message.to_string(), code: None }
 }
 
 /// `grpc-message` is ASCII, with the other bytes percent-encoded.
@@ -136,8 +137,8 @@ fn milliseconds_since(start: Instant) -> i64 {
 }
 
 impl Service {
-    pub fn new(reserved: Vec<String>, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
-        Service { reserved, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    pub fn new(verifier: Option<Verifier>, reserved: Vec<String>, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
+        Service { verifier, reserved, metrics, database, jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
     }
 
     fn new_worker(&self) -> Worker {
@@ -176,12 +177,12 @@ impl Service {
 
     #[unconfined]
     fn answer(&self, job: &Job, worker: &mut Worker) {
-        let path = str::from_utf8(&job.request.path).unwrap_or("");
-        if !job.request.content_type.starts_with("application/grpc".as_bytes()) {
+        let path = job.request.path();
+        if !job.request.get("content-type").unwrap_or("").starts_with("application/grpc") {
             respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
             return;
         }
-        if job.request.method.as_slice() != "POST".as_bytes() {
+        if job.request.get(":method") != Some("POST") {
             respond_with_status(job, 405);
             return;
         }
@@ -197,8 +198,8 @@ impl Service {
             Err(refusal) => {
                 hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
                 hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
-                if refusal.is_unexpected {
-                    hpack::encode(&mut head, "x-error-code", UNEXPECTED);
+                if let Some(code) = refusal.code {
+                    hpack::encode(&mut head, "x-error-code", code);
                 }
                 job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
             }
@@ -214,16 +215,36 @@ impl Service {
         let Some(method) = api::find(name) else {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         };
+        let viewer = if method.anonymous() {
+            0
+        } else {
+            let token = job.request.get("x-auth-token").or_else(|| {
+                job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
+            });
+            let Some(claims) = self.verifier.as_ref().and_then(|v| token.and_then(|t| v.verify(t.trim()))) else {
+                return Err(refusal(16, "Unauthenticated"));
+            };
+            let id = claims.user_id.unwrap_or(0);
+            if !claims.is_user || id <= 0 {
+                return Err(refusal(7, "Permission denied"));
+            }
+            id
+        };
         let Some(arguments) = Arguments::read(message_in(job)?) else {
             return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
         };
 
         self.metrics.increment("grpc_requests_total");
         let start = Instant::now();
-        let result = method.run(self, worker, &arguments);
+        let result = method.run(self, worker, viewer, &arguments);
         self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
         match result {
-            Ok(message) => Ok(message.into_framed()),
+            Ok(Some(message)) => Ok(message.into_framed()),
+            Ok(None) => Err(Refusal {
+                status: 9,
+                message: "Пользователь не найден".to_string(),
+                code: Some("A4DAB334-1067-4838-A782-C4257DC838F7"),
+            }),
             Err(failure) => {
                 self.metrics.increment("grpc_requests_errors");
                 let message = failure.message();
@@ -231,7 +252,7 @@ impl Service {
                     "ServerExceptionInterceptor",
                     &format!("КРИТИЧЕСКАЯ ОШИБКА при вызове {path}. {message}"),
                 );
-                Err(Refusal { status: UNKNOWN, message, is_unexpected: true })
+                Err(Refusal { status: UNKNOWN, message, code: Some(UNEXPECTED) })
             }
         }
     }

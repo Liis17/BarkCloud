@@ -17,9 +17,10 @@ cd "$(dirname "$0")"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp src/*.rt "$stage/"
-for module in bytes clock crypto failure hpack http2 log metrics pg proto text; do
+for module in bytes clock failure http2 log metrics pg proto text; do
   sed 's/BarkCloud[.]Configuration/BarkCloud.Users/g' "../BarkCloud.Configuration.Rattle/src/$module.rt" > "$stage/$module.rt"
 done
+cp ../BarkCloud.Files.Rattle/src/{crypto,hpack,json,jwt}.rt "$stage/"
 library=$rattle/library
 "${COMPILER:-$rattle/build/rattle}" build --unproved --crate-name users --output "$output" \
   --library-crates core,os,access,heap,global,alloc,std "$@" \

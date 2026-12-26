@@ -1,36 +1,60 @@
-//! Anonymous availability checks. A draft does not occupy a username or email.
+//! Client RPCs. Only availability checks may be called anonymously.
 
 use crate::failure::Failure;
 use crate::pg::Parameter;
 use crate::proto::{Arguments, Message};
 use crate::service::{Service, Worker};
-use crate::text;
+use crate::{profile, text};
 
 #[derive(Clone, Copy)]
 pub enum Method {
     Username,
     Email,
+    GetUser,
+    Privacy,
+    UpdatePrivacy,
 }
 
 pub fn find(name: &str) -> Option<Method> {
     match name {
         "CheckExistUsername" => Some(Method::Username),
         "CheckExistEmail" => Some(Method::Email),
+        "GetUser" => Some(Method::GetUser),
+        "GetPrivacySettings" => Some(Method::Privacy),
+        "UpdatePrivacySettings" => Some(Method::UpdatePrivacy),
         _ => None,
     }
 }
 
 impl Method {
+    pub fn anonymous(self) -> bool {
+        matches!(self, Method::Username | Method::Email)
+    }
+
     #[unconfined]
-    pub fn run(self, service: &Service, worker: &mut Worker, args: &Arguments<'_>) -> Result<Message, Failure> {
-        service.metrics.increment("existence_checks");
+    pub fn run(self, service: &Service, worker: &mut Worker, viewer: i64, args: &Arguments<'_>) -> Result<Option<Message>, Failure> {
+        if self.anonymous() {
+            service.metrics.increment("existence_checks");
+        }
         let value = text::to_lower(args.text(1).trim());
         let mut reply = Message::new();
         let sql = match self {
+            Method::GetUser => {
+                service.metrics.increment("user_lookups");
+                return profile::get(worker.connection()?, viewer, args.long(1));
+            }
+            Method::Privacy => return profile::privacy(worker.connection()?, viewer, None),
+            Method::UpdatePrivacy => {
+                let fields = args.all(1);
+                let Some(settings) = Arguments::read(fields.last().copied().unwrap_or(&[])) else {
+                    return Err(Failure::invalid("Malformed privacy settings"));
+                };
+                return profile::privacy(worker.connection()?, viewer, Some(&settings));
+            }
             Method::Username => {
                 if service.reserved.iter().any(|name| name == &value) {
                     reply.bool(1, true);
-                    return Ok(reply);
+                    return Ok(Some(reply));
                 }
                 "SELECT NOT \"IsDraft\" FROM \"Users\" WHERE lower(\"Username\") = $1 LIMIT 1"
             }
@@ -41,6 +65,6 @@ impl Method {
         };
         let rows = worker.connection()?.query(sql, &[Parameter::Text(&value)])?;
         reply.bool(1, rows.len() != 0 && rows.bool(0, 0));
-        Ok(reply)
+        Ok(Some(reply))
     }
 }

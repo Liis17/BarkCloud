@@ -24,7 +24,7 @@ def check(protoc, port):
                 actual = call(request(**{field: value}), timeout=5).exist
                 if actual != expected:
                     raise AssertionError((field, value, expected, actual))
-        for path in ('UsersApi/GetUser', 'UsersServerApi/FindByLogin'):
+        for path in ('UsersApi/ChangeBio', 'UsersServerApi/FindByLogin'):
             try:
                 channel.unary_unary('/barkcloud.users.' + path)(b'', timeout=5)
             except grpc.RpcError as error:

@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 
-//! Read-only Users API for isolated compatibility tests.
+//! Local Users API for isolated compatibility tests.
 
 mod api;
 mod bytes;
@@ -9,7 +9,10 @@ mod crypto;
 mod failure;
 mod hpack;
 mod http2;
+mod json;
+mod jwt;
 mod log;
+mod profile;
 mod metrics;
 mod pg;
 mod proto;
@@ -62,6 +65,17 @@ fn run() -> Result<(), String> {
             reserved.push(text::to_lower(name.trim()));
         }
     }
+    let verifier = match variable("JWT_PUBLIC_KEY_FILE") {
+        None => None,
+        Some(path) => {
+            let issuer = variable("JwtSettings__Issuer").unwrap_or(String::new());
+            let audience = variable("JwtSettings__Audience").unwrap_or(String::new());
+            if text::is_blank(&issuer) || text::is_blank(&audience) {
+                return Err("JWT issuer and audience are required".to_string());
+            }
+            Some(jwt::Verifier::new(&path, &issuer, &audience)?)
+        }
+    };
     let metrics = Arc::new(Metrics::new());
     metrics::start_reports(metrics.clone());
     let port = port_in("SERVICE_PORT").unwrap_or(57004);
@@ -69,7 +83,7 @@ fn run() -> Result<(), String> {
         Ok(listener) => listener,
         Err(error) => return Err(format!("Failed to bind to port {port}: {error}")),
     };
-    let service = Arc::new(Service::new(reserved, metrics, database));
+    let service = Arc::new(Service::new(verifier, reserved, metrics, database));
     service::start_workers(&service);
     log::info("Program", &format!("Now listening on: http://127.0.0.1:{port}"));
     http2::listen(&listener, &service);
