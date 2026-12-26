@@ -128,6 +128,11 @@ impl Sending {
 }
 
 impl Client {
+    #[unconfined]
+    pub fn peer_ip(&self) -> Option<String> {
+        self.socket.peer_addr().ok().map(|address| address.ip().to_string())
+    }
+
     /// A streaming call can receive more requests before its response window opens.
     #[unconfined]
     fn send_part(&self, id: u32, first: bool, bytes: &[u8], end: bool) -> bool {

@@ -4,6 +4,8 @@
 mod revocations;
 mod profile;
 mod sessions;
+mod tokens;
+mod webauthn;
 
 mod app;
 mod config;

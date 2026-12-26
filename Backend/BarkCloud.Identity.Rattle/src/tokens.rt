@@ -1,0 +1,123 @@
+use crate::clock;
+use crate::failure::{Failure, Refusal};
+use crate::json::Json;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use std::io;
+use std::sync::Mutex;
+
+// One request and its response own the inherited pipes together.
+#[derive(Drop)]
+pub struct Tokens {
+    channel: Mutex<()>,
+    users: Mutex<Option<(String, i64)>>,
+}
+
+fn unavailable() -> Failure {
+    Failure::Status(14, "Cryptographic provider unavailable".to_string())
+}
+
+fn number(value: i64) -> Json { Json::Number(value.to_string()) }
+
+#[derive(Drop)]
+struct Signed {
+    token: String,
+    seconds: i64,
+    nanos: i32,
+}
+
+impl Signed {
+    fn message(&self) -> Message {
+        let mut expiry = Message::new();
+        expiry.long(1, self.seconds);
+        expiry.int(2, self.nanos);
+        let mut response = Message::new();
+        response.text(1, &self.token);
+        response.message(2, &expiry);
+        response
+    }
+}
+
+impl Tokens {
+    pub fn new() -> Tokens { Tokens { channel: Mutex::new(()), users: Mutex::new(None) } }
+
+    #[unconfined]
+    pub fn exchange(&self, op: &str, fields: Vec<(&str, Json)>) -> Result<Json, Failure> {
+        let mut data = vec![("op".to_string(), Json::Text(op.to_string()))];
+        for (key, value) in fields { data.push((key.to_string(), value)); }
+        let line = format!("{}\n", Json::Object(data).show());
+        let guard = self.channel.lock();
+        let mut bytes = line.as_bytes();
+        while !bytes.is_empty() {
+            let count = io::write(1, bytes).unwrap_or(0);
+            if count == 0 { return Err(unavailable()); }
+            bytes = bytes.get(count..).unwrap_or(&[]);
+        }
+        let mut response = String::new();
+        if io::stdin().read_line(&mut response).unwrap_or(0) == 0 { return Err(unavailable()); }
+        guard.unlock();
+        Json::parse(response.trim()).filter(|j| !j.is_null()).ok_or_else(unavailable)
+    }
+
+    #[unconfined]
+    fn sign(&self, op: &str, fields: Vec<(&str, Json)>) -> Result<Signed, Failure> {
+        let reply = self.exchange(op, fields)?;
+        Ok(Signed {
+            token: reply.get("token").optional_text().ok_or_else(unavailable)?,
+            seconds: reply.get("seconds").long().ok_or_else(unavailable)?,
+            nanos: reply.get("nanos").int().ok_or_else(unavailable)?,
+        })
+    }
+
+    #[unconfined]
+    fn service(&self, caller: i32, target: i32) -> Result<Signed, Failure> {
+        self.sign("service", vec![("caller", number(i64::from(caller))), ("target", number(i64::from(target)))])
+    }
+
+    #[unconfined]
+    pub fn issue(&self, args: &Arguments) -> Result<Message, Failure> {
+        let reply = self.exchange("match", vec![("credential", Json::Text(args.text(1).to_string()))])?;
+        let caller = reply.get("caller").int().ok_or_else(unavailable)?;
+        if caller == 0 { return Err(Failure::Status(16, "Invalid service credential".to_string())); }
+        let target = args.int(2);
+        if !matches!(target, 1 | 2 | 3 | 5 | 6 | 7) {
+            return Err(Failure::Status(3, "Unknown target service".to_string()));
+        }
+        Ok(self.service(caller, target)?.message())
+    }
+
+    #[unconfined]
+    pub fn users_token(&self) -> Result<String, Failure> {
+        let mut cached = self.users.lock();
+        if let Some((token, seconds)) = &*cached && *seconds > clock::unix_seconds() + 60 {
+            return Ok(token.clone());
+        }
+        let signed = match self.service(1, 2) {
+            Ok(signed) => signed,
+            Err(error) => {
+                if let Some((token, seconds)) = &*cached && *seconds > clock::unix_seconds() {
+                    return Ok(token.clone());
+                }
+                return Err(error);
+            }
+        };
+        *cached = Some((signed.token.clone(), signed.seconds));
+        Ok(signed.token)
+    }
+
+    #[unconfined]
+    pub fn refresh(&self, pg: &mut Connection, value: &str) -> Result<Message, Failure> {
+        let rows = pg.query(r#"SELECT "Id","UserId","DeviceId","ExpiresAt" FROM "RefreshTokens" WHERE "Value"=$1 LIMIT 1"#,
+            &[Parameter::Text(value)])?;
+        let invalid = Refusal { code: "7E6A31C5-3C4D-412E-87BC-0A387617A5D3", message: "InvalidRefreshTokenException" };
+        let Some(mut row) = rows.first() else { return Err(Failure::Refused(invalid)) };
+        let id = row.long();
+        let user = row.long();
+        let device = row.text();
+        if row.long() < clock::now() || device.is_empty() { return Err(Failure::Refused(invalid)); }
+        let token = self.sign("user", vec![("user", number(user)), ("device", Json::Text(device)), ("session", number(id))])?;
+        let mut response = Message::new();
+        response.message(2, &token.message());
+        Ok(response)
+    }
+}

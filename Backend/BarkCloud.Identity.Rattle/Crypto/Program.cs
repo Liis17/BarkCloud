@@ -1,0 +1,125 @@
+using Fido2NetLib;
+using Fido2NetLib.Objects;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using BarkCloud.Identity.Services;
+using BarkCloud.Identity.Settings;
+using BarkCloud.Shared.Identity;
+
+if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
+    return 1;
+
+var privateKey = Environment.GetEnvironmentVariable("JWT_PRIVATE_KEY_FILE");
+try
+{
+    // Validate before the launcher exposes the gRPC listener. JwtService owns its cached key.
+    RsaJwtKeys.LoadSigningKey(privateKey).Rsa?.Dispose();
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine($"Crypto startup: {error.GetType().Name}");
+    return 1;
+}
+
+var jwt = new JwtService(new JwtSettings
+{
+    Issuer = Required("JwtSettings__Issuer"),
+    Audience = Required("JwtSettings__Audience"),
+    ExpiryMinutes = int.Parse(Required("JwtSettings__ExpiryMinutes")),
+    PrivateKeyFile = privateKey
+});
+var webAuthnRpId = Environment.GetEnvironmentVariable("WebAuthn__RpId") ?? "localhost";
+var webAuthnServerName = Environment.GetEnvironmentVariable("WebAuthn__ServerName") ?? "BarkCloud";
+// Origins хранится одной строкой (через запятую). Если пусто — выводим из RP ID.
+var webAuthnOriginsRaw = Environment.GetEnvironmentVariable("WebAuthn__Origins");
+var webAuthnOrigins = string.IsNullOrWhiteSpace(webAuthnOriginsRaw)
+    ? [$"https://{webAuthnRpId}"]
+    : webAuthnOriginsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+var androidCertificateFingerprint = Environment.GetEnvironmentVariable("BarkCloud__AndroidCertificateSha256Fingerprint");
+if (!string.IsNullOrWhiteSpace(androidCertificateFingerprint))
+{
+    var fingerprintHex = androidCertificateFingerprint
+        .Replace(":", "", StringComparison.Ordinal)
+        .Replace(" ", "", StringComparison.Ordinal)
+        .Trim();
+    if (fingerprintHex.Length != 64 || !fingerprintHex.All(Uri.IsHexDigit))
+        throw new InvalidOperationException(
+            "BarkCloud:AndroidCertificateSha256Fingerprint must be a 32-byte SHA-256 fingerprint in hexadecimal.");
+
+    var apkKeyHash = Convert.ToBase64String(Convert.FromHexString(fingerprintHex))
+        .TrimEnd('=')
+        .Replace("+", "-", StringComparison.Ordinal)
+        .Replace("/", "_", StringComparison.Ordinal);
+    webAuthnOrigins = [.. webAuthnOrigins, $"android:apk-key-hash:{apkKeyHash}"];
+}
+
+IFido2 fido2 = new Fido2(new Fido2Configuration
+{
+    RPID = webAuthnRpId,
+    RPName = webAuthnServerName,
+    Origins = new HashSet<string>(webAuthnOrigins)
+});
+
+var registry = ServiceCredentialRegistry.Parse(Environment.GetEnvironmentVariable("SERVICE_CREDENTIALS"));
+Console.WriteLine("ready");
+while (Console.ReadLine() is { } line)
+{
+    var operation = "decode";
+    try
+    {
+        using var doc = JsonDocument.Parse(line);
+        var op = doc.RootElement.GetProperty("op").GetString();
+        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp")
+            operation = op;
+        Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
+    }
+    catch (Exception error)
+    {
+        // Never log RPC arguments, secrets, tokens or exception text from cryptographic providers.
+        Console.Error.WriteLine($"Crypto {operation}: {error.GetType().Name}");
+        Console.WriteLine("null");
+    }
+}
+return 0;
+
+static string Required(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
+    ? value : throw new InvalidOperationException(name);
+
+object Execute(string operation, JsonElement request)
+{
+    string Text(string key) => request.GetProperty(key).GetString() ?? throw new FormatException();
+    long Id(string key) => request.GetProperty(key).GetInt64();
+    switch (operation)
+    {
+        case "match":
+            var candidate = Encoding.UTF8.GetBytes(Text("credential"));
+            foreach (var (service, secret) in registry)
+                if (CryptographicOperations.FixedTimeEquals(candidate, Encoding.UTF8.GetBytes(secret)))
+                    return new { caller = (int)service };
+            return new { caller = 0 };
+        case "service":
+            var (token, expires) = jwt.GenerateServiceToken((ServiceId)request.GetProperty("caller").GetInt32(),
+                (ServiceId)request.GetProperty("target").GetInt32());
+            return new { token, seconds = expires.ToUnixTimeSeconds(), nanos = expires.Ticks % TimeSpan.TicksPerSecond * 100 };
+        case "user":
+            var result = jwt.GenerateUserToken(Id("user"), Text("device"), Id("session"));
+            return new { token = result.Value, seconds = result.ExpirationDate.Seconds, nanos = result.ExpirationDate.Nanos };
+        case "assertion":
+            var options = fido2.GetAssertionOptions(new GetAssertionOptionsParams
+            {
+                AllowedCredentials = new List<PublicKeyCredentialDescriptor>(),
+                UserVerification = UserVerificationRequirement.Required
+            });
+            return new { options = options.ToJson() };
+        case "hash":
+            return new { hash = PasswordHasher.HashPassword(Text("password")) };
+        case "verify":
+            return new { valid = PasswordHasher.VerifyPassword(Text("password"), Text("hash")) };
+        case "totp":
+            var verified = TotpVerificationService.Verify(Id("user"), Text("secret"), Id("generation"), Text("code"));
+            return new { step = verified?.TimeStep };
+        default:
+            throw new FormatException();
+    }
+}

@@ -1,0 +1,46 @@
+use crate::{clock, id};
+use crate::failure::Failure;
+use crate::pg::{Connection, Parameter};
+use crate::proto::Message;
+use crate::tokens::Tokens;
+
+// AuthLimits.WebAuthnByIp. Reserve before generating the challenge, including concurrent requests.
+#[unconfined]
+fn reserve(pg: &mut Connection, source: &str) -> Result<(), Failure> {
+    let key = format!("webauthn-ip:ip:{source}");
+    let now = clock::now();
+    let reserved = pg.query(r#"INSERT INTO "AuthAttemptCounters" AS c ("Key","Count","WindowEndsAt")
+        VALUES ($1,1,$3) ON CONFLICT ("Key") DO UPDATE SET
+        "Count"=CASE WHEN c."WindowEndsAt"<=$2 THEN 1 ELSE c."Count"+1 END,
+        "WindowEndsAt"=CASE WHEN c."WindowEndsAt"<=$2 THEN $3 ELSE c."WindowEndsAt" END
+        WHERE c."WindowEndsAt"<=$2 OR c."Count"<60 RETURNING "Count""#,
+        &[Parameter::Text(&key), Parameter::Time(now), Parameter::Time(now + 15 * clock::MINUTE)])?;
+    if reserved.is_empty() {
+        let window = pg.query(r#"SELECT "WindowEndsAt" FROM "AuthAttemptCounters" WHERE "Key"=$1"#,
+            &[Parameter::Text(&key)])?;
+        let seconds = (window.scalar_long() - now + 999999) / 1000000;
+        return Err(Failure::Detailed("8F2B6D41-5A93-4C7E-B0D8-1E4A7C9F3B26",
+            "Слишком много запросов. Повторите позже".to_string(),
+            vec![("x-retry-after-seconds", seconds.max(1).to_string())]));
+    }
+    if reserved.scalar_int() == 1 {
+        pg.execute(r#"DELETE FROM "AuthAttemptCounters" WHERE "WindowEndsAt" < $1"#,
+            &[Parameter::Time(now - 60 * clock::MINUTE)])?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn begin(pg: &mut Connection, tokens: &Tokens, source: &str) -> Result<Message, Failure> {
+    reserve(pg, source)?;
+    let reply = tokens.exchange("assertion", Vec::new())?;
+    let options = reply.get("options").optional_text().ok_or(Failure::Other("Invalid FIDO2 reply".to_string()))?;
+    let challenge = id::new();
+    pg.execute(r#"INSERT INTO "WebAuthnChallenges" ("Id","UserId","Type","OptionsJson","ExpiresAt","SecurityStateVersion")
+        VALUES ($1,0,1,$2,$3,0)"#, &[Parameter::Id(challenge), Parameter::Text(&options),
+        Parameter::Time(clock::now() + 5 * clock::MINUTE)])?;
+    let mut message = Message::new();
+    message.text(1, &options);
+    message.text(2, &id::show(challenge));
+    Ok(message)
+}

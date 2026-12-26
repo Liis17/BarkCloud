@@ -20,7 +20,7 @@ cp src/*.rt ../BarkCloud.Users.Rattle/src/config.rt "$stage/"
 shared=../BarkCloud.Files.Rattle/src
 cp "$shared"/{bytes,clock,crypto,failure,frames,hpack,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
 for module in pg log metrics; do
-  sed 's/BarkCloud[.]Files/BarkCloud.Identity/g' "$shared/$module.rt" > "$stage/$module.rt"
+  sed -e 's/BarkCloud[.]Files/BarkCloud.Identity/g' -e 's/io::stdout()/io::stderr()/g' "$shared/$module.rt" > "$stage/$module.rt"
 done
 library=$rattle/library
 "${COMPILER:-$rattle/build/rattle}" build --unproved --crate-name identity --output "$output" \

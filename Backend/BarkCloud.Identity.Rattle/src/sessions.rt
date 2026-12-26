@@ -9,7 +9,7 @@ use std::time::Duration;
 #[derive(Drop)]
 pub struct Sessions {
     users: rpc::Target,
-    token: String,
+    pub tokens: crate::tokens::Tokens,
     lifetime: i64,
 }
 
@@ -20,7 +20,7 @@ impl Sessions {
         let port = config.text("IDENTITY_TEST_USERS_PORT").parse::<u16>().map_err(|_| "Missing Users port".to_string())?;
         let users = rpc::Target::parse(&format!("http://127.0.0.1:{port}"))?;
         Ok(Sessions {
-            users, token: config.text("IDENTITY_TEST_USERS_TOKEN"),
+            users, tokens: crate::tokens::Tokens::new(),
             lifetime: (i64::from(minutes) + 1) * clock::MINUTE,
         })
     }
@@ -28,7 +28,8 @@ impl Sessions {
     #[unconfined]
     fn call(&self, method: &str, request: Message) -> Vec<u8> {
         let path = format!("/barkcloud.users.UsersServerApi/{method}");
-        match rpc::call(&self.users, &path, &[("x-auth-token", self.token.as_str())], request, Duration::from_secs(10)) {
+        match self.tokens.users_token().and_then(|token| rpc::call(
+            &self.users, &path, &[("x-auth-token", token.as_str())], request, Duration::from_secs(10))) {
             Ok(answer) => answer,
             Err(_) => {
                 log::warning("Identity", &format!("Users {method} failed"));

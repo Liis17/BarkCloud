@@ -94,10 +94,11 @@ struct Refusal {
     status: u8,
     message: String,
     code: Option<&'static str>,
+    metadata: Vec<(&'static str, String)>,
 }
 
 fn refusal(status: u8, message: &str) -> Refusal {
-    Refusal { status, message: message.to_string(), code: None }
+    Refusal { status, message: message.to_string(), metadata: Vec::new(), code: None }
 }
 
 /// `grpc-message` is ASCII, with the other bytes percent-encoded.
@@ -207,7 +208,7 @@ impl Service {
                 hpack::encode(&mut tail, "grpc-status", "0");
                 job.client.respond(job.stream, Response { head, body, tail });
             }
-            Err(refusal) if refusal.status == 16 => {
+            Err(refusal) if refusal.status == 16 && refusal.message.starts_with("Bearer") => {
                 let mut head = http2::response_head(401);
                 hpack::encode(&mut head, "www-authenticate", &refusal.message);
                 job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
@@ -216,6 +217,7 @@ impl Service {
             Err(refusal) => {
                 hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
                 hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
+                for (key, value) in refusal.metadata { hpack::encode(&mut head, key, &value); }
                 if let Some(code) = refusal.code {
                     hpack::encode(&mut head, "x-error-code", code);
                 }
@@ -231,39 +233,48 @@ impl Service {
             return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
         };
         let feed = path == FEED;
-        if !feed && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
+        let issue = name == "identity.ServiceCredentialsApi/GetServiceToken";
+        let refresh = name == "identity.IdentityApi/CreateToken";
+        let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
+        let anonymous = issue || refresh || assertion;
+        if !anonymous && !feed && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
             return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
         }
-        let token = job.request.get("x-auth-token").or_else(|| {
-            job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
-        });
-        let Some(token) = token else { return Err(refusal(16, "Bearer")) };
-        let Some(claims) = self.verifier.verify(token.trim()) else {
-            return Err(refusal(16, r#"Bearer error="invalid_token""#));
+        let (user, device) = if anonymous {
+            (0, String::new())
+        } else {
+            let token = job.request.get("x-auth-token").or_else(|| {
+                job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
+            });
+            let Some(token) = token else { return Err(refusal(16, "Bearer")) };
+            let Some(claims) = self.verifier.verify(token.trim()) else {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
+            };
+            let known = matches!(claims.service_id.as_str(),
+                "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7");
+            let user = claims.user_id.unwrap_or(0);
+            if feed && (!claims.is_service || !known || claims.target_service.as_str() != "1"
+                || !claims.permissions.as_ref().is_some_and(|p| p.split(' ').any(|item| item == "revocation.read"))) {
+                return Err(refusal(7, "Permission denied"));
+            }
+            if !feed && (!claims.is_user || user <= 0) {
+                return Err(refusal(7, "Permission denied"));
+            }
+            if !feed {
+                let revoked = worker.connection().and_then(|pg| crate::revocations::revoked(pg, user, &claims))
+                    .map_err(|error| self.unexpected(error))?;
+                if revoked { return Err(refusal(16, r#"Bearer error="invalid_token""#)); }
+            }
+            (user, claims.device_id)
         };
-        let known = matches!(claims.service_id.as_str(),
-            "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7");
-        let user = claims.user_id.unwrap_or(0);
-        if feed && (!claims.is_service || !known || claims.target_service.as_str() != "1"
-            || !claims.permissions.as_ref().is_some_and(|p| p.split(' ').any(|item| item == "revocation.read"))) {
-            return Err(refusal(7, "Permission denied"));
-        }
-        if !feed && (!claims.is_user || user <= 0) {
-            return Err(refusal(7, "Permission denied"));
-        }
-        if !feed {
-            let revoked = worker.connection().and_then(|pg| crate::revocations::revoked(pg, user, &claims))
-                .map_err(|error| self.unexpected(error))?;
-            if revoked { return Err(refusal(16, r#"Bearer error="invalid_token""#)); }
-        }
         for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
             let encoded = job.request.get(field).unwrap_or("");
             if !encoded.is_empty() && (encoded.len() % 4 != 0 || crate::crypto::from_base64(encoded).is_none()) {
                 return Err(Refusal {
                     status: UNKNOWN,
                     message: "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.".to_string(),
-                    code: Some(UNEXPECTED),
+                    metadata: Vec::new(), code: Some(UNEXPECTED),
                 });
             }
         }
@@ -273,23 +284,36 @@ impl Service {
 
         self.metrics.increment("grpc_requests_total");
         let start = Instant::now();
-        let result = worker.connection().and_then(|pg| {
-            if feed { return crate::revocations::fetch(pg, &arguments); }
-            match name {
-                "identity.IdentityApi/ListOtpVerification" => crate::profile::otp(pg, user),
-                "identity.IdentityApi/ListWebAuthnCredentials" => crate::profile::credentials(pg, user),
-                "identity.IdentityApi/GetActiveSessions" => self.sessions.list(pg, user),
-                "identity.IdentityApi/RemoveActiveSession" => {
-                    self.metrics.increment("session_removal_attempts");
-                    self.sessions.remove(pg, user, arguments.text(1), true)
+        let result = if issue {
+            self.sessions.tokens.issue(&arguments)
+        } else {
+            worker.connection().and_then(|pg| {
+                if assertion {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    return crate::webauthn::begin(pg, &self.sessions.tokens, &ip);
                 }
-                "identity.IdentityApi/Logout" => self.sessions.remove(pg, user, &claims.device_id, false),
-                _ => Err(Failure::Status(UNIMPLEMENTED, "Method is unimplemented.".to_string())),
-            }
-        });
+                if refresh {
+                    self.metrics.increment("tokens_refresh_attempts");
+                    return self.sessions.tokens.refresh(pg, arguments.text(1));
+                }
+                if feed { return crate::revocations::fetch(pg, &arguments); }
+                match name {
+                    "identity.IdentityApi/ListOtpVerification" => crate::profile::otp(pg, user),
+                    "identity.IdentityApi/ListWebAuthnCredentials" => crate::profile::credentials(pg, user),
+                    "identity.IdentityApi/GetActiveSessions" => self.sessions.list(pg, user),
+                    "identity.IdentityApi/RemoveActiveSession" => {
+                        self.metrics.increment("session_removal_attempts");
+                        self.sessions.remove(pg, user, arguments.text(1), true)
+                    }
+                    "identity.IdentityApi/Logout" => self.sessions.remove(pg, user, &device, false),
+                    _ => Err(Failure::Status(UNIMPLEMENTED, "Method is unimplemented.".to_string())),
+                }
+            })
+        };
         self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
         match result {
             Ok(message) => {
+                if refresh { self.metrics.increment("tokens_refreshed"); }
                 if matches!(name, "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
                     self.metrics.increment("sessions_revoked");
                     self.metrics.increment(if name == "identity.IdentityApi/Logout" { "logouts" } else { "sessions_removed" });
@@ -298,10 +322,15 @@ impl Service {
             }
             Err(Failure::Refused(reason)) => {
                 self.metrics.increment("grpc_requests_failed");
+                if refresh { self.metrics.increment("tokens_refresh_invalid"); }
                 if name == "identity.IdentityApi/RemoveActiveSession" {
                     self.metrics.increment("session_removal_failed_not_found");
                 }
-                Err(Refusal { status: 9, message: reason.message.to_string(), code: Some(reason.code) })
+                Err(Refusal { status: 9, message: reason.message.to_string(), metadata: Vec::new(), code: Some(reason.code) })
+            }
+            Err(Failure::Detailed(code, message, metadata)) => {
+                self.metrics.increment("grpc_requests_failed");
+                Err(Refusal { status: 9, message, code: Some(code), metadata })
             }
             Err(Failure::Status(status, detail)) => Err(refusal(status, &detail)),
             Err(error) => Err(self.unexpected(error)),
@@ -312,7 +341,7 @@ impl Service {
     fn unexpected(&self, error: Failure) -> Refusal {
         self.metrics.increment("grpc_requests_errors");
         log::error("Identity", &error.message());
-        Refusal { status: UNKNOWN, message: "Identity request failed".to_string(), code: Some(UNEXPECTED) }
+        Refusal { status: UNKNOWN, message: "Identity request failed".to_string(), metadata: Vec::new(), code: Some(UNEXPECTED) }
     }
 }
 

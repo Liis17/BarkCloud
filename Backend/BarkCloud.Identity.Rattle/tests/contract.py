@@ -1,6 +1,10 @@
 """Run against a disposable PostgreSQL cluster on Windows and the WSL1 binary."""
 
 import contextlib
+import base64
+import json
+import hashlib
+import hmac
 from concurrent.futures import ThreadPoolExecutor
 import os
 import secrets
@@ -12,6 +16,8 @@ from threading import Barrier, Event
 from pathlib import Path
 
 import grpc
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "BarkCloud.Files.Rattle/tests"))
 from common import Signer, load  # noqa: E402
@@ -28,6 +34,8 @@ def call(method, token, status=None, since=None, extra=(), **kwargs):
         if method == "GetRevokedSessions"
         else "identity.IdentityApi"
     )
+    if method == "GetServiceToken":
+        api = "identity.ServiceCredentialsApi"
     path, request, response = contracts.method("barkcloud." + api, method)
     body = request(**kwargs)
     if since is not None:
@@ -39,6 +47,8 @@ def call(method, token, status=None, since=None, extra=(), **kwargs):
             body.SerializeToString(), metadata=metadata, timeout=5
         )
     except grpc.RpcError as error:
+        if status is None:
+            raise
         assert error.code().name == status, (method, error)
         return dict(error.initial_metadata() + error.trailing_metadata())
     assert status is None, (method, status)
@@ -74,7 +84,30 @@ def sql(db, stmt):
 
 with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     d = Path(td) / "data"
+    key = rsa.generate_private_key(65537, 3072)
+    private = Path(td) / "jwt.key"
+    private.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    (Path(td) / "jwt.pub").write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
     signer = Signer(td)
+
+    def payload(token):
+        head, body, signature = token.split(".")
+        key.public_key().verify(
+            base64.urlsafe_b64decode(signature + "=="),
+            f"{head}.{body}".encode(),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        return json.loads(base64.urlsafe_b64decode(body + "=="))
+
     pw = secrets.token_hex(16)
     f = Path(td) / "pw"
     f.write_text(pw)
@@ -117,9 +150,14 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     sql(
         db,
         """
+    CREATE TABLE "AuthAttemptCounters" ("Key" text PRIMARY KEY, "Count" integer, "WindowEndsAt" timestamptz);
+    CREATE TABLE "WebAuthnChallenges" ("Id" uuid PRIMARY KEY,"UserId" bigint,"Type" integer,"OptionsJson" text,"ExpiresAt" timestamptz,"SecurityStateVersion" bigint);
     CREATE TABLE "RefreshTokens" ("Id" bigint, "UserId" bigint,"DeviceId" text,"CreatedAt" timestamptz,"ExpiresAt" timestamptz);
     INSERT INTO "RefreshTokens" VALUES
     (50,1,'desk',now(),now()),(51,1,'desk',now(),now()),(52,2,'desk',now(),now()),(53,1,'fail',now(),now());
+    ALTER TABLE "RefreshTokens" ADD COLUMN "Value" text;
+    UPDATE "RefreshTokens" SET "Value"='expired' WHERE "Id"=50;
+    UPDATE "RefreshTokens" SET "Value"='fresh', "ExpiresAt"=now()+interval '1 day' WHERE "Id"=51;
     ALTER TABLE "RevokedSessions" ADD CHECK ("DeviceId" <> 'fail');
     """,
     )
@@ -132,7 +170,9 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
         _, req, res = contracts.method(api, method)
 
         def handle(request, context):
-            assert dict(context.invocation_metadata())["x-auth-token"] == "test-users"
+            identity = payload(dict(context.invocation_metadata())["x-auth-token"])
+            assert identity["x-service-id"] == "1" and identity["x-target-service"] == "2"
+            assert set(identity["x-permissions"].split()) == {"users-server.read", "users-server.write"}
             assert request.user_id == 1
             reply = res()
             if method == "GetUserDevices":
@@ -167,24 +207,113 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     stack.callback(lambda: server.stop(0).wait())
     wsl = ["wsl", "-d", "rattle", "--exec"]
     pub = sp.check_output([*wsl, "wslpath", "-a", str(Path(td) / "jwt.pub")], text=True).strip()
+    helper = Path(__file__).resolve().parents[1] / "Crypto/bin/Release/net10.0/Identity.Crypto.dll"
+    crypto = stack.enter_context(
+        sp.Popen(
+            ["dotnet", helper],
+            stdin=sp.PIPE,
+            stdout=sp.PIPE,
+            env=dict(
+                os.environ,
+                JwtSettings__Issuer="test-issuer",
+                JwtSettings__Audience="test-audience",
+                JwtSettings__ExpiryMinutes="15",
+                JWT_PRIVATE_KEY_FILE=str(private),
+                WebAuthn__RpId="bark.test",
+                SERVICE_CREDENTIALS="Users=fixture=key;Files=file-key",
+            ),
+        )
+    )
+
+    assert crypto.stdout.readline().strip() == b"ready"
+
+    def invoke(op, **data):
+        crypto.stdin.write(json.dumps(dict(op=op, **data)).encode() + b"\n")
+        crypto.stdin.flush()
+        return json.loads(crypto.stdout.readline())
+
+    rejected = sp.run(
+        ["dotnet", helper],
+        input=b"",
+        capture_output=True,
+        timeout=10,
+        env=dict(os.environ, JWT_PRIVATE_KEY_FILE=str(Path(td) / "missing-private.pem")),
+    )
+    assert rejected.returncode != 0 and not rejected.stdout
+    assert b"Crypto startup:" in rejected.stderr and b"missing-private" not in rejected.stderr
+    password = "fixture!é"
+    hashed = invoke("hash", password=password)["hash"]
+    assert hashed[4:6] == "12"
+    assert invoke("verify", password=password, hash=hashed)["valid"]
+    assert not invoke("verify", password="wrong", hash=hashed)["valid"]
+    legacy = base64.b64encode(hashlib.sha256(password.encode()).digest()).decode()
+    assert invoke("verify", password=password, hash=legacy)["valid"]
+    secret = secrets.token_bytes(20)
+    step = int(time.time()) // 30
+    digest = hmac.digest(secret, step.to_bytes(8, "big"), "sha1")
+    offset = digest[-1] & 15
+    code = (int.from_bytes(digest[offset : offset + 4], "big") & 0x7FFFFFFF) % 1000000
+    assert (
+        invoke("totp", user=1, generation=2, secret=base64.b32encode(secret).decode(), code=f"{code:06d}")[
+            "step"
+        ]
+        == step
+    )
+    alive = Path(td) / "alive"
+    alive.touch()
+    linux_helper = os.environ.get("IDENTITY_LINUX_CRYPTO")
+    folder = pub.rsplit("/", 1)[0]
+    if linux_helper:
+        launcher = Path(td) / "crypto.sh"
+        launcher.write_text(
+            """#!/bin/bash
+"$CRYPTO_BINARY" <&0 & signer=$!
+while [[ -f "$ALIVE" && ! -f "$ALIVE.stop" ]] && kill -0 "$signer" 2>/dev/null; do sleep 0.05; done
+kill "$signer" 2>/dev/null
+wait "$signer"
+""",
+            newline="\n",
+        )
     command = [
         *wsl,
         "env",
+        *(
+            [
+                f"CRYPTO_BINARY={linux_helper}",
+                f"ALIVE={folder}/alive",
+                f"JWT_PRIVATE_KEY_FILE={folder}/jwt.key",
+                "WebAuthn__RpId=bark.test",
+                "SERVICE_CREDENTIALS=Users=fixture=key;Files=file-key",
+            ]
+            if linux_helper
+            else []
+        ),
         "RunSettings__Port=58236",
         "JwtSettings__ExpiryMinutes=15",
         f"IDENTITY_TEST_USERS_PORT={port}",
-        "IDENTITY_TEST_USERS_TOKEN=test-users",
         "JwtSettings__Issuer=test-issuer",
         "JwtSettings__Audience=test-audience",
         "JwtSettings__PublicKeyFile=" + pub,
         f"IdentityDb=Host=127.0.0.1;Port=55836;Database={db};Username=identity_test;Password={pw}",
         "bash",
         "-c",
-        '"$1" & pid=$!; read -r line; kill "$pid"; wait "$pid"',
+        'alive=$1; shift; "$@" <&0 & pid=$!; while [[ -f "$alive" ]] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; kill "$pid" 2>/dev/null; wait "$pid"',
         "bash",
-        binary,
+        folder + "/alive",
+        *(
+            ["bash", "Backend/BarkCloud.Identity.Rattle/run.sh", binary, folder + "/crypto.sh"]
+            if linux_helper
+            else [binary]
+        ),
     ]
-    with sp.Popen(command, stdin=sp.PIPE) as proc, grpc.insecure_channel("127.0.0.1:58236") as channel:
+    with (
+        sp.Popen(
+            command,
+            stdin=sp.DEVNULL if linux_helper else crypto.stdout,
+            stdout=None if linux_helper else crypto.stdin,
+        ) as proc,
+        grpc.insecure_channel("127.0.0.1:58236") as channel,
+    ):
         try:
             grpc.channel_ready_future(channel).result(timeout=8)
             claims = {
@@ -193,17 +322,67 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
                 "x-target-service": "1",
                 "x-permissions": "revocation.read",
             }
-            service = signer.sign(claims)
+            begin = "BeginWebAuthnAssertion"
+            challenge = call(begin, None)
+            options = json.loads(challenge.options_json)
+            assert options["rpId"] == "bark.test" and options["userVerification"] == "required"
+            assert not options.get("allowCredentials") and options["challenge"]
+            assert (
+                sql(
+                    db,
+                    f"""SELECT "OptionsJson" FROM "WebAuthnChallenges" WHERE "Id"='{challenge.challenge_id}'
+                AND "Type"=1 AND "UserId"=0 AND "ExpiresAt" BETWEEN now()+interval '290 seconds' AND now()+interval '301 seconds'""",
+                )
+                == challenge.options_json
+            )
+            sql(db, """UPDATE "AuthAttemptCounters" SET "Count"=59""")
+            with ThreadPoolExecutor(4) as pool:
+
+                def attempt(i):
+                    try:
+                        return call(
+                            begin, None, extra=(("x-ip-address", base64.b64encode(str(i).encode()).decode()),)
+                        )
+                    except grpc.RpcError as exc:
+                        assert exc.code() == grpc.StatusCode.FAILED_PRECONDITION
+                        return None
+
+                assert sum(x is not None for x in pool.map(attempt, range(4))) == 1
+            limited = call(begin, None, "FAILED_PRECONDITION")
+            assert limited["x-error-code"] == "8F2B6D41-5A93-4C7E-B0D8-1E4A7C9F3B26"
+            assert 1 <= int(limited["x-retry-after-seconds"]) <= 900
+            assert sql(db, 'SELECT count(*) FROM "WebAuthnChallenges"') == "2"
+            issue = "GetServiceToken"
+            call(issue, None, "UNAUTHENTICATED", credential="wrong", target_service=4)
+            call(issue, None, "INVALID_ARGUMENT", credential="fixture=key", target_service=4)
+            issued = call(issue, None, credential="fixture=key", target_service=1)
+            service = issued.token
+            info = payload(service)
+            assert info["x-service-id"] == "2" and info["x-target-service"] == "1"
+            assert set(info["x-permissions"].split()) == {"revocation.read", "files-server.read"}
+            assert info["exp"] == issued.expires_at.seconds and abs(info["exp"] - time.time() - 600) < 10
+            refresh = "CreateToken"
+            for value in ("missing", "expired"):
+                err = call(refresh, None, "FAILED_PRECONDITION", refresh_token=value)
+                assert err["x-error-code"] == "7E6A31C5-3C4D-412E-87BC-0A387617A5D3"
+            issued_user = call(refresh, None, refresh_token="fresh").access_token
+            info = payload(issued_user.value)
+            assert info["x-user-id"] == "1" and info["x-session-id"] == "51" and info["x-device-id"] == "desk"
+            assert (
+                info["exp"] == issued_user.expiration_date.seconds
+                and abs(info["exp"] - time.time() - 900) < 10
+            )
+            assert call("ListOtpVerification", issued_user.value).authenticator_enabled
             feed = "GetRevokedSessions"
             call(feed, None, "UNAUTHENTICATED")
             call(feed, signer.sign(claims, seconds=-300), "UNAUTHENTICATED")
             call(feed, signer.user(1), "PERMISSION_DENIED")
-            for key, val in [
+            for claim, val in [
                 ("x-target-service", "2"),
                 ("x-service-id", "0"),
                 ("x-permissions", "revocation.read.other"),
             ]:
-                call(feed, signer.sign({**claims, key: val}), "PERMISSION_DENIED")
+                call(feed, signer.sign({**claims, claim: val}), "PERMISSION_DENIED")
             result = call(feed, service)
             assert abs(result.server_time.seconds - time.time()) < 10
             items = {x.device_id: x for x in result.sessions}
@@ -262,6 +441,8 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             call(remove, token, "UNKNOWN", device_id="fail")
             assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "Id"=53') == "1"
             call(remove, token, device_id="desk")
+            call(refresh, None, "FAILED_PRECONDITION", refresh_token="fresh")
+            call(otp, issued_user.value, "UNAUTHENTICATED")
             assert deleted == ["desk"]
             assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "Id"=52') == "1"
             error = call(remove, token, "FAILED_PRECONDITION", device_id="desk")
@@ -281,6 +462,13 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             assert batch["desk"].expires_at.seconds - batch["desk"].revoked_at.seconds == 960
             server.stop(0).wait()
             assert len(call("GetActiveSessions", signer.user(1, "other")).sessions) == 1
+            if linux_helper:
+                (Path(td) / "alive.stop").touch()
+                time.sleep(0.4)
+            crypto.terminate()
+            crypto.wait(timeout=5)
+            call(issue, None, "UNAVAILABLE", credential="fixture=key", target_service=1)
+            assert call(feed, service).sessions
             print("Identity contract passed")
         finally:
-            proc.stdin.close()
+            alive.unlink()
