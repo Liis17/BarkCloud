@@ -318,14 +318,19 @@ impl Input {
     /// Makes a durable queue, and the exchange of the same name that leads to it.
     #[unconfined]
     pub fn declare_queue(&mut self, name: &str) -> Result<(), Failure> {
-        self.declare_exchange(name)?;
+        self.declare_bound_queue(name, name)
+    }
+
+    #[unconfined]
+    pub fn declare_bound_queue(&mut self, name: &str, exchange: &str) -> Result<(), Failure> {
+        self.declare_exchange(exchange)?;
         let mut declare = method(50, 10);
         declare.extend_from_slice(&[0, 0]);
         put_short(&mut declare, name);
         declare.push(2);
         put_table(&mut declare, &[]);
         self.ask(PUBLISHING, &declare, 11)?;
-        self.bind(method(50, 20), 21, name, name)
+        self.bind(method(50, 20), 21, name, exchange)
     }
 
     /// Starts to receive from a queue on a new channel, up to `count` unanswered messages at a time.

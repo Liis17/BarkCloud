@@ -18,7 +18,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp src/*.rt src/schema.sql src/descriptors.txt "$stage/"
 shared=../BarkCloud.Files.Rattle/src
-cp "$shared"/{amqp,bytes,clock,crypto,failure,hpack,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
+cp "$shared"/{amqp,bytes,clock,crypto,failure,frames,hpack,http2,id,json,jwt,proto,rpc,text,uri}.rt "$stage/"
 for module in pg log metrics; do
   sed 's/BarkCloud[.]Files/BarkCloud.Users/g' "$shared/$module.rt" > "$stage/$module.rt"
 done

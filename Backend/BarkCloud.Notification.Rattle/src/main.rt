@@ -1,0 +1,188 @@
+#![targets("x86_64-linux")]
+mod amqp;
+mod bytes;
+mod clock;
+mod config;
+mod crypto;
+mod failure;
+mod frames;
+mod hpack;
+mod id;
+mod json;
+mod log;
+mod mail;
+mod metrics;
+mod proto;
+mod rpc;
+mod text;
+mod uri;
+
+use amqp::{Delivery, Input, Link, Outgoing, Settings, Value};
+use config::Config;
+use failure::Failure;
+use json::Json;
+use metrics::Metrics;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const QUEUE: &str = "notifications-email-handler";
+const EMAIL: &str = "BarkCloud.Shared.Queue.Notifications:EmailNotification";
+const FAULT: &str = "MassTransit:Fault--BarkCloud.Shared.Queue.Notifications:EmailNotification--";
+const CONTENT: &str = "application/vnd.masstransit+json";
+// The provisioned user can write the two side queues, but cannot bind their namesake exchanges.
+// Every replica uses the same bus exchanges, so reconnecting never accumulates bindings.
+const ERROR: &str = "bark-notification-bus-f339bf85878145848976cbf4d557af9d_error";
+const SKIPPED: &str = "bark-notification-bus-f339bf85878145848976cbf4d557af9d_skipped";
+
+#[derive(Drop)]
+struct Consumer {
+    config: Config,
+    metrics: Arc<Metrics>,
+    // One SMTP transaction owns both directions of the transport until its reply.
+    transport: Mutex<()>,
+}
+
+#[unconfined]
+fn connect(settings: &Settings) -> Result<Input, Failure> {
+    let mut input = Input::open(settings)?;
+    input.declare_queue(QUEUE)?;
+    input.declare_bound_queue(&format!("{QUEUE}_error"), ERROR)?;
+    input.declare_bound_queue(&format!("{QUEUE}_skipped"), SKIPPED)?;
+    input.declare_exchange(EMAIL)?;
+    input.bind_exchange(QUEUE, EMAIL)?;
+    input.declare_exchange(FAULT)?;
+    input.declare_exchange("MassTransit:Fault")?;
+    input.bind_exchange("MassTransit:Fault", FAULT)?;
+    input.consume(2, QUEUE, 1)?;
+    Ok(input)
+}
+
+fn field(name: &str, value: Json) -> (String, Json) {
+    (name.to_string(), value)
+}
+
+fn fault(envelope: &Json, reason: &str) -> Outgoing {
+    let key = id::show(id::new());
+    let now = clock::iso(clock::now());
+    let exception = Json::Object(vec![
+        field("exceptionType", Json::Text("BarkCloud.Notification.EmailException".to_string())),
+        field("message", Json::Text(reason.to_string())),
+    ]);
+    let event = Json::Object(vec![
+        field("faultId", Json::Text(id::show(id::new()))),
+        field("faultedMessageId", envelope.get("messageId").clone()),
+        field("timestamp", Json::Text(now.clone())),
+        field("exceptions", Json::List(vec![exception])),
+        field("faultMessageTypes", envelope.get("messageType").clone()),
+        field("message", envelope.get("message").clone()),
+    ]);
+    let types = vec![
+        Json::Text(format!("urn:message:MassTransit:Fault[[{EMAIL}]]")),
+        Json::Text("urn:message:MassTransit:Fault[[BarkCloud.Shared.Queue.Notifications:Notification]]".to_string()),
+        Json::Text("urn:message:MassTransit:Fault".to_string())];
+    let body = Json::Object(vec![
+        field("messageId", Json::Text(key.clone())),
+        field("conversationId", envelope.get("conversationId").clone()),
+        field("messageType", Json::List(types)),
+        field("sentTime", Json::Text(now)),
+        field("headers", Json::Object(Vec::new())),
+        field("message", event),
+    ]).show();
+    Outgoing { exchange: FAULT.to_string(), content_type: CONTENT.to_string(),
+        message_id: key, headers: Vec::new(), body }
+}
+
+#[unconfined]
+fn aside(link: &Link, raw: &str, envelope: &Json, reason: Option<&str>) -> Result<(), Failure> {
+    let mut batch = Vec::new();
+    let mut headers = Vec::new();
+    let exchange = if let Some(why) = reason {
+        headers.push(("MT-Reason".to_string(), Value::Text("fault".to_string())));
+        headers.push(("MT-Fault-Message".to_string(), Value::Text(why.to_string())));
+        if !envelope.get("message").is_null() { batch.push(fault(envelope, why)); }
+        ERROR
+    } else {
+        headers.push(("MT-Reason".to_string(), Value::Text("dead-letter".to_string())));
+        SKIPPED
+    };
+    batch.push(Outgoing {
+        exchange: exchange.to_string(), content_type: CONTENT.to_string(),
+        message_id: envelope.get("messageId").optional_text().unwrap_or_else(|| id::show(id::new())),
+        headers, body: raw.to_string(),
+    });
+    link.publish(&batch)
+}
+
+impl Consumer {
+    #[unconfined]
+    fn handle(&self, link: &Link, delivery: &Delivery) -> Result<(), Failure> {
+        let raw = String::from_utf8_lossy(&delivery.body).to_string();
+        let Some(envelope) = Json::parse(&raw) else {
+            return aside(link, &raw, &Json::Null, Some("Invalid message envelope"));
+        };
+        let kind = format!("urn:message:{EMAIL}");
+        if !envelope.get("messageType").items().iter().any(|t| t.text() == kind.as_str()) {
+            return aside(link, &raw, &envelope, None);
+        }
+        let guard = self.transport.lock();
+        if link.is_closed() { return Ok(()); }
+        self.metrics.increment("rabbitmq_events_consumed");
+        let result = mail::send(&self.config, envelope.get("message"));
+        guard.unlock();
+        if let Err(why) = result {
+            self.metrics.increment("emails_failed");
+            log::error("EmailQueueConsumer", why);
+            return aside(link, &raw, &envelope, Some(why));
+        }
+        self.metrics.increment("emails_sent");
+        log::info("EmailQueueConsumer", "Email delivered");
+        Ok(())
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    log::configure(config::variable("ConsoleOutput").as_deref());
+    let config = match config::load(3, false) {
+        Ok(config) => config,
+        Err(message) => { log::error("Program", &message); return 1; }
+    };
+    if config.text("Email:AllowInsecure").trim().eq_ignore_ascii_case("true") {
+        log::warning("Program", "Email:AllowInsecure=true: проверка сертификата SMTP отключена; разрешена отправка без TLS");
+    }
+    let settings = Settings { host: config.text("RabbitMQ:Host"), port: 5672,
+        username: config.text("RabbitMQ:Username"), password: config.text("RabbitMQ:Password"),
+        virtual_host: config.text("RabbitMQ:VirtualHost") };
+    let metrics = Arc::new(Metrics::new());
+    metrics::start_reports(metrics.clone());
+    let app = Arc::new(Consumer { config, metrics, transport: Mutex::new(()) });
+    loop {
+        match connect(&settings) {
+            Ok(mut input) => {
+                log::info("Program", "Listening on notifications-email-handler");
+                let timer = input.link.clone();
+                thread::spawn_detached_with_stack(262144, move || {
+                    while !timer.is_closed() {
+                        thread::sleep(Duration::from_secs(20));
+                        if !timer.is_closed() { timer.beat(); }
+                    }
+                });
+                let link = input.link.clone();
+                let error = input.run(|delivery| {
+                    let app = app.clone();
+                    let link = link.clone();
+                    thread::spawn_detached_with_stack(1048576, move || {
+                        match app.handle(&link, &delivery) {
+                            Ok(()) => link.acknowledge(&delivery),
+                            Err(_) => link.close(),
+                        }
+                    });
+                });
+                log::warning("Program", &error.message());
+            }
+            Err(error) => log::warning("Program", &error.message()),
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}

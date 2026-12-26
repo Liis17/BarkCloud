@@ -20,6 +20,7 @@
 | [[Backend/IdentityNotificationOutbox]] | Outbox писем Identity и воркер доставки |
 | [[Backend/SessionRevocation]] | Долговечный отзыв сессий и синхронизация реплик |
 | [[Backend/Notification]] | RabbitMQ → SMTP |
+| [[Backend/NotificationRattle]] | Доставка писем на Rattle, RabbitMQ и SMTP |
 | [[Backend/Users]] | Профили, устройства, контакты |
 | [[Backend/UsersRattle]] | Users на Rattle, UsersApi и UsersServerApi, миграции и события |
 | [[Backend/AccountDeletionOutbox]] | Атомарность профиля и доставка удаления аккаунта |

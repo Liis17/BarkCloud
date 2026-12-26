@@ -86,6 +86,10 @@ def rattle_service(name, extra=()):
 SERVICES = [
     rattle_service('configuration'),
     rattle_service('files'),
+    rattle_service('notification', extra=(
+        'Backend/BarkCloud.Notification/Templates/**', 'Backend/BarkCloud.Users.Rattle/src/config.rt',
+        'Backend/BarkCloud.Files.Rattle/src/**',
+    )),
     rattle_service('users', extra=('Backend/BarkCloud.Files.Rattle/src/**',)),
     rattle_service('transcoder', extra=tuple(
         f'Backend/BarkCloud.Files.Rattle/src/{module}.rt'

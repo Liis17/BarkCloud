@@ -41,12 +41,18 @@ class CiPlanTests(unittest.TestCase):
         self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/tools.sh']), ['files-rattle'])
         self.assertEqual(built(['Backend/BarkCloud.Configuration.Rattle/src/main.rt']), ['configuration-rattle'])
         self.assertEqual(built(['Backend/BarkCloud.Users.Rattle/src/api.rt']), ['users-rattle'])
-        self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/src/rpc.rt']), ['files-rattle', 'users-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/src/rpc.rt']), ['files-rattle', 'notification-rattle', 'users-rattle'])
         self.assertEqual(built(['Backend/BarkCloud.Transcoder.Rattle/run.sh']), ['transcoder-rattle'])
         self.assertEqual(built(['Backend/BarkCloud.Files.Rattle/src/http.rt']),
-                         ['files-rattle', 'transcoder-rattle', 'users-rattle'])
+                         ['files-rattle', 'notification-rattle', 'transcoder-rattle', 'users-rattle'])
         self.assertEqual(built(['.github/rattle/build.sh']),
-                         ['configuration-rattle', 'files-rattle', 'transcoder-rattle', 'users-rattle'])
+                         ['configuration-rattle', 'files-rattle', 'notification-rattle', 'transcoder-rattle', 'users-rattle'])
+
+        self.assertEqual(built(['Backend/BarkCloud.Notification.Rattle/run.sh']), ['notification-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Notification/Templates/reset_password.html']),
+                         ['notification', 'notification-rattle'])
+        self.assertEqual(built(['Backend/BarkCloud.Users.Rattle/src/config.rt']),
+                         ['notification-rattle', 'users-rattle'])
 
     def test_shared_inputs_rebuild_only_images_that_build_from_them(self):
         everything = sorted(s['name'] for s in SERVICES)

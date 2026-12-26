@@ -1,0 +1,155 @@
+use crate::{clock, crypto, id};
+use crate::config::Config;
+use crate::json::Json;
+use std::{fs, io};
+
+const MARK: &str = "ꟿꟿꟿ";
+// Shared.Queue.NotificationType is serialized by MassTransit as a number.
+fn template(kind: &Json) -> Option<&'static str> {
+    match kind.int()? {
+        1 => Some("confirmation_account"),
+        2 => Some("confirmation_otp_email"),
+        3 => Some("confirmation_auth"),
+        4 => Some("reset_password"),
+        5 => Some("failed_login"),
+        6 => Some("successful_registration"),
+        7 => Some("successful_login"),
+        8 => Some("password_changed"),
+        9 => Some("two_factor_method_changed"),
+        10 => Some("password_changed_by_admin"),
+        _ => None,
+    }
+}
+
+fn escape(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => {
+                let code = u32::from(ch);
+                if (code >= 160 && code <= 255) || code > 65535 {
+                    out.push_str(&format!("&#{code};"));
+                } else { out.push(ch); }
+            }
+        }
+    }
+}
+
+// Substitute once. Payload values may themselves contain placeholder text.
+fn render(source: &str, payload: &Json) -> String {
+    let mut rest = source.trim_start_matches('\u{feff}');
+    let mut out = String::new();
+    while let Some((before, tail)) = rest.split_once(MARK) {
+        out.push_str(before);
+        let Some((key, after)) = tail.split_once(MARK) else {
+            out.push_str(MARK);
+            rest = tail;
+            break;
+        };
+        if key == "currentyear" {
+            out.push_str(&clock::date_of(clock::now()).0.to_string());
+        } else if let Some((_, value)) = payload.fields().iter().find(|(name, _)| name == key) {
+            escape(&mut out, value.text());
+        } else {
+            out.push_str(MARK);
+            out.push_str(key);
+            out.push_str(MARK);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mailbox(address: &str) -> Option<&str> {
+    if address.chars().any(|c| c.is_control()) { return None; }
+    let address = address.trim();
+    let bare = match address.rsplit_once('<') {
+        Some((_, value)) => value.strip_suffix('>')?.trim(),
+        None => address,
+    };
+    let (user, domain) = bare.split_once('@')?;
+    if user.is_empty() || domain.is_empty() || domain.contains('@')
+        || bare.chars().any(|c| c.is_whitespace() || c == '\\' || "<>,;\"".contains(c)) { return None; }
+    Some(bare)
+}
+
+fn subject(title: &str) -> String {
+    let mut out = String::new();
+    let mut part = String::new();
+    for ch in title.chars() {
+        if part.len() >= 39 {
+            out.push_str(&format!("=?UTF-8?B?{}?=\r\n ", crypto::to_base64(part.as_bytes())));
+            part.clear();
+        }
+        part.push(ch);
+    }
+    if !part.is_empty() {
+        out.push_str(&format!("=?UTF-8?B?{}?=", crypto::to_base64(part.as_bytes())));
+    }
+    out
+}
+
+fn mime(from: &str, to: &str, title: &str, body: &str) -> String {
+    let (year, month, day) = clock::date_of(clock::now());
+    let month = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        .get(usize::try_from(month.saturating_sub(1)).unwrap_or(0)).copied().unwrap_or("Jan");
+    let (_, time) = clock::date_and_time(clock::unix_seconds());
+    let key = id::show_plain(id::new());
+    let title = subject(title);
+    let mut out = format!("Date: {day} {month} {year} {time} +0000\r\nFrom: <{from}>\r\nTo: <{to}>\r\nSubject: {title}\r\nMessage-ID: <{key}@barkcloud>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+    for chunk in crypto::to_base64(body.as_bytes()).as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[unconfined]
+pub fn send(config: &Config, message: &Json) -> Result<(), &'static str> {
+    let file = template(message.get("type")).ok_or("Unknown email template")?;
+    let text = fs::read_to_string(format!("Templates/{file}.html").as_str()).map_err(|_| "Missing template")?;
+    let payload = message.get("payload");
+    if !matches!(payload, Json::Object(_)) { return Err("Missing email payload"); }
+    let html = render(&text, payload);
+    let sender = config.text("Email:SenderEmail");
+    let from = mailbox(&sender).ok_or("Invalid sender")?;
+    let to = mailbox(message.get("address").text()).ok_or("Invalid recipient")?;
+    let title = message.get("title").text();
+    let host = config.text("Email:Host");
+    let port = config.text("Email:Port").parse::<u16>().ok().filter(|p| *p > 0).ok_or("Invalid port")?;
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b)) {
+        return Err("Invalid SMTP host");
+    }
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    let scheme = if port == 465 { "smtps" } else { "smtp" };
+    let url = format!("{scheme}://{host}:{port}");
+    let insecure = config.text("Email:AllowInsecure").trim().eq_ignore_ascii_case("true");
+    let password = config.text("Email:SenderPassword");
+    if password.chars().any(|c| c.is_control()) { return Err("Invalid SMTP credentials"); }
+    let credentials = format!("{from}:{password}").replace("\\", "\\\\").replace("\"", "\\\"");
+    let mode = if insecure { "optional" } else { "required" };
+    let data = mime(from, to, title, &html);
+    let request = format!("{url}\0{mode}\0{from}\0{to}\0{credentials}\0{data}\0");
+    let mut bytes = request.as_bytes();
+    while !bytes.is_empty() {
+        let count = io::write(1, bytes).unwrap_or(0);
+        if count == 0 { return Err("SMTP transport stopped"); }
+        bytes = bytes.get(count..).unwrap_or(&[]);
+    }
+    let mut reply = String::new();
+    if io::stdin().read_line(&mut reply).unwrap_or(0) == 0 { return Err("SMTP transport stopped"); }
+    match reply.trim() {
+        "0" => Ok(()),
+        "28" => Err("SMTP timeout (curl 28)"),
+        "35" => Err("SMTP TLS handshake failed (curl 35)"),
+        "60" => Err("SMTP certificate rejected (curl 60)"),
+        "64" => Err("SMTP STARTTLS unavailable (curl 64)"),
+        "67" => Err("SMTP authentication failed (curl 67)"),
+        _ => Err("SMTP delivery failed"),
+    }
+}

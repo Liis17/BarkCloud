@@ -1,6 +1,6 @@
 //! Identifiers, which the original keeps as `Guid`. As a number, one orders as PostgreSQL's `uuid` and as its text.
 
-use crate::pg::random_bytes;
+use std::os::linux;
 
 pub type Id = u128;
 
@@ -11,7 +11,9 @@ pub const EMPTY: Id = 0;
 #[unconfined]
 pub fn new() -> Id {
     let mut number = 0u128;
-    for byte in random_bytes(16) {
+    let mut bytes = [0u8; 16];
+    let _ = linux::getrandom(&mut bytes, 0);
+    for byte in bytes {
         number = number.wrapping_shl(8) | u128::from(byte);
     }
     let version = 0xf000u128.wrapping_shl(64);
