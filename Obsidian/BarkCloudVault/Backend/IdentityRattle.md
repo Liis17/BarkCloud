@@ -9,8 +9,9 @@ Parent: [[Index]] · See also: [[Backend/Identity]], [[Backend/IdentityNotificat
 - src/sessions.rt реализует GetActiveSessions, RemoveActiveSession и Logout. Удаление refresh-токенов и запись порога отзыва выполняются одним запросом. Сбой Users не отменяет отзыв.
 - src/tokens.rt обслуживает GetServiceToken и CreateToken. Crypto/Program.cs работает через анонимные каналы, сверяет секреты, подписывает JWT исходным JwtService, поддерживает BCrypt и TOTP. Для Users выпускается служебный JWT Identity с кешированием.
 - src/webauthn.rt резервирует попытку BeginWebAuthnAssertion по IP прямого подключения, запрашивает у Crypto параметры FIDO2 и сохраняет challenge на пять минут.
-- src/passkeys.rt реализует BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential с блокировкой владельца и проверкой одноразовых разрешений. Crypto проверяет аттестацию FIDO2. Выдача разрешений пока не перенесена, тест создаёт их в отдельной БД.
+- src/passkeys.rt реализует BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential с блокировкой владельца и проверкой одноразовых разрешений. Crypto проверяет аттестацию FIDO2. Для первой привязки тест создаёт разрешение в отдельной БД.
+- src/reauth.rt реализует подтверждение ключом через BeginReauthentication и CompleteReauthentication. Разрешение на пять минут связано с владельцем, сессией, версией безопасности, действием и при удалении с идентификатором ключа. В БД попадает только хеш токена. Подтверждение по паролю и почте пока не перенесено.
 - CompleteWebAuthnAssertion проверяет подпись и владельца ключа через Crypto. src/sessions.rt создаёт сессию и запись [[Backend/IdentityNotificationOutbox]] в транзакции погашения challenge. Регистрация устройства в Users выполняется после коммита. Стенд не отправляет письма и не вызывает внешнюю геолокацию.
-- tests/contract.py поднимает временный кластер PostgreSQL и проверяет тринадцать методов по исходным proto. Команды запуска приведены в README проекта.
+- tests/contract.py поднимает временный кластер PostgreSQL и проверяет пятнадцать методов по исходным proto. Команды запуска приведены в README проекта.
 
 Остальные методы, включая вход по паролю, регистрацию учётной записи и изменение OTP, пока не перенесены.

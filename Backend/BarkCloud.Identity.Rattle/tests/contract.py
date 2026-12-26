@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     INSERT INTO "UserPasswords" VALUES (1,4);
     CREATE TABLE "ReauthPermissions" ("Id" uuid PRIMARY KEY DEFAULT gen_random_uuid(), "UserId" bigint,
         "SessionId" bigint, "Action" integer, "CredentialId" bigint, "SecurityStateVersion" bigint,
-        "PermissionTokenHash" bytea, "Status" integer, "ExpiresAt" timestamptz, "WebAuthnChallengeId" uuid);
+        "CreatedAt" timestamptz, "PermissionTokenHash" bytea, "Status" integer, "ExpiresAt" timestamptz, "WebAuthnChallengeId" uuid);
     CREATE TABLE "AuthAttemptCounters" ("Key" text PRIMARY KEY, "Count" integer, "WindowEndsAt" timestamptz);
     CREATE TABLE "WebAuthnChallenges" ("Id" uuid PRIMARY KEY,"UserId" bigint,"Type" integer,"OptionsJson" text,"ExpiresAt" timestamptz,"SecurityStateVersion" bigint);
     ALTER TABLE "WebAuthnChallenges" ADD COLUMN "SessionId" bigint, ADD COLUMN "ReauthPermissionId" uuid;
@@ -553,26 +553,30 @@ wait "$signer"
             def encode(value):
                 return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-            authenticator = hashlib.sha256(b"bark.test").digest() + b"\x05" + (1).to_bytes(4, "big")
-            client = json.dumps(
-                dict(
-                    type="webauthn.get",
-                    challenge=json.loads(challenge.options_json)["challenge"],
-                    origin="https://bark.test",
+            def signed_response(challenge, counter):
+                authenticator = hashlib.sha256(b"bark.test").digest() + b"\x05" + counter.to_bytes(4, "big")
+                client = json.dumps(
+                    dict(
+                        type="webauthn.get",
+                        challenge=json.loads(challenge.options_json)["challenge"],
+                        origin="https://bark.test",
+                    )
+                ).encode()
+                signature = private_key.sign(
+                    authenticator + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256())
                 )
-            ).encode()
-            signature = private_key.sign(
-                authenticator + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256())
-            )
-            response = dict(
-                clientDataJSON=encode(client),
-                authenticatorData=encode(authenticator),
-                signature=encode(signature),
-                userHandle=options["user"]["id"],
-            )
+                return dict(
+                    clientDataJSON=encode(client),
+                    authenticatorData=encode(authenticator),
+                    signature=encode(signature),
+                    userHandle=options["user"]["id"],
+                )
 
-            def authenticate(status=None, **override):
-                assertion = json.dumps(
+            response = signed_response(challenge, 1)
+            signature = base64.urlsafe_b64decode(response["signature"] + "==")
+
+            def make_assertion(response, **override):
+                return json.dumps(
                     dict(
                         id=credential_id,
                         rawId=credential_id,
@@ -581,6 +585,9 @@ wait "$signer"
                         response={**response, **override},
                     )
                 )
+
+            def authenticate(status=None, **override):
+                assertion = make_assertion(response, **override)
                 return call(
                     login,
                     None,
@@ -633,16 +640,77 @@ wait "$signer"
             )
             notice = json.loads(sql(db, 'SELECT "PayloadJson" FROM "PendingNotifications" WHERE "Type"=7'))
             assert notice["devicename"] == "test pc" and notice["ip"] == "127.0.0.1"
-            sql(db, """DELETE FROM "RefreshTokens" WHERE "DeviceId"='passkey-device'""")
+            start_check = "BeginReauthentication"
+            finish_check = "CompleteReauthentication"
+            target = dict(action=2, credential_id=registered.id)
+            call(start_check, None, "UNAUTHENTICATED", **target)
+            call(start_check, active, "FAILED_PRECONDITION", action=0)
+            call(start_check, active, "FAILED_PRECONDITION", action=2, credential_id="9999")
+            call(start_check, active, "FAILED_PRECONDITION", action=3, password="invalid")
+            check = call(start_check, active, **target)
+            allowed = json.loads(check.options_json)["allowCredentials"]
+            assert credential_id in [c["id"] for c in allowed]
+            proof = dict(
+                challenge_id=check.challenge_id, assertion_json=make_assertion(signed_response(check, 2))
+            )
+            call(finish_check, session.access_token.value, "FAILED_PRECONDITION", **proof)
+            call(
+                finish_check,
+                active,
+                "FAILED_PRECONDITION",
+                challenge_id=check.challenge_id,
+                assertion_json=make_assertion(response),
+            )
+            sql(db, 'UPDATE "UserPasswords" SET "SecurityStateVersion"=5')
+            call(finish_check, active, "FAILED_PRECONDITION", **proof)
+            sql(db, 'UPDATE "UserPasswords" SET "SecurityStateVersion"=4')
+
             sql(
                 db,
-                f"""INSERT INTO "ReauthPermissions" ("UserId","SessionId","Action","SecurityStateVersion","PermissionTokenHash","Status","ExpiresAt","CredentialId")
-                VALUES (1,51,2,4,sha256('del'::bytea),2,now()+interval '1 minute',{int(registered.id)})""",
+                'ALTER TABLE "WebAuthnCredentials" ADD CONSTRAINT test_counter CHECK ("SignatureCounter" < 2)',
             )
-            call(remove_key, active, "FAILED_PRECONDITION", credential_id="21", permission_token="del")
-            call(remove_key, active, credential_id=registered.id, permission_token="del")
+            call(finish_check, active, "UNKNOWN", **proof)
+            assert sql(db, 'SELECT "Status" FROM "ReauthPermissions" WHERE "Action"=2') == "1"
+            sql(db, 'ALTER TABLE "WebAuthnCredentials" DROP CONSTRAINT test_counter')
+
+            def confirm_key(_):
+                try:
+                    return call(finish_check, active, **proof).permission_token
+                except grpc.RpcError as error:
+                    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+                    return None
+
+            with ThreadPoolExecutor(2) as pool:
+                grants = [token for token in pool.map(confirm_key, range(2)) if token]
+            assert len(grants) == 1
+            granted = grants[0]
+            assert len(granted) == 43
+            for action in (1, 3):
+                request = call(start_check, active, action=action)
+                confirmation = call(
+                    finish_check,
+                    active,
+                    challenge_id=request.challenge_id,
+                    assertion_json=make_assertion(signed_response(request, action + 2)),
+                )
+                assert len(confirmation.permission_token) == 43
             call(
-                remove_key, active, "FAILED_PRECONDITION", credential_id=registered.id, permission_token="del"
+                remove_key,
+                session.access_token.value,
+                "FAILED_PRECONDITION",
+                credential_id=registered.id,
+                permission_token=granted,
+            )
+            sql(db, """DELETE FROM "RefreshTokens" WHERE "DeviceId"='passkey-device'""")
+            call(finish_check, active, "FAILED_PRECONDITION", **proof)
+            call(remove_key, active, "FAILED_PRECONDITION", credential_id="21", permission_token=granted)
+            call(remove_key, active, credential_id=registered.id, permission_token=granted)
+            call(
+                remove_key,
+                active,
+                "FAILED_PRECONDITION",
+                credential_id=registered.id,
+                permission_token=granted,
             )
             assert len(call(keys, active).credentials) == 2
             token = signer.user(1)

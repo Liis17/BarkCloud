@@ -48,9 +48,7 @@ pub fn begin(pg: &mut Connection, tokens: &Tokens, source: &str) -> Result<Messa
 #[unconfined]
 pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, source: &str,
     args: &crate::proto::Arguments, headers: &crate::hpack::Request) -> Result<Message, Failure> {
-    use crate::crypto::{from_base64_url,to_base64};
-    use crate::json::Json;
-    use crate::passkeys::{EXPIRED,INVALID};
+    use crate::passkeys::EXPIRED;
     reserve(pg, source)?;
     let challenge = id::parse(args.text(1)).ok_or(Failure::Refused(EXPIRED))?;
     let rows = pg.query(r#"SELECT "OptionsJson","ExpiresAt" FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "Type"=1"#,
@@ -63,7 +61,33 @@ pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, sourc
             &[Parameter::Id(challenge), Parameter::Time(expiry)])?;
         return Err(Failure::Refused(EXPIRED));
     }
-    let assertion = Json::parse(args.text(2)).ok_or(Failure::Refused(INVALID))?;
+    let verified = verify(pg,sessions,options,args.text(2),None,challenge)?;
+    let user = verified.user;
+    crate::passkeys::lock(pg,user)?;
+    let now = clock::now();
+    if pg.execute(r#"DELETE FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "Type"=1 AND "ExpiresAt"=$2 AND "ExpiresAt">$3"#,
+        &[Parameter::Id(challenge),Parameter::Time(expiry),Parameter::Time(now)])? != 1 {
+        return Err(Failure::Refused(EXPIRED));
+    }
+    advance(pg,verified,now)?;
+    let response = sessions.issue(pg,user,headers,source)?;
+    crate::log::info("Identity", &format!("Passkey login for user {user}"));
+    Ok(response)
+}
+
+
+#[derive(Drop)]
+pub struct Verified {
+    user: i64, key_id: i64, previous: i64, counter: i64, raw: Vec<u8>, key: Vec<u8>,
+}
+
+#[unconfined]
+pub fn verify(pg: &mut Connection, sessions: &crate::sessions::Sessions, options: String,
+    input: &str, owner: Option<i64>, challenge: id::Id) -> Result<Verified,Failure> {
+    use crate::crypto::{from_base64_url,to_base64};
+    use crate::json::Json;
+    use crate::passkeys::INVALID;
+    let assertion = Json::parse(input).ok_or(Failure::Refused(INVALID))?;
     let raw = from_base64_url(assertion.get("rawId").text()).filter(|id| !id.is_empty()).ok_or(Failure::Refused(INVALID))?;
     let credentials = pg.query(r#"SELECT c."Id",c."UserId",c."PublicKey",c."SignatureCounter",a."WebAuthnUserHandle"
         FROM "WebAuthnCredentials" c JOIN "AuthUserProperties" a ON c."UserId"=a."UserId" WHERE c."CredentialId"=$1"#,
@@ -71,11 +95,12 @@ pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, sourc
     let mut credential = credentials.first().ok_or(Failure::Refused(INVALID))?;
     let key_id = credential.long();
     let user = credential.long();
+    if owner.is_some() && owner != Some(user) { return Err(Failure::Refused(INVALID)); }
     let key = credential.bytes();
     let previous = credential.long();
     let handle = credential.bytes();
     let result = sessions.tokens.exchange("verifyAssertion", vec![
-        ("options",Json::Text(options)), ("assertion",Json::Text(args.text(2).to_string())),
+        ("options",Json::Text(options)), ("assertion",Json::Text(input.to_string())),
         ("credential",Json::Text(to_base64(&raw))), ("handle",Json::Text(to_base64(&handle))),
         ("key",Json::Text(to_base64(&key))), ("counter",Json::Number(previous.to_string()))])?;
     if result.get("valid").bool() != Some(true) {
@@ -83,19 +108,18 @@ pub fn complete(pg: &mut Connection, sessions: &crate::sessions::Sessions, sourc
         return Err(Failure::Refused(INVALID));
     }
     let counter = result.get("counter").long().ok_or(Failure::Refused(INVALID))?;
-    crate::passkeys::lock(pg,user)?;
-    let now = clock::now();
-    if pg.execute(r#"DELETE FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "Type"=1 AND "ExpiresAt"=$2 AND "ExpiresAt">$3"#,
-        &[Parameter::Id(challenge),Parameter::Time(expiry),Parameter::Time(now)])? != 1 {
-        return Err(Failure::Refused(EXPIRED));
-    }
+    Ok(Verified {user,key_id,previous,counter,raw,key})
+}
+
+#[unconfined]
+pub fn advance(pg: &mut Connection, verified: Verified, now: i64) -> Result<(),Failure> {
+    use crate::passkeys::INVALID;
+    let Verified {user,key_id,previous,counter,raw,key} = verified;
     if pg.execute(r#"UPDATE "WebAuthnCredentials" SET "SignatureCounter"=$1,"LastUsedAt"=$2
         WHERE "Id"=$3 AND "UserId"=$4 AND "SignatureCounter"=$5 AND "CredentialId"=$6 AND "PublicKey"=$7"#,
         &[Parameter::Long(counter),Parameter::Time(now),Parameter::Long(key_id),Parameter::Long(user),
         Parameter::Long(previous),Parameter::Bytes(&raw),Parameter::Bytes(&key)])? != 1 {
         return Err(Failure::Refused(INVALID));
     }
-    let response = sessions.issue(pg,user,headers,source)?;
-    crate::log::info("Identity", &format!("Passkey login for user {user}"));
-    Ok(response)
+    Ok(())
 }

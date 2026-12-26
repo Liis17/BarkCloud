@@ -238,7 +238,7 @@ impl Service {
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
         let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
         let anonymous = issue || refresh || assertion || login;
-        let passkey = matches!(name, "identity.IdentityApi/RemoveWebAuthnCredential"
+        let passkey = matches!(name, "identity.IdentityApi/BeginReauthentication" | "identity.IdentityApi/CompleteReauthentication" | "identity.IdentityApi/RemoveWebAuthnCredential"
             | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
         if !anonymous && !feed && !passkey && !matches!(name, "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
             | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {

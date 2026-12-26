@@ -5,7 +5,7 @@ use crate::pg::{Connection, Parameter};
 use crate::proto::{Arguments, Message};
 use crate::sessions::Sessions;
 
-const REQUIRED: Refusal = Refusal { code: "2C87D75D-F786-4BE8-B928-94C3EA4D7E72", message: "Требуется повторная аутентификация" };
+pub const REQUIRED: Refusal = Refusal { code: "2C87D75D-F786-4BE8-B928-94C3EA4D7E72", message: "Требуется повторная аутентификация" };
 pub const EXPIRED: Refusal = Refusal { code: "B8E4D3F2-1C5A-4B7E-9F3D-2E6C4A8B0D15", message: "Сессия подтверждения ключа истекла, повторите попытку" };
 pub const INVALID: Refusal = Refusal { code: "C9F5E4A3-2D6B-4C8F-A04E-3F7D5B9C1E26", message: "Не удалось проверить ключ безопасности" };
 
@@ -41,6 +41,8 @@ pub fn run(pg: &mut Connection, sessions: &Sessions, method: &str, user: i64, si
         return complete(pg, sessions, user, sid.ok_or(Failure::Refused(EXPIRED))?, args);
     }
     let sid = sid.ok_or(Failure::Refused(REQUIRED))?;
+    if method == "identity.IdentityApi/BeginReauthentication" { return crate::reauth::begin(pg,sessions,user,sid,args); }
+    if method == "identity.IdentityApi/CompleteReauthentication" { return crate::reauth::complete(pg,sessions,user,sid,args); }
     if method == "identity.IdentityApi/RemoveWebAuthnCredential" {
         let credential = args.text(1).trim().parse::<i64>().map_err(|_| Failure::Refused(REQUIRED))?;
         lock(pg, user)?;

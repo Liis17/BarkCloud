@@ -149,7 +149,9 @@ object Execute(string operation, JsonElement request)
         case "assertion":
             var options = fido2.GetAssertionOptions(new GetAssertionOptionsParams
             {
-                AllowedCredentials = new List<PublicKeyCredentialDescriptor>(),
+                AllowedCredentials = request.TryGetProperty("allowed", out var allowed)
+                    ? allowed.EnumerateArray().Select(id => new PublicKeyCredentialDescriptor(id.GetBytesFromBase64())).ToList()
+                    : new List<PublicKeyCredentialDescriptor>(),
                 UserVerification = UserVerificationRequirement.Required
             });
             return new { options = options.ToJson() };
