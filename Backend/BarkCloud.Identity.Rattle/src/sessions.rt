@@ -1,0 +1,103 @@
+use crate::{clock, log, rpc};
+use crate::config::Config;
+use crate::failure::{Failure, Refusal};
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+#[derive(Drop)]
+pub struct Sessions {
+    users: rpc::Target,
+    token: String,
+    lifetime: i64,
+}
+
+impl Sessions {
+    pub fn new(config: &Config) -> Result<Sessions, String> {
+        let minutes = config.text("JwtSettings:ExpiryMinutes").parse::<i32>().ok().filter(|v| *v > 0)
+            .ok_or("JWT lifetime required".to_string())?;
+        let port = config.text("IDENTITY_TEST_USERS_PORT").parse::<u16>().map_err(|_| "Missing Users port".to_string())?;
+        let users = rpc::Target::parse(&format!("http://127.0.0.1:{port}"))?;
+        Ok(Sessions {
+            users, token: config.text("IDENTITY_TEST_USERS_TOKEN"),
+            lifetime: (i64::from(minutes) + 1) * clock::MINUTE,
+        })
+    }
+
+    #[unconfined]
+    fn call(&self, method: &str, request: Message) -> Vec<u8> {
+        let path = format!("/barkcloud.users.UsersServerApi/{method}");
+        match rpc::call(&self.users, &path, &[("x-auth-token", self.token.as_str())], request, Duration::from_secs(10)) {
+            Ok(answer) => answer,
+            Err(_) => {
+                log::warning("Identity", &format!("Users {method} failed"));
+                Vec::new()
+            }
+        }
+    }
+
+    #[unconfined]
+    pub fn list(&self, pg: &mut Connection, user: i64) -> Result<Message, Failure> {
+        let rows = pg.query(r#"SELECT "Id","CreatedAt","ExpiresAt","DeviceId" FROM "RefreshTokens" WHERE "UserId"=$1"#,
+            &[Parameter::Long(user)])?;
+        let mut request = Message::new();
+        request.long(1, user);
+        let answer = self.call("GetUserDevices", request);
+        let mut devices = BTreeMap::new();
+        if let Some(reply) = Arguments::read(&answer) {
+            for bytes in reply.all(1) {
+                if let Some(device) = Arguments::read(bytes) {
+                    devices.insert(device.text(1).to_string(), device);
+                }
+            }
+        }
+        let mut response = Message::new();
+        for index in 0..rows.len() {
+            let mut row = rows.row(index);
+            let mut session = Message::new();
+            session.long(1, row.long());
+            session.time(2, row.long());
+            session.time(3, row.long());
+            let id = row.text();
+            session.text(4, &id);
+            if !id.is_empty() && let Some(device) = devices.get(id.as_str()) {
+                session.text(5, device.text(3));
+                session.text(6, device.text(4));
+                session.text(7, device.text(6));
+                session.text(8, device.text(7));
+                session.text(9, device.text(8));
+            }
+            response.message(1, &session);
+        }
+        Ok(response)
+    }
+
+    #[unconfined]
+    pub fn remove(&self, pg: &mut Connection, user: i64, device: &str, required: bool) -> Result<Message, Failure> {
+        if !required && device.is_empty() {
+            return Err(Failure::Other("Logout requires a device".to_string()));
+        }
+        let now = clock::now();
+        // The refresh deletion and the SID threshold must commit together.
+        let rows = pg.query(r#"WITH removed AS (
+                DELETE FROM "RefreshTokens" WHERE "UserId"=$1 AND "DeviceId"=$2 RETURNING "Id"
+            ), cutoff AS (
+                SELECT max("Id") AS sid FROM removed HAVING count(*) > 0 OR NOT $5
+            ), cleaned AS (
+                DELETE FROM "RevokedSessions" WHERE "ExpiresAt" <= $3 AND EXISTS (SELECT 1 FROM cutoff)
+            )
+            INSERT INTO "RevokedSessions" ("UserId","DeviceId","RevokedAt","ExpiresAt","MaxSessionId")
+            SELECT $1,$2,$3,$4,sid FROM cutoff RETURNING "UserId""#,
+            &[Parameter::Long(user), Parameter::Text(device), Parameter::Time(now),
+              Parameter::Time(now + self.lifetime), Parameter::Bool(required)])?;
+        if rows.is_empty() {
+            return Err(Failure::Refused(Refusal { code: "011BF29A-2DE6-4A63-BF8D-3F36AE730D9D", message: "Сессия не найдена" }));
+        }
+        let mut request = Message::new();
+        request.text(1, device);
+        request.long(2, user);
+        self.call("DeleteUserDevice", request);
+        Ok(Message::new())
+    }
+}

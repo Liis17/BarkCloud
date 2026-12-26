@@ -1,0 +1,49 @@
+use crate::clock;
+use crate::failure::Failure;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+
+#[unconfined]
+pub fn fetch(pg: &mut Connection, request: &Arguments) -> Result<Message, Failure> {
+    if !request.all(1).is_empty() {
+        let Some(stamp) = request.nested(1) else { return Err(Failure::Other("Invalid timestamp".to_string())) };
+        if stamp.long(1) < -62135596800 || stamp.long(1) > 253402300799 || stamp.int(2) < 0 || stamp.int(2) >= 1000000000 {
+            return Err(Failure::Other("Invalid timestamp".to_string()));
+        }
+    }
+    // Capture before SELECT, so a concurrent commit is visible on the next poll.
+    let now = clock::now();
+    let sql = r#"SELECT "UserId", "DeviceId", "RevokedAt", "ExpiresAt", "MaxSessionId"
+        FROM "RevokedSessions" WHERE "ExpiresAt" > $1"#;
+    let rows = if let Some(since) = request.time(1) {
+        pg.query(&format!(r#"{sql} AND "RevokedAt" >= $2"#), &[Parameter::Time(now), Parameter::Time(since)])?
+    } else {
+        pg.query(sql, &[Parameter::Time(now)])?
+    };
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut session = Message::new();
+        session.long(1, row.long());
+        session.text(2, &row.text());
+        session.time(3, row.long());
+        session.time(4, row.long());
+        if let Some(id) = row.optional_long() { session.present_long(5, id); }
+        response.message(1, &session);
+    }
+    response.time(2, now);
+    Ok(response)
+}
+
+// Check both revocation forms against the same database as the feed.
+#[unconfined]
+pub fn revoked(pg: &mut Connection, user: i64, claims: &crate::jwt::Claims) -> Result<bool, Failure> {
+    if claims.device_id.is_empty() { return Ok(false); }
+    let rows = pg.query(r#"SELECT EXISTS(SELECT 1 FROM "RevokedSessions"
+        WHERE "UserId" = $1 AND "DeviceId" = $2 AND "ExpiresAt" > $3 AND
+        (("MaxSessionId" IS NULL AND "RevokedAt" >= $4)
+        OR ("MaxSessionId" IS NOT NULL AND ($5 IS NULL OR "MaxSessionId" >= $5))))"#,
+        &[Parameter::Long(user), Parameter::Text(&claims.device_id), Parameter::Time(clock::now()),
+          Parameter::Time(clock::from_unix(claims.issued_at, 0)), Parameter::OptionalLong(claims.session_id)])?;
+    Ok(rows.scalar_bool())
+}

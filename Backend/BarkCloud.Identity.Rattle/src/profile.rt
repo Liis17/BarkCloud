@@ -1,0 +1,32 @@
+use crate::failure::Failure;
+use crate::pg::{Connection, Parameter};
+use crate::proto::Message;
+
+#[unconfined]
+pub fn otp(pg: &mut Connection, user: i64) -> Result<Message, Failure> {
+    let rows = pg.query(r#"SELECT "OtpEnabled", "EmailOtpEnabled" FROM "AuthUserProperties"
+        WHERE "UserId" = $1 LIMIT 1"#, &[Parameter::Long(user)])?;
+    let mut response = Message::new();
+    if let Some(mut row) = rows.first() {
+        response.bool(1, row.bool());
+        response.bool(2, row.bool());
+    }
+    Ok(response)
+}
+
+#[unconfined]
+pub fn credentials(pg: &mut Connection, user: i64) -> Result<Message, Failure> {
+    let rows = pg.query(r#"SELECT "Id", "Name", "CreatedAt", "LastUsedAt" FROM "WebAuthnCredentials"
+        WHERE "UserId" = $1 ORDER BY "CreatedAt" DESC"#, &[Parameter::Long(user)])?;
+    let mut response = Message::new();
+    for index in 0..rows.len() {
+        let mut row = rows.row(index);
+        let mut item = Message::new();
+        item.text(1, &row.long().to_string());
+        item.text(2, &row.text());
+        item.time(3, row.long());
+        item.optional_time(4, row.optional_long());
+        response.message(1, &item);
+    }
+    Ok(response)
+}

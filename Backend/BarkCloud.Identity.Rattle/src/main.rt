@@ -1,0 +1,128 @@
+#![targets("x86_64-linux")]
+
+//! Identity local contract host.
+mod revocations;
+mod profile;
+mod sessions;
+
+mod app;
+mod config;
+mod id;
+mod rpc;
+mod uri;
+mod bytes;
+mod clock;
+mod crypto;
+mod failure;
+mod hpack;
+mod frames;
+mod http2;
+mod json;
+mod jwt;
+mod log;
+mod metrics;
+mod pg;
+mod proto;
+mod service;
+mod text;
+
+use metrics::Metrics;
+use service::Service;
+use config::variable;
+use std::net::TcpListener;
+use std::sync::Arc;
+
+fn database_settings(text: &str) -> pg::Settings {
+    let mut settings = pg::Settings {
+        host: String::new(),
+        port: 5432,
+        database: String::new(),
+        username: String::new(),
+        password: String::new(),
+    };
+    for (name, value) in connection_parts(text) {
+        match text::to_lower(name.trim()).replace(" ", "").as_str() {
+            "host" | "server" => settings.host = value,
+            "port" => settings.port = value.trim().parse::<u16>().unwrap_or(5432),
+            "database" | "db" => settings.database = value,
+            "username" | "userid" | "uid" | "user" => settings.username = value,
+            "password" | "pwd" | "psw" => settings.password = value,
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// Splits `name=value;..`, where a value may be in quotes, which are doubled inside.
+fn connection_parts(text: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((name, after)) = rest.split_once("=") {
+        let after = after.trim_start();
+        let mut value = String::new();
+        let quote = after.chars().next().unwrap_or(' ');
+        if quote == '"' || quote == '\'' {
+            let mut end = 1usize;
+            let mut is_open = true;
+            let inner = after.get(1..).unwrap_or("");
+            let mut characters = inner.chars().peekable();
+            while let Some(character) = characters.next() {
+                end = end.saturating_add(character.len_utf8());
+                if character == quote {
+                    if characters.peek().copied() != Some(quote) {
+                        is_open = false;
+                        break;
+                    }
+                    characters.next();
+                    end = end.saturating_add(1);
+                }
+                value.push(character);
+            }
+            let after = after.get(end..).unwrap_or("");
+            rest = if is_open { "" } else { after.split_once(";").unwrap_or(("", "")).1 };
+        } else {
+            let (plain, after) = after.split_once(";").unwrap_or((after, ""));
+            value = plain.trim().to_string();
+            rest = after;
+        }
+        parts.push((name.trim_start_matches(';').trim().to_string(), value));
+    }
+    parts
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let config = config::load(1, true)?;
+    let database = database_settings(&config.text("IdentityDb"));
+    if database.host != "127.0.0.1" || !database.database.starts_with("identity_test_") {
+        return Err("Expected a local identity_test_ database".to_string());
+    }
+    let key = config.text("JwtSettings:PublicKeyFile");
+    let issuer = config.text("JwtSettings:Issuer");
+    let audience = config.text("JwtSettings:Audience");
+    if key.is_empty() || issuer.is_empty() || audience.is_empty() {
+        return Err("JWT public key, issuer and audience required".to_string());
+    }
+    let verifier = jwt::Verifier::new(&key, &issuer, &audience)?;
+    let port = variable("RunSettings__Port").and_then(|p| p.parse::<u16>().ok()).ok_or("Missing port".to_string())?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Listen failed: {e}"))?;
+    let sessions = sessions::Sessions::new(&config)?;
+    let service = Arc::new(Service::new(sessions, verifier, Arc::new(Metrics::new()), database));
+    metrics::start_reports(service.metrics.clone());
+    service::start_workers(&service);
+    http2::listen(&listener, &service, None);
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let console = variable("ConsoleOutput");
+    log::configure(console.as_deref());
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("Program", &message);
+            1
+        }
+    }
+}
