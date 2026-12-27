@@ -1,4 +1,5 @@
 """Differential checks on two fresh, disposable Users databases with test dependencies."""
+from collections import Counter
 from queue import Queue
 import sys
 import uuid
@@ -45,6 +46,7 @@ def compare(protoc, folder, net_port, rattle_port):
     for channel in channels:
         grpc.channel_ready_future(channel).result(timeout=45)
     seen = set()
+    requests = Counter()
     count = 0
     server = 'barkcloud.users.UsersServerApi'
     client = 'barkcloud.users.UsersApi'
@@ -53,11 +55,12 @@ def compare(protoc, folder, net_port, rattle_port):
         return signer.sign({'x-token-type': 'Service', 'x-service-id': '1', 'x-target-service': target,
                             'x-permissions': permissions})
 
-    def call(name, token=None, *, error=None, **kwargs):
+    def call(name, token=None, *, error=None, headers=(), **kwargs):
         nonlocal count
         api = server if name in contracts.pool.FindServiceByName(server).methods_by_name else client
         path, request, response = contracts.method(api, name)
         metadata = [('x-auth-token', token)] if token else []
+        metadata.extend(headers)
         results = []
         for channel in channels:
             rpc = channel.unary_unary(path, request.SerializeToString, response.FromString)
@@ -78,6 +81,10 @@ def compare(protoc, folder, net_port, rattle_port):
         result = results[0]
         if (result[0] if isinstance(result, tuple) else None) != error:
             raise AssertionError((name, result, error))
+        if error not in ('UNAUTHENTICATED', 'PERMISSION_DENIED'):
+            requests['grpc_requests_total'] += 1
+            if error:
+                requests['grpc_requests_failed' if error == 'FAILED_PRECONDITION' else 'grpc_requests_errors'] += 1
         seen.add(path)
         count += 1
         return result
@@ -94,11 +101,12 @@ def compare(protoc, folder, net_port, rattle_port):
     call('GetById', service(target='5'), user_id=1, error=denied)
     call('ConfirmUser', service('users-server.read'), user_id=1, error=denied)
     call('GetById', auth, user_id=999, error=fail)
+    call('CheckExistUsername', headers=[('x-device-name', '!')], error='UNKNOWN')
     call('CheckExistUsername', username=' AdMiN ')
     call('CheckExistEmail', email='nonexistent@example.test')
     call('AddDraftUser', auth, username='Admin', error=fail)
     alice = dict(username='Alice', email='alice@example.test', first_name=' Alice ', last_name='Example')
-    bob = dict(username='Bob', email='bob@example.test', first_name='Bob', last_name='Person')
+    bob = dict(username='Bob', email='bob@example.test', first_name=r'Bob%_\!', last_name='Person')
     uid = call('AddDraftUser', auth, **alice).user_id
     call('AddDraftUser', auth, **alice, error=fail)
     call('AddDraftUser', auth, **dict(bob, username='Alice'), error=fail)
@@ -117,6 +125,9 @@ def compare(protoc, folder, net_port, rattle_port):
     second = call('AddDraftUser', auth, **bob).user_id
     call('ConfirmUser', auth, user_id=second)
     me, other = signer.user(uid, device), signer.user(second, device)
+    for term in ('b%', '%_', '_\\', '\\!', 'Person', 'b_', 'b\\', 'b!'):
+        matches = call('SearchUsers', me, query=term).users
+        assert [u.id for u in matches] == ([] if term in ('b_', 'b\\', 'b!') else [second]), term
     call('GetUser', me)
     call('GetUserContacts', auth, user_id=uid)
     call('GetUserContacts', auth, user_id=999, error=fail)
@@ -142,6 +153,10 @@ def compare(protoc, folder, net_port, rattle_port):
     call('UpdatePrivacySettings', me)
     call('SearchUsers', other, query='Alice')
     call('SetProfilePicture', me)
+    # The first exchange with Identity for a Files token is rejected, the next succeeds.
+    for suffix in ('1', '6', '7'):
+        error = call('SetProfilePicture', me, file_id='00000000-0000-0000-0000-00000000000' + suffix, error='UNKNOWN')
+        assert error[1] == 'BDF4009D-24D0-4E0C-A10C-AEF33E0D0022', error
     call('SetProfilePicture', me, file_id='00000000-0000-0000-0000-000000000001')
     call('GetUser', me)
     call('SetProfilePicture', me, file_id='00000000-0000-0000-0000-000000000002', error=fail)
@@ -186,6 +201,7 @@ def compare(protoc, folder, net_port, rattle_port):
     if seen != expected:
         raise AssertionError(expected - seen)
     print(f'{count} matching calls, {len(seen)} RPCs')
+    return requests
 
 
 if __name__ == '__main__':

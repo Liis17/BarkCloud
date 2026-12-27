@@ -22,6 +22,8 @@ cp "$shared"/{amqp,bytes,clock,crypto,failure,frames,hpack,http2,id,json,jwt,pro
 for module in pg log metrics; do
   sed 's/BarkCloud[.]Files/BarkCloud.Users/g' "$shared/$module.rt" > "$stage/$module.rt"
 done
+# The idle socket check needs access to Connection's private stream.
+cat src/pg_idle.rt >> "$stage/pg.rt"
 library=$rattle/library
 "${COMPILER:-$rattle/build/rattle}" build --unproved --crate-name users --output "$output" \
   --library-crates core,os,access,heap,global,alloc,std "$@" \

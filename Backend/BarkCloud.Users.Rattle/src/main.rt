@@ -97,6 +97,7 @@ fn connection_parts(text: &str) -> Vec<(String, String)> {
 
 #[unconfined]
 fn run() -> Result<(), String> {
+    service::watch_shutdown()?;
     let connected = variable("USERS_TEST_LOCAL").as_deref() != Some("1");
     let config = config::load(2, !connected)?;
     let database = if connected {
