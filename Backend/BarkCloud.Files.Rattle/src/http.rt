@@ -213,12 +213,29 @@ impl Pool {
                 return Ok(stream);
             }
         }
-        match TcpStream::connect(address) {
+        // The pool key includes the scheme and the actual S3 host (including virtual buckets).
+        let tls = address.strip_prefix("https://");
+        let target = if tls.is_some() {
+            let port = std::env::var("FILES_TLS_PORT").ok().and_then(|s| s.parse::<u16>().ok())
+                .ok_or(unavailable(address,"TLS transport is not running"))?;
+            format!("127.0.0.1:{port}")
+        } else { address.to_string() };
+        match TcpStream::connect(target.as_str()) {
             Ok(socket) => {
                 let _ = socket.set_nodelay(true);
                 let _ = socket.set_read_timeout(Some(TIMEOUT));
                 let _ = socket.set_write_timeout(Some(TIMEOUT));
-                Ok(Stream::new(socket))
+                let mut stream = Stream::new(socket);
+                if let Some(host) = tls {
+                    if host.contains('\r') || host.contains('\n') || !stream.send(format!("{host}\n").as_bytes()) {
+                        return Err(unavailable(address,"starting TLS"));
+                    }
+                    let mut ack = [0u8; 1];
+                    if stream.take(&mut ack) != 1 || ack != [1u8] {
+                        return Err(unavailable(address,"TLS connection or certificate verification failed"));
+                    }
+                }
+                Ok(stream)
             }
             Err(error) => Err(unavailable(address, &error.to_string())),
         }
