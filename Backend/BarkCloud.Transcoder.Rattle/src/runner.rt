@@ -25,19 +25,23 @@ fn command(job: &Arc<Mutex<Job>>, runtime: &str, args: &[&str], duration: f64) -
         bytes = bytes.get(count..).unwrap_or(&[]);
     }
     let mut seconds = 0.0;
+    let mut diagnostics = true;
     loop {
         let mut line = String::new();
         if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
             return Err("Process launcher stopped".to_string());
         }
         let line = line.trim();
+        if line == "stderr=unavailable" { diagnostics = false; continue; }
         if let Some(code) = line.strip_prefix("exit=") {
             if code == "0" { return Ok(seconds); }
-            let raw = fs::read(format!("{runtime}/error").as_str()).unwrap_or(Vec::new());
+            let raw = if diagnostics { fs::read(format!("{runtime}/error").as_str()).unwrap_or(Vec::new()) }
+                else { Vec::new() };
             let message = String::from_utf8_lossy(&raw).to_string();
             let message = message.trim();
-            if message.is_empty() && args.first().copied() == Some("ffmpeg") {
-                return Err(format!("ffmpeg завершился с кодом {code}."));
+            if message.is_empty() {
+                let tool = args.first().copied().unwrap_or("Transcoder");
+                return Err(format!("{tool} завершился с кодом {code}."));
             }
             let skip = message.chars().count().saturating_sub(1000);
             return Err(message.chars().skip(skip).collect::<String>());

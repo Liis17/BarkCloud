@@ -1,0 +1,131 @@
+#[unconfined]
+fn check(app: &Arc<App>) -> Result<(), failure::Failure> {
+    use std::thread;
+    use std::time::Instant;
+    let limit = app.config.int("LIMIT").unwrap_or(0);
+    let mut leases = Vec::new();
+    for _ in 0..limit {
+        leases.push(app.open()?);
+    }
+    let start = Instant::now();
+    if !matches!(gate::enter(app, "first", false), Err(err) if db::is_pool_exhausted(&err))
+        || start.elapsed().as_secs() > 1
+    {
+        return failure::other("nested checkout exceeded the pool limit or blocked");
+    }
+    let other = app.clone();
+    let waiting = thread::spawn(move || other.open());
+    if limit == 20 {
+        if !matches!(waiting.join(), Err(err) if db::is_pool_exhausted(&err))
+            || start.elapsed().as_secs() < 14 || start.elapsed().as_secs() > 19
+        {
+            return failure::other("ordinary checkout did not respect its deadline");
+        }
+        let mut workers = Vec::new();
+        for _ in 0..40 {
+            let other = app.clone();
+            workers.push(thread::spawn(move || {
+                let mut lease = other.open()?;
+                Ok(lease.pg().query("SELECT pg_backend_pid()", &[])?.scalar_int())
+            }));
+        }
+        let mut pids = Vec::new();
+        for lease in &mut leases {
+            pids.push(lease.pg().query("SELECT pg_backend_pid()", &[])?.scalar_int());
+        }
+        drop(leases);
+        for worker in workers {
+            let pid: Result<i32, failure::Failure> = worker.join();
+            if !pids.contains(&pid?) { return failure::other("opened more than 20 connections"); }
+        }
+        return Ok(());
+    }
+    drop(leases);
+    drop(waiting.join()?);
+    let Ok((settings, maximum)) = database_settings("Host=127.0.0.1;Port=0;MaxPoolSize=1") else {
+        return failure::other("bad pool configuration");
+    };
+    if maximum != 1 || database_settings("Maximum Pool Size=0").is_ok() {
+        return failure::other("invalid pool limit");
+    }
+    let unavailable = Database::new(settings, maximum);
+    for _ in 0..2 {
+        if !matches!(Database::open(&unavailable), Err(err) if !db::is_pool_exhausted(&err)) {
+            return failure::other("failed connection attempt leaked its slot");
+        }
+    }
+    for mime in ["text/plain", "text/plain\rX", "text/plain\n", "\r\n"] {
+        let mut msg = proto::Message::new();
+        msg.text(1, "key");
+        msg.text(2, "test.txt");
+        msg.long(3, 1);
+        msg.text(4, mime);
+        msg.text(5, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let Some(args) = proto::Arguments::read(msg.as_bytes()) else { return failure::other("bad fixture") };
+        if uploads::Wish::read(&args).is_some() != (mime == "text/plain") {
+            return failure::other("invalid MIME handling");
+        }
+    }
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    pg.run_script(r#"
+        CREATE TEMP TABLE "StorageCutovers" ("State" text, "SourceServiceUrl" text, "SourceBucketName" text,
+            "ProfileIdsJson" text, "TargetServiceUrl" text, "TargetBucketName" text);
+        CREATE TEMP TABLE "UploadSessions" AS SELECT
+            '00000000-0000-0000-0000-000000000001'::uuid AS "Id", gen_random_uuid() AS "FileId",
+            1::bigint AS "OwnerId", 'file' AS "FileName", 1::bigint AS "DeclaredSize", 'text/plain' AS "ContentType",
+            '' AS "Sha256", 2 AS "FileType", 1 AS "Status", 'first' AS "StorageProfileId", 'upload' AS "MultipartUploadId",
+            1::bigint AS "PartSize", encode(sha256('token'::bytea), 'hex') AS "UploadTokenHash", 1::bigint AS "ReservedBytes",
+            now() AS "ExpiresAt", NULL::text AS "CompletedEtag", NULL::text AS "ErrorCode", NULL::text AS "ErrorMessage",
+            0 AS "ProcessingAttempts", false AS "CleanupPending", gen_random_uuid() AS "ConcurrencyToken",
+            now() AS "LastActivityAt", now() AS "UpdatedAt";
+        CREATE TEMP TABLE "UploadSessionParts" ("SessionId" uuid, "PartNumber" integer, "Size" bigint, "Etag" text,
+            "UpdatedAt" timestamptz, PRIMARY KEY ("SessionId", "PartNumber"));
+    "#)?;
+    pg.begin();
+    gate::enter_all(app, pg, &["second".to_string(), "first".to_string()], true)?;
+    let locks = "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'";
+    if pg.query(locks, &[])?.scalar_long() != 2 { return failure::other("missing bucket lock"); }
+    pg.rollback();
+    let result: Result<(), failure::Failure> = gate::write(app, pg, "first", || failure::other("S3 error"));
+    if result.is_ok() || pg.is_in_transaction() || pg.query(locks, &[])?.scalar_long() != 0 {
+        return failure::other("bucket lock survived failed write");
+    }
+    drop(lease);
+    let part = uploads::Coming { session: 1, token: "token".to_string(), number: 1, start: 0, end: 0, total: 1, length: 1 };
+    if !matches!(uploads::take_part(app, &part, data), Err(failure::Failure::Storage(503, _))) {
+        return failure::other("S3 failure not propagated");
+    }
+    let mut lease = app.open()?;
+    if lease.pg().query(locks, &[])?.scalar_long() != 0
+        || !lease.pg().query(r#"SELECT * FROM "UploadSessionParts""#, &[])?.is_empty()
+    {
+        return failure::other("failed part retained a lock or a record");
+    }
+    drop(lease);
+    uploads::take_part(app, &part, data)?;
+    let mut lease = app.open()?;
+    let count = lease.pg().query(r#"SELECT count(*) FROM "UploadSessionParts" WHERE "Etag" = 'part'"#, &[])?;
+    if count.scalar_long() != 1 { return failure::other("missing uploaded part"); }
+    // An unfinished wire request makes the connection unusable. Its slot must still be released.
+    lease.pg().begin();
+    drop(lease);
+    app.open()?.pg().query("SELECT 1", &[])?;
+    Ok(())
+}
+
+fn data(space: &mut [u8]) -> usize {
+    for byte in space.iter_mut() { *byte = b'x'; }
+    space.len()
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(message) => {
+            log::error("pool", &message);
+            1
+        }
+    }
+}

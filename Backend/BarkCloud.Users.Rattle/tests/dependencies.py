@@ -23,7 +23,13 @@ def main():
             _, request, response = contracts.method(service, name)
 
             def run(message, context, answer=answer, response=response):
+                if answer is token and message.target_service == 5 and settings.pop('deny_files_token', False):
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, 'Identity refused token')
                 if answer is file_data:
+                    if message.file_id.endswith('6'):
+                        context.abort(grpc.StatusCode.UNAUTHENTICATED, 'Files refused token')
+                    if message.file_id.endswith('7'):
+                        context.abort(grpc.StatusCode.UNAVAILABLE, 'Files offline')
                     errors = {
                         '3': '91E25C73-FC80-43C1-893D-F26F39726F03',
                         '4': '4E6B7B02-D071-446A-858D-E97D2F154120',

@@ -159,15 +159,15 @@ impl Manager {
     }
 
     #[unconfined]
-    fn get(&self, id: Option<&str>, cancel: bool) -> Option<String> {
-        let job = self.current.lock().as_ref()?.clone();
+    fn get(&self, id: Option<&str>, cancel: bool) -> Result<Option<String>, ()> {
+        let Some(job) = self.current.lock().as_ref().cloned() else { return Ok(None) };
         loop {
             let mut state = job.lock();
-            if id.is_some_and(|key| key != state.id.as_str()) { return None; }
-            if !cancel || state.status != "running" { return Some(state.snapshot()); }
+            if id.is_some_and(|key| key != state.id.as_str()) { return Ok(None); }
+            if !cancel || state.status != "running" { return Ok(Some(state.snapshot())); }
             if !state.cancel {
+                fs::File::create_new(format!("{}/cancel", self.runtime).as_str()).map_err(|_| ())?;
                 state.cancel = true;
-                let _ = fs::File::create(format!("{}/cancel", self.runtime).as_str());
             }
             state.unlock();
             thread::sleep(Duration::from_millis(20));

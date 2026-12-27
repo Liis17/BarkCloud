@@ -92,36 +92,112 @@ pub fn interest_of(content_type: &str, is_svg: bool, is_cloud: bool) -> Option<I
     }
 }
 
-/// Reads a picture of any format that ImageSharp knows. Those that are rare are first turned into a PNG by ffmpeg.
-#[unconfined]
-pub fn read_picture(app: &App, file: &[u8]) -> Option<Picture> {
-    if file.starts_with(&[0xff, 0xd8]) {
-        return jpeg::read(file);
+/// The RIFF size excludes the first eight bytes. Each odd-length chunk has a padding byte.
+fn webp_tool(file: &[u8]) -> Option<(Tool<'static>, bool)> {
+    let end = 8 + u32::from_le_bytes(*file.get(4..)?.first_chunk::<4>()?) as usize;
+    let mut chunks = file.get(12..end.min(file.len()))?;
+    let mut has_image = false;
+    while !chunks.is_empty() {
+        let length = u32::from_le_bytes(*chunks.get(4..)?.first_chunk::<4>()?) as usize;
+        if matches!(chunks.get(..4)?, b"VP8 " | b"VP8L" | b"ANMF") {
+            has_image = true;
+        }
+        chunks = chunks.get(8 + length..)?;
+        if length % 2 == 1 {
+            // ImageSharp accepts a missing final pad. Repair only the decoder's temporary copy.
+            if chunks.is_empty() && has_image && end <= file.len() + 1 {
+                return Some((Tool::WebpOrTga, end >= file.len()));
+            }
+            chunks = chunks.get(1..)?;
+        }
     }
-    if file.starts_with(b"\x89PNG") {
-        return png::read(file);
-    }
-    let is_known = match file.get(..4)? {
-        b"GIF8" | [b'B', b'M', ..] | [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | b"qoif" => true,
-        [b'P', b'1'..=b'6', byte, _] => byte.is_ascii_whitespace(),
-        b"RIFF" => file.get(8..12)? == b"WEBP",
-        _ => false,
-    };
-    if !is_known {
+    if has_image && end <= file.len() { Some((Tool::WebpOrTga, false)) } else { None }
+}
+
+/// Find the first GIF image descriptor. A separator inside a palette or an extension isn't a frame.
+fn gif_frame(file: &[u8]) -> Option<()> {
+    let mut input = crate::bytes::Reader::new(file);
+    if !matches!(input.take(6)?, b"GIF87a" | b"GIF89a") || input.u16()? == 0 || input.u16()? == 0 {
         return None;
     }
-    let input = Temporary::new(app, "picture", "tmp").ok()?;
-    input.create().ok()?.write_all(file).ok()?;
-    png::read(&convert(app, Tool::Picture, input.path(), "png").ok()?)
+    let flags = input.byte()?;
+    input.take(2)?; // Background color and pixel aspect ratio.
+    if flags & 0x80 != 0 {
+        input.take(6usize << (flags & 7))?;
+    }
+    loop {
+        match input.byte()? {
+            b',' => {
+                input.take(9)?;
+                return Some(());
+            }
+            b'!' => {
+                input.byte()?; // Extension label, then length-prefixed sub-blocks.
+                loop {
+                    let size = input.byte()?;
+                    if size == 0 { break; }
+                    input.take(usize::from(size))?;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Pick a decoder by content, including for avatars and thumbnails without a file name.
+fn picture_tool(file: &[u8]) -> Option<(Tool<'static>, bool)> {
+    let tool = match file.get(..4)? {
+        b"GIF8" => {
+            gif_frame(file)?;
+            Tool::Picture
+        }
+        [b'B', b'M', ..] | [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | b"qoif" => Tool::Picture,
+        [b'P', b'1'..=b'6', byte, _] if byte.is_ascii_whitespace() => Tool::Picture,
+        b"RIFF" if file.get(8..12)? == b"WEBP" => return webp_tool(file),
+        // TGA has no signature. Check the palette flag, image type and depth before asking the decoder.
+        [_, 0 | 1, 1 | 2 | 3 | 9 | 10 | 11, _] if file.len() >= 18
+            && matches!(file.get(16), Some(8 | 16 | 24 | 32)) => Tool::WebpOrTga,
+        _ => return None,
+    };
+    Some((tool, false))
+}
+
+/// Only a rejection of the original itself is evidence of damage. A bad intermediate PNG isn't.
+#[unconfined]
+pub fn read_picture(app: &App, file: &[u8]) -> Result<Option<Picture>, Failure> {
+    if file.starts_with(&[0xff, 0xd8]) {
+        return Ok(jpeg::read(file));
+    }
+    if file.starts_with(b"\x89PNG") {
+        return Ok(png::read(file));
+    }
+    let Some((tool, pad)) = picture_tool(file) else { return Ok(None) };
+    let input = Temporary::new(app, "picture", "tmp")?;
+    {
+        let mut output = input.create()?;
+        let write = |error| Failure::Other(format!("Could not write temporary picture: {error}"));
+        if pad {
+            // Some encoders also omit the padding byte from the declared RIFF size.
+            let size = (file.len() - 8 + 1) as u32;
+            output.write_all(b"RIFF").map_err(write)?;
+            output.write_all(&size.to_le_bytes()).map_err(write)?;
+            output.write_all(file.get(8..).unwrap_or(&[])).map_err(write)?;
+            output.write_all(&[0]).map_err(write)?;
+        } else {
+            output.write_all(file).map_err(write)?;
+        }
+    }
+    match png::read(&convert(app, tool, input.path(), "png")?) {
+        Some(picture) => Ok(Some(picture)),
+        None => failure::other("The picture decoder produced an invalid PNG."),
+    }
 }
 
 /// Runs a tool on a file, and gives what it has written.
 #[unconfined]
 fn convert(app: &App, tool: Tool<'_>, path: &str, extension: &str) -> Result<Vec<u8>, Failure> {
     let output = Temporary::new(app, "tool", extension)?;
-    if !tools::run(app, tool, path, output.path())? {
-        return failure::other("The tool failed.");
-    }
+    tools::run(app, tool, path, output.path())?;
     read_file(output.path())
 }
 
@@ -267,6 +343,10 @@ fn probe(app: &App, path: &str) -> Result<Probe, Failure> {
     let Some(answer) = std::str::from_utf8(&output).ok().and_then(|text| Json::parse(text)) else {
         return failure::other("ffprobe gave no JSON.");
     };
+    // tools::run only accepts probe errors for AVERROR_INVALIDDATA (no streams).
+    if !matches!(answer.get("streams"), Json::List(_)) && matches!(answer.get("error"), Json::Null) {
+        return failure::other("ffprobe did not report any streams or an invalid input.");
+    }
     let seconds = |of: Option<&Json>| {
         let seconds = of.and_then(|of| of.get("duration").text().parse::<f64>().ok()).unwrap_or(0.0);
         // Match the whole milliseconds reported by FFMpegCore.
@@ -363,7 +443,7 @@ fn describe_sound(probe: &Probe) -> Metadata {
 #[unconfined]
 fn look_at_video(app: &App, path: &str) -> Result<Look, Failure> {
     let broken = || Err(Failure::Damaged("Заявленный видеоформат не удалось разобрать.".to_string()));
-    let Ok(probe) = probe(app, path) else { return broken() };
+    let probe = probe(app, path)?;
     let Some(video) = &probe.video else { return broken() };
     let size = |name: &str| video.get(name).int().filter(|size| *size > 0);
     let (Some(width), Some(height)) = (size("width"), size("height")) else { return broken() };
@@ -385,10 +465,10 @@ fn look_at_video(app: &App, path: &str) -> Result<Look, Failure> {
 
 #[unconfined]
 fn look_at_sound(app: &App, path: &str) -> Result<Look, Failure> {
-    let probe = match probe(app, path) {
-        Ok(probe) if Probe::codec(&probe.audio).is_some() => probe,
-        _ => return Err(Failure::Damaged("Заявленный аудиоформат не удалось разобрать.".to_string())),
-    };
+    let probe = probe(app, path)?;
+    if Probe::codec(&probe.audio).is_none() {
+        return Err(Failure::Damaged("Заявленный аудиоформат не удалось разобрать.".to_string()));
+    }
     let mut look = Look::none();
     look.metadata = Some(describe_sound(&probe));
     // Without a cover, there is nothing to take.
@@ -437,16 +517,16 @@ fn look_at_picture(app: &App, path: &str, name: &str, interest: Interest, is_clo
         }
         Interest::Heic => {
             look.metadata = exif::find_in(&read_file(path)?).and_then(|exif| exif::read(exif));
-            let jpeg = convert(app, Tool::Heic, path, "jpg").ok();
-            let Some((jpeg, picture)) = jpeg.and_then(|jpeg| jpeg::read(&jpeg).map(|picture| (jpeg, picture))) else {
-                return Err(Failure::Damaged("Заявленный HEIC/HEIF-файл не удалось декодировать.".to_string()));
+            let jpeg = convert(app, Tool::Heic, path, "jpg")?;
+            let Some(picture) = jpeg::read(&jpeg) else {
+                return failure::other("The HEIC/HEIF decoder produced an invalid JPEG.");
             };
             converted = Some(jpeg);
             picture
         }
         _ => {
             let file = read_file(path)?;
-            let Some(mut picture) = read_picture(app, &file) else {
+            let Some(mut picture) = read_picture(app, &file)? else {
                 return Err(Failure::Damaged("Заявленный формат изображения не удалось декодировать.".to_string()));
             };
             look.metadata = if picture.extras.exif.is_empty() {

@@ -25,7 +25,7 @@ public static class ServiceCredentialRegistry
             var separator = entry.IndexOf('=');
             if (separator <= 0)
             {
-                onSkipped?.Invoke($"некорректная запись «{entry}» (нет «Name=secret»)");
+                onSkipped?.Invoke("некорректная запись (нет «Name=secret»)");
                 continue;
             }
 
@@ -33,14 +33,14 @@ public static class ServiceCredentialRegistry
             var secret = entry[(separator + 1)..].Trim();
             if (secret.Length == 0)
             {
-                onSkipped?.Invoke($"пустой секрет у сервиса {name}");
+                onSkipped?.Invoke("пустой секрет сервиса");
                 continue;
             }
 
             if (!Enum.TryParse<ServiceId>(name, ignoreCase: true, out var serviceId)
                 || serviceId == ServiceId.Unknown)
             {
-                onSkipped?.Invoke($"неизвестное имя сервиса {name}");
+                onSkipped?.Invoke("неизвестное имя сервиса");
                 continue;
             }
 

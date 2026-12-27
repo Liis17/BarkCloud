@@ -107,6 +107,9 @@ def check_web(port, token):
     head, body = _request(port, _API + "ResetPassword", [("content-type", _BINARY)])
     assert not body and _field("grpc-status", "9") in head
     assert _field("x-error-code", "55872FA3-4F77-4C5A-B471-C25699BA20C0") in head and b"grpc-message" in head
+    # No RST_STREAM here. The server has to honor the timeout itself.
+    head, body = _request(port, _API + "ResetPassword", [("content-type", _BINARY), ("grpc-timeout", "1n")])
+    assert not body and _field("grpc-status", "4") in head
     head, body = _request(port, _API + "ResetPassword", [("content-type", _TEXT)], b"AA==x")
     assert not body and _field("grpc-status", "13") in head
     for service in (

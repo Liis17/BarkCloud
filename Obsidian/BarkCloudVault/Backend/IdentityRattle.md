@@ -12,7 +12,8 @@ Backend/BarkCloud.Identity.Rattle реализует 26 методов трёх 
 - src/profile.rt читает ListOtpVerification и ListWebAuthnCredentials.
 - src/sessions.rt реализует GetActiveSessions, RemoveActiveSession и Logout. Удаление refresh-токенов и запись порога отзыва выполняются одним запросом. Сбой Users не отменяет отзыв.
 - Для лимитов используется X-Real-IP от доверенного прокси с резервным адресом TCP. IPv4-mapped приводится к IPv4, IPv6 к /64. Прямой внешний доступ в обход nginx должен быть закрыт.
-- При обрыве канала Crypto следующий обмен завершает сервис с ошибкой для перезапуска контейнера.
+- GetServiceToken обрабатывается в отдельной очереди. Перед запуском обработчика сервис пропускает отменённые и просроченные запросы. После сбоя PostgreSQL другие обработчики заменяют устаревшие соединения без повтора уже отправленных записей.
+- Crypto выполняет BCrypt на 1–4 потоках отдельно от подписи токенов. Ответы сопоставляются по requestId. При обрыве канала чтения сервис завершается для перезапуска контейнера. Таймаута для зависшего процесса Crypto нет.
 - src/tokens.rt обслуживает GetServiceToken и CreateToken. Crypto/Program.cs работает через анонимные каналы, сверяет секреты, подписывает JWT исходным JwtService, поддерживает BCrypt и TOTP. Для Users выпускается служебный JWT Identity с кешированием.
 - src/webauthn.rt резервирует попытку BeginWebAuthnAssertion по IP прямого подключения, запрашивает у Crypto параметры FIDO2 и сохраняет challenge на пять минут.
 - src/passkeys.rt реализует BeginWebAuthnRegistration, CompleteWebAuthnRegistration и RemoveWebAuthnCredential с блокировкой владельца и проверкой одноразовых разрешений. Crypto проверяет аттестацию FIDO2. Для первой привязки тест получает разрешение через пароль и TOTP.

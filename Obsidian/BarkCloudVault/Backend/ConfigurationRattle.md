@@ -16,6 +16,9 @@ Parent: [[Index]] · See also: [[Backend/Configuration]]
 | `Backend/BarkCloud.Configuration.Rattle/src/{http2,hpack,proto,pg,crypto}.rt` | Собственные HTTP/2, protobuf, протокол PostgreSQL и SCRAM |
 | `Backend/BarkCloud.Configuration.Rattle/src/schema.sql` | Миграции EF Core одним идемпотентным скриптом |
 | `Backend/BarkCloud.Configuration.Rattle/tests/parity.py` | Сравнение ответов и таблиц с оригиналом |
+| `Backend/BarkCloud.Configuration.Rattle/tests/startup.py` | Проверка портов, настроек логирования, скрытия ключей, перезапуска PostgreSQL и обрыва записи на отдельном кластере |
+
+Перед повторным использованием соединения рабочий поток проверяет состояние сокета PostgreSQL. Если сервер закрыл соединение, поток открывает новое до отправки команды. Уже отправленные команды автоматически не повторяются. При `CONFIGURATION_PORT=0` порт назначает ОС.
 
 ## Ограничения
 

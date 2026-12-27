@@ -48,13 +48,25 @@ fn port_in(name: &str) -> Option<u16> {
 }
 
 #[unconfined]
-fn listening_port() -> u16 {
-    for name in ["CONFIGURATION_PORT", "RunSettings__Port", "SERVICE_PORT"] {
-        if let Some(port) = port_in(name) {
-            return port;
-        }
+fn listening_port() -> Result<u16, String> {
+    // Program uses CONFIGURATION_PORT ?? RunSettings__Port, including port 0 for dynamic binding.
+    let run = variable("RunSettings__Port");
+    let configuration = variable("CONFIGURATION_PORT");
+    let name = if configuration.is_some() { "CONFIGURATION_PORT" } else { "RunSettings__Port" };
+    if let Some(value) = configuration.as_ref().or(run.as_ref()) && let Some(port) = text::parse_int(value) {
+        return u16::try_from(port).map_err(|_| format!("Invalid port in {name}."));
     }
-    DEFAULT_PORT
+    // SetRunningAddress applies the SERVICE_PORT override only on this fallback path.
+    if let Some(value) = variable("SERVICE_PORT") && let Some(port) = text::parse_int(&value) && port > 0 {
+        return u16::try_from(port).map_err(|_| "Invalid port in SERVICE_PORT.".to_string());
+    }
+    if let Some(value) = run {
+        if let Some(port) = text::parse_int(&value) && port > 0 && port <= 65_535 {
+            return Ok(port as u16);
+        }
+        return Err("Invalid port in RunSettings__Port.".to_string());
+    }
+    Ok(DEFAULT_PORT)
 }
 
 #[unconfined]
@@ -151,8 +163,10 @@ fn prepare_patiently(database: &pg::Settings, catalog: &Catalog, metrics: &Metri
 
 #[unconfined]
 fn run() -> Result<(), String> {
+    log::configure()?;
     let registry = variable("CONFIGURATION_ACCESS_KEYS").unwrap_or(String::new());
     let access = Access::new(&registry, is_development())?;
+    let port = listening_port()?;
     let database = database_settings()?;
     let catalog = Catalog::new();
     let metrics = Arc::new(Metrics::new());
@@ -161,11 +175,11 @@ fn run() -> Result<(), String> {
     metrics.set("db_healthy", 0);
     prepare_patiently(&database, &catalog, &metrics)?;
 
-    let port = listening_port();
     let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(listener) => listener,
         Err(error) => return Err(format!("Failed to bind to port {port}: {error}")),
     };
+    let port = listener.local_addr().map_err(|error| format!("Failed to read listening port: {error}"))?.port();
     let service = Arc::new(Service::new(catalog, metrics, access, database));
     service::start_workers(&service);
     log::info("Program", &format!("Now listening on: http://0.0.0.0:{port}"));
@@ -175,8 +189,6 @@ fn run() -> Result<(), String> {
 
 #[unconfined]
 fn main() -> u8 {
-    let console = variable("ConsoleOutput");
-    log::configure(console.as_deref());
     match run() {
         Ok(()) => 0,
         Err(message) => {

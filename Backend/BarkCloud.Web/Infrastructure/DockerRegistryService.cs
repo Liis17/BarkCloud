@@ -15,6 +15,7 @@ public sealed class DockerRegistryService
 {
     public const string RegistryHost = "docker.barkfluff.com";
     private const string RegistryPrefix = RegistryHost + "/";
+    private const string RattleSuffix = "-rattle";
     private static readonly SemaphoreSlim ManifestRequestGate = new(8, 8);
     private static readonly Regex SemverTagRegex = new(
         "^(?<major>0|[1-9]\\d*)\\.(?<minor>0|[1-9]\\d*)\\.(?<patch>0|[1-9]\\d*)$",
@@ -181,18 +182,20 @@ public sealed class DockerRegistryService
         if (!repository.StartsWith("barkcloud-", StringComparison.OrdinalIgnoreCase))
             return false;
 
-        var branch = "master";
-        var baseRepository = repository;
-        if (repository.EndsWith("-dev", StringComparison.OrdinalIgnoreCase))
-        {
-            branch = "dev";
-            baseRepository = repository[..^"-dev".Length];
-        }
+        // CI публикует канал перед -rattle, включая дополнительное имя -master-rattle.
+        var rattle = repository.EndsWith(RattleSuffix, StringComparison.OrdinalIgnoreCase);
+        var name = rattle ? repository[..^RattleSuffix.Length] : repository;
+        var dev = name.EndsWith("-dev", StringComparison.OrdinalIgnoreCase);
+        if (dev)
+            name = name[..^"-dev".Length];
+        else if (rattle && name.EndsWith("-master", StringComparison.OrdinalIgnoreCase))
+            name = name[..^"-master".Length];
 
-        if (baseRepository.Length <= "barkcloud-".Length)
+        if (name.Length <= "barkcloud-".Length)
             return false;
 
-        reference = new ImageReference(repository, baseRepository, branch, tag, digest);
+        var baseRepository = rattle ? name + RattleSuffix : name;
+        reference = new ImageReference(repository, baseRepository, dev ? "dev" : "master", tag, digest);
         return true;
     }
 
@@ -212,6 +215,8 @@ public sealed class DockerRegistryService
 
     public static string RepositoryForBranch(string baseRepository, string branch) => branch switch
     {
+        "dev" when baseRepository.EndsWith(RattleSuffix, StringComparison.OrdinalIgnoreCase)
+            => $"{baseRepository[..^RattleSuffix.Length]}-dev{RattleSuffix}",
         "dev" => $"{baseRepository}-dev",
         "master" => baseRepository,
         _ => throw new ArgumentException($"Неизвестный канал: {branch}", nameof(branch)),

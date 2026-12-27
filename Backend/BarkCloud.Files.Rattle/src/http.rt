@@ -19,6 +19,8 @@ const MAX_IDLE: usize = 64;
 #[derive(Drop)]
 pub struct Stream {
     pub socket: TcpStream,
+    /// Bytes remaining in the current response frame from tls.py. Plain HTTP has no frames.
+    tls_left: Option<usize>,
     input: Vec<u8>,
     read: usize,
 }
@@ -51,7 +53,24 @@ impl Head {
 
 impl Stream {
     pub fn new(socket: TcpStream) -> Stream {
-        Stream { socket, input: Vec::new(), read: 0 }
+        Stream { socket, tls_left: None, input: Vec::new(), read: 0 }
+    }
+
+    /// Only a zero-size frame confirms a clean TLS shutdown. Losing the proxy isn't EOF.
+    #[unconfined]
+    fn receive(socket: &mut TcpStream, tls_left: &mut Option<usize>, space: &mut [u8]) -> Option<usize> {
+        let Some(left) = tls_left else { return socket.read(space).ok() };
+        if *left == 0 {
+            let mut size = [0u8; 4];
+            socket.read_exact(&mut size).ok()?;
+            *left = usize::try_from(u32::from_be_bytes(size)).ok()?;
+            if *left == 0 { return Some(0); }
+        }
+        let count = space.len().min(*left);
+        let taken = socket.read(space.get_mut(..count)?).ok()?;
+        if taken == 0 { return None; }
+        *left = left.saturating_sub(taken);
+        Some(taken)
     }
 
     fn buffered(&self) -> &[u8] {
@@ -66,7 +85,7 @@ impl Stream {
         let filled = self.input.len();
         self.input.resize(filled.saturating_add(READ_SIZE), 0);
         let received = match self.input.get_mut(filled..) {
-            Some(space) => self.socket.read(space).unwrap_or(0),
+            Some(space) => Self::receive(&mut self.socket, &mut self.tls_left, space).unwrap_or(0),
             None => 0,
         };
         self.input.truncate(filled.saturating_add(received));
@@ -117,19 +136,24 @@ impl Stream {
         }
     }
 
-    /// Reads some bytes, or none at the end.
+    /// Callers expecting a fixed number of bytes treat both EOF and an error as a short read.
     #[unconfined]
     pub fn take(&mut self, space: &mut [u8]) -> usize {
+        self.try_take(space).unwrap_or(0)
+    }
+
+    #[unconfined]
+    fn try_take(&mut self, space: &mut [u8]) -> Option<usize> {
         let ready = self.buffered();
         if ready.is_empty() {
-            return self.socket.read(space).unwrap_or(0);
+            return Self::receive(&mut self.socket, &mut self.tls_left, space);
         }
         let count = ready.len().min(space.len());
         if let (Some(from), Some(to)) = (ready.get(..count), space.get_mut(..count)) {
             to.copy_from_slice(from);
         }
         self.read = self.read.saturating_add(count);
-        count
+        Some(count)
     }
 
     #[unconfined]
@@ -140,7 +164,7 @@ impl Stream {
     /// Whether an idle connection can take another request.
     #[unconfined]
     fn is_open(&self) -> bool {
-        if !self.buffered().is_empty() {
+        if !self.buffered().is_empty() || self.tls_left.unwrap_or(0) != 0 {
             return false;
         }
         let mut byte = [0u8; 1];
@@ -231,9 +255,10 @@ impl Pool {
                         return Err(unavailable(address,"starting TLS"));
                     }
                     let mut ack = [0u8; 1];
-                    if stream.take(&mut ack) != 1 || ack != [1u8] {
+                    if stream.take(&mut ack) != 1 || ack != [2u8] {
                         return Err(unavailable(address,"TLS connection or certificate verification failed"));
                     }
+                    stream.tls_left = Some(0);
                 }
                 Ok(stream)
             }
@@ -351,7 +376,7 @@ impl Reply {
             }
             match self.left {
                 Left::UntilClose => {
-                    let count = self.stream.take(space);
+                    let Some(count) = self.stream.try_take(space) else { return Err(self.broken()) };
                     self.is_done = count == 0;
                     return Ok(count);
                 }
@@ -360,7 +385,10 @@ impl Reply {
                     let digits = line.split(';').next().unwrap_or("").trim().to_string();
                     let Ok(size) = i64::from_str_radix(&digits, 16) else { return Err(self.broken()) };
                     if size == 0 {
-                        while let Some(line) = self.stream.line() && !line.is_empty() {}
+                        loop {
+                            let Some(line) = self.stream.line() else { return Err(self.broken()) };
+                            if line.is_empty() { break; }
+                        }
                         self.is_done = true;
                         return Ok(0);
                     }

@@ -122,7 +122,8 @@ pub fn serve(manager: &Manager, socket: TcpStream) {
         return respond(&mut stream, "405 Method Not Allowed", allow, "");
     }
     match manager.get(id, method == "DELETE") {
-        Some(job) => respond(&mut stream, "200 OK", "", &job),
-        None => respond(&mut stream, "404 Not Found", "", ""),
+        Ok(Some(job)) => respond(&mut stream, "200 OK", "", &job),
+        Ok(None) => respond(&mut stream, "404 Not Found", "", ""),
+        Err(()) => respond(&mut stream, "503 Service Unavailable", "", ""),
     }
 }

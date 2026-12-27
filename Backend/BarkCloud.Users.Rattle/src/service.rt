@@ -3,6 +3,7 @@
 use crate::api;
 use crate::access::Access;
 use crate::bus::Bus;
+use crate::clock;
 use crate::failure::Failure;
 use crate::hpack::{self, Request};
 use crate::http2::{self, Client, Response};
@@ -12,9 +13,11 @@ use crate::pg::{self, Connection};
 use crate::proto::Arguments;
 use std::collections::VecDeque;
 use crate::jwt::Verifier;
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const PREFIX: &str = "/barkcloud.users.";
 const PREFIX_SIZE: usize = 5;
@@ -28,6 +31,30 @@ const UNKNOWN: u8 = 2;
 const RESOURCE_EXHAUSTED: u8 = 8;
 const UNIMPLEMENTED: u8 = 12;
 const INTERNAL: u8 = 13;
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Subscribe before any threads start, including during bootstrap when we may already be PID 1.
+#[unconfined]
+pub fn watch_shutdown() -> Result<(), String> {
+    let signals = Signals::new(&[Signal::Terminate]).map_err(|e| format!("SIGTERM subscription failed: {e}"))?;
+    thread::spawn_detached(move || {
+        if let Err(error) = signals.wait() {
+            log::error("Program", &format!("SIGTERM wait failed: {error}"));
+            std::process::exit(1);
+        }
+        STOPPING.store(true, Ordering::SeqCst);
+        log::info("Program", "SIGTERM received, waiting for pending requests");
+        let start = Instant::now();
+        while (PENDING.load(Ordering::SeqCst) != 0 || http2::has_deferred_responses())
+            && start.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::process::exit(0);
+    });
+    Ok(())
+}
 
 /// A request that came whole.
 #[derive(Drop)]
@@ -61,7 +88,8 @@ pub struct Worker {
 impl Worker {
     #[unconfined]
     pub fn connection(&mut self) -> Result<&mut Connection, Failure> {
-        if self.connection.is_none() {
+        // Never replay a statement after it might have reached PostgreSQL.
+        if !self.connection.as_ref().is_some_and(|connection| connection.is_idle()) {
             self.connection = Some(Connection::open(&self.database)?);
         }
         match &mut self.connection {
@@ -152,6 +180,13 @@ impl Service {
     /// Takes a request from a connection's reader, which doesn't wait for the answer.
     #[unconfined]
     pub fn accept(&self, job: Job) {
+        // Count before checking the flag so shutdown cannot miss a newly accepted job.
+        PENDING.fetch_add(1, Ordering::SeqCst);
+        if STOPPING.load(Ordering::SeqCst) {
+            PENDING.fetch_sub(1, Ordering::SeqCst);
+            respond_with_status(&job, 503);
+            return;
+        }
         self.jobs.lock().push_back(job);
         self.changed.notify_one();
     }
@@ -174,8 +209,11 @@ impl Service {
         let mut worker = self.new_worker();
         loop {
             let job = self.next_job();
-            self.answer(&job, &mut worker);
-            worker.reset();
+            if job.client.is_open(job.stream) {
+                self.answer(&job, &mut worker);
+                worker.reset();
+            }
+            PENDING.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -253,9 +291,16 @@ impl Service {
             device = claims.device_id.clone();
             id
         };
+        let Some(arguments) = Arguments::read(message_in(job)?) else {
+            return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
+        };
+        self.metrics.increment("grpc_requests_total");
+        let start = Instant::now();
         for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
             let encoded = job.request.get(field).unwrap_or("");
             if !encoded.is_empty() && (encoded.len() % 4 != 0 || crate::crypto::from_base64(encoded).is_none()) {
+                self.metrics.increment("grpc_requests_errors");
+                self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
                 return Err(Refusal {
                     status: UNKNOWN,
                     message: "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.".to_string(),
@@ -263,36 +308,42 @@ impl Service {
                 });
             }
         }
-        let Some(arguments) = Arguments::read(message_in(job)?) else {
-            return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
-        };
-
-        self.metrics.increment("grpc_requests_total");
-        let start = Instant::now();
         let result = method.run(self, worker, viewer, &device, &arguments);
-        let succeeded = matches!(&result, Ok(Some(_)));
-        match method {
-            api::Method::AddDraftUser => self.metrics.increment(if succeeded { "drafts_created" } else { "drafts_create_errors" }),
-            api::Method::ConfirmUser => self.metrics.increment(if succeeded { "users_confirmed" } else { "users_confirm_errors" }),
+        match (method, &result) {
+            (api::Method::AddDraftUser, Ok(Some(_))) => {
+                self.metrics.increment("drafts_created");
+                self.metrics.set("last_draft_created_unix", clock::unix_seconds());
+            }
+            (api::Method::AddDraftUser, _) => self.metrics.increment("drafts_create_errors"),
+            (api::Method::ConfirmUser, Ok(Some(_))) => {
+                self.metrics.increment("users_confirmed");
+                self.metrics.set("last_user_confirmed_unix", clock::unix_seconds());
+            }
+            (api::Method::ConfirmUser, _) => self.metrics.increment("users_confirm_errors"),
+            (api::Method::RegisterDevice, Ok(Some(_))) => self.metrics.set("last_device_registered_unix", clock::unix_seconds()),
             _ => {}
         }
         self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
         match result {
             Ok(Some(message)) => Ok(message.into_framed()),
-            Ok(None) => Err(Refusal {
-                status: 9,
-                message: "Пользователь не найден".to_string(),
-                code: Some("A4DAB334-1067-4838-A782-C4257DC838F7"),
-            }),
+            Ok(None) => {
+                self.metrics.increment("grpc_requests_failed");
+                Err(Refusal {
+                    status: 9,
+                    message: "Пользователь не найден".to_string(),
+                    code: Some("A4DAB334-1067-4838-A782-C4257DC838F7"),
+                })
+            }
             Err(failure) => {
                 if let Failure::Refused(reason) = &failure {
                     self.metrics.increment("grpc_requests_failed");
                     return Err(Refusal { status: 9, message: reason.message.to_string(), code: Some(reason.code) });
                 }
-                if let Failure::Status(status, detail) = &failure {
+                self.metrics.increment("grpc_requests_errors");
+                // A downstream RpcException belongs to the handler, not the caller's authentication.
+                if let Failure::Status(status, detail) = &failure && !matches!(method, api::Method::SetProfilePicture) {
                     return Err(refusal(*status, detail));
                 }
-                self.metrics.increment("grpc_requests_errors");
                 let message = failure.message();
                 log::error(
                     "ServerExceptionInterceptor",

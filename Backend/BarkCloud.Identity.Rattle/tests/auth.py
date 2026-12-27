@@ -9,6 +9,35 @@ from concurrent.futures import ThreadPoolExecutor
 import grpc
 
 
+def check_service_token_under_load(call, sql, db, hashed, password):
+    # All four Auth workers must reach BCrypt. A successful password check asks for OTP.
+    headers = [
+        (name, base64.b64encode(b"fixture").decode())
+        for name in ("x-device-name", "x-os-name", "x-app-name", "x-app-version")
+    ]
+    sql(db, f"""UPDATE "UserPasswords" SET "PasswordHash"='{hashed}' WHERE "UserId"=1""")
+    with ThreadPoolExecutor(4) as pool:
+        started = time.perf_counter()
+        auth = [
+            pool.submit(call, "Auth", None, "FAILED_PRECONDITION", extra=headers,
+                        username="fixture", password=password)
+            for _ in range(4)
+        ]
+        while sql(db, """SELECT "Count" FROM "AuthAttemptCounters" WHERE "Key"='login:1'""") != "4":
+            assert time.perf_counter() - started < 4, "Auth did not reach password verification"
+        before = time.perf_counter()
+        assert call("GetServiceToken", None, credential="fixture=key", target_service=1).token
+        latency = time.perf_counter() - before
+        completed = sum(f.done() for f in auth)
+        for future in auth:
+            assert future.result()["x-otp-method"] == "authenticator"
+        print(f"GetServiceToken {latency*1000:.1f} ms, completed Auth {completed}/4, "
+              f"batch {(time.perf_counter()-started)*1000:.1f} ms")
+        assert completed == 0
+    sql(db, """DELETE FROM "AuthAttemptCounters" WHERE "Key" IN ('login:1','auth-ip:ip:127.0.0.1');
+               UPDATE "UserPasswords" SET "PasswordHash"=NULL WHERE "UserId"=1""")
+
+
 def check_auth(call, sql, db, metadata, legacy, password, secret):
     device = "auth-contract"
     headers = [*metadata, ("x-device-id", base64.b64encode(device.encode()).decode())]

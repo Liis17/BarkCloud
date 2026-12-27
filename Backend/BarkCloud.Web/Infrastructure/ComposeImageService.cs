@@ -3,7 +3,20 @@ using System.Text.RegularExpressions;
 namespace BarkCloud.Web.Infrastructure;
 
 /// <summary>Образ BarkCloud-сервиса, найденный в docker-compose.yml.</summary>
-public sealed record ComposeImageInfo(string Service, string BaseRepository, string Branch, string Tag, int LineIndex);
+public sealed record ComposeImageInfo(string Service, string BaseRepository, string Branch, string Tag, int LineIndex)
+{
+    // При повторном применении канала Compose сохраняет исходное имя, включая -master-rattle.
+    public string Repository { get; init; } = ComposeImageService.Repository(BaseRepository, Branch);
+
+    public string RepositoryForBranch(string branch)
+        => branch == Branch ? Repository : ComposeImageService.Repository(BaseRepository, branch);
+
+    public bool IsRunningOnBranch(string? runtimeImage, string branch)
+        => Branch == branch
+           && DockerRegistryService.TryParseImageReference(runtimeImage, out var running)
+           && running.Branch == branch
+           && string.Equals(running.BaseRepository, BaseRepository, StringComparison.OrdinalIgnoreCase);
+}
 
 /// <summary>
 /// Читает и точечно меняет image-строки BarkCloud в Compose-файле. Запись выполняется
@@ -25,7 +38,7 @@ public sealed class ComposeImageService
         @"^  (?<name>[A-Za-z0-9._-]+):\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex ImageRegex = new(
-        @"^\s+image:\s*[""']?docker\.barkfluff\.com/(?<base>barkcloud-[a-z0-9-]+?)(?<suffix>-dev)?:(?<tag>[^\s""']+)[""']?\s*$",
+        @"^\s+image:\s*[""']?(?<image>docker\.barkfluff\.com/barkcloud-[a-z0-9-]+):(?<tag>[^\s""']+)[""']?\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
 
@@ -73,15 +86,15 @@ public sealed class ComposeImageService
                 continue;
 
             var image = ImageRegex.Match(text);
-            if (!image.Success)
+            if (!image.Success || !DockerRegistryService.TryParseImageReference(image.Groups["image"].Value, out var reference))
                 continue;
 
             result[currentService] = new ComposeImageInfo(
                 currentService,
-                image.Groups["base"].Value,
-                BranchFromSuffix(image.Groups["suffix"].Value),
+                reference.BaseRepository,
+                reference.Branch,
                 image.Groups["tag"].Value,
-                i);
+                i) { Repository = reference.Repository };
         }
 
         return result;
@@ -108,8 +121,8 @@ public sealed class ComposeImageService
             return true;
 
         var lines = SplitLines(composeYaml);
-        var oldReference = $"{RegistryPrefix}{DockerRegistryService.RepositoryForBranch(info.BaseRepository, info.Branch)}:";
-        var newReference = $"{RegistryPrefix}{DockerRegistryService.RepositoryForBranch(info.BaseRepository, branch)}:";
+        var oldReference = $"{RegistryPrefix}{info.Repository}:";
+        var newReference = $"{RegistryPrefix}{info.RepositoryForBranch(branch)}:";
         lines[info.LineIndex] = lines[info.LineIndex] with
         {
             Text = lines[info.LineIndex].Text.Replace(oldReference, newReference, StringComparison.Ordinal),
@@ -122,7 +135,7 @@ public sealed class ComposeImageService
         => DockerRegistryService.RepositoryForBranch(baseRepository, branch);
 
     public static string ImageReference(ComposeImageInfo image)
-        => $"{RegistryPrefix}{Repository(image.BaseRepository, image.Branch)}:{image.Tag}";
+        => $"{RegistryPrefix}{image.Repository}:{image.Tag}";
 
     public static string? BranchFromImage(string? image)
     {
@@ -204,12 +217,6 @@ public sealed class ComposeImageService
             throw new IOException($"Не удалось сохранить резервную копию Compose-файла в {_backupDirectory}", ex);
         }
     }
-
-    private static string BranchFromSuffix(string suffix) => suffix switch
-    {
-        "-dev" => "dev",
-        _ => "master",
-    };
 
     private sealed record Line(string Text, string NewLine);
 

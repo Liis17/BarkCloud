@@ -2,6 +2,8 @@
 
 Parent: [[Index]] · See also: [[Backend/Notification]], [[Backend/IdentityNotificationOutbox]], [[Platform/CI]]
 
+При SIGTERM во время отправки run.sh ждёт, пока сервис отправит ACK или закроет соединение с RabbitMQ. Принудительная остановка всё ещё допускает повторную доставку. После ответа 250 на DATA ожидание QUIT ограничено секундой. Для международных доменов используется idn2. При отказе PLAIN сервис пробует LOGIN с той же политикой TLS.
+
 Backend/BarkCloud.Notification.Rattle обрабатывает EmailNotification из очереди notifications-email-handler. Отдельного API и БД нет. При старте библиотека Configuration из Users.Rattle получает настройки для ServiceId 3. Транспорт AMQP и gRPC-клиент используют модули Files.Rattle.
 
 src/mail.rt загружает исходные HTML из Backend/BarkCloud.Notification/Templates, экранирует подстановки и формирует MIME. run.sh передаёт письмо curl через канал. Для порта 465 используется SMTPS, для других портов STARTTLS. Email:AllowInsecure разрешает недоверенный сертификат и передачу без TLS только если сервер не объявил STARTTLS. При отказе в объявленном STARTTLS отправка прекращается. Поддерживаются AUTH PLAIN, LOGIN и отправка без AUTH.

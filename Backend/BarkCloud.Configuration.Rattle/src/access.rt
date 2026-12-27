@@ -20,17 +20,17 @@ fn service_named(name: &str) -> Option<i32> {
 }
 
 /// Reads one entry `Name=secret`. The error tells why it is skipped.
-fn read_entry(entry: &str) -> Result<(i32, String), String> {
+fn read_entry(entry: &str) -> Result<(i32, String), &'static str> {
     let (name, secret) = match entry.split_once("=") {
         Some((name, secret)) if !name.is_empty() => (name.trim(), secret.trim()),
-        _ => return Err(format!("некорректная запись «{entry}» (нет «Name=secret»)")),
+        _ => return Err("некорректная запись (нет «Name=secret»)"),
     };
     if secret.is_empty() {
-        return Err(format!("пустой секрет у сервиса {name}"));
+        return Err("пустой секрет сервиса");
     }
     match service_named(name) {
         Some(service) => Ok((service, secret.to_string())),
-        None => Err(format!("неизвестное имя сервиса {name}")),
+        None => Err("неизвестное имя сервиса"),
     }
 }
 

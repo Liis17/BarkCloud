@@ -21,12 +21,15 @@ pub fn read(pg: &mut Connection, method: Method, viewer: i64, args: &Arguments<'
                 return Ok(Some(reply));
             }
             let limit = if args.int(2) <= 0 { 20 } else { args.int(2).min(50) };
+            let pattern = format!("%{}%", term.replace("!", "!!").replace("%", "!%").replace("_", "!_"));
+            // Keep the trigram predicates on Users alone so they can run before the privacy join.
             pg.query(&format!(r#"{SELECT} WHERE NOT u."IsDraft" AND u."Id" <> $1
                 AND COALESCE(p."SearchableByUsername", true)
-                AND (strpos(lower(u."Username"), $2) > 0 OR (COALESCE(p."ProfileVisibility", 0) = 0 AND
-                    (strpos(lower(u."FirstName"), $2) > 0 OR strpos(lower(u."LastName"), $2) > 0)))
+                AND (lower(u."Username") LIKE $2 ESCAPE '!' OR lower(u."FirstName") LIKE $2 ESCAPE '!'
+                    OR lower(u."LastName") LIKE $2 ESCAPE '!')
+                AND (COALESCE(p."ProfileVisibility", 0) = 0 OR lower(u."Username") LIKE $2 ESCAPE '!')
                 ORDER BY u."Username" LIMIT $3"#),
-                &[Parameter::Long(viewer), Parameter::Text(&term), Parameter::Int(limit)])?
+                &[Parameter::Long(viewer), Parameter::Text(&pattern), Parameter::Int(limit)])?
         }
         Method::ListByIds => pg.query(&format!(r#"{SELECT} WHERE u."Id" = ANY($1)"#),
             &[Parameter::Longs(&args.longs(1))])?,

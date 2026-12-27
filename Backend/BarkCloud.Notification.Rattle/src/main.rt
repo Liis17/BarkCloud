@@ -22,6 +22,7 @@ use config::Config;
 use failure::Failure;
 use json::Json;
 use metrics::Metrics;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -125,11 +126,8 @@ impl Consumer {
         if !envelope.get("messageType").items().iter().any(|t| t.text() == kind.as_str()) {
             return aside(link, &raw, &envelope, None);
         }
-        let guard = self.transport.lock();
-        if link.is_closed() { return Ok(()); }
         self.metrics.increment("rabbitmq_events_consumed");
         let result = mail::send(&self.config, envelope.get("message"));
-        guard.unlock();
         if let Err(why) = result {
             self.metrics.increment("emails_failed");
             log::error("EmailQueueConsumer", why);
@@ -173,10 +171,14 @@ fn main() -> u8 {
                     let app = app.clone();
                     let link = link.clone();
                     thread::spawn_detached_with_stack(1048576, move || {
+                        let _guard = app.transport.lock();
+                        if link.is_closed() { return; }
                         match app.handle(&link, &delivery) {
                             Ok(()) => link.acknowledge(&delivery),
                             Err(_) => link.close(),
                         }
+                        // An empty URL releases the supervisor only after ACK or connection closure.
+                        let _ = io::write(1, b"\0");
                     });
                 });
                 log::warning("Program", &error.message());

@@ -231,17 +231,15 @@ public static class SystemEndpoints
             if (!images.TryGetValue(composeService, out var image))
                 return Results.NotFound(new { message = $"Сервис {canonical} не найден в docker-compose.yml" });
 
-            var snapshot = await docker.GetServicesStatusAsync();
+            var snapshot = await docker.GetServicesStatusAsync(includeImageDigests: false);
             var current = snapshot.Services.FirstOrDefault(item =>
                 string.Equals(item.Service, canonical, StringComparison.OrdinalIgnoreCase));
-            var runningBranch = ComposeImageService.BranchFromImage(current?.Image);
-            if (string.Equals(image.Branch, branch, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(runningBranch, branch, StringComparison.OrdinalIgnoreCase))
+            if (image.IsRunningOnBranch(current?.Image, branch))
             {
                 return Results.Ok(new { message = $"{canonical} уже работает на канале {branch}" });
             }
 
-            var repository = ComposeImageService.Repository(image.BaseRepository, branch);
+            var repository = image.RepositoryForBranch(branch);
             if (!await registry.RepositoryExistsAsync(repository))
                 return Results.BadRequest(new
                 {

@@ -10,13 +10,15 @@ use crate::proto::Arguments;
 use std::collections::VecDeque;
 use crate::jwt::Verifier;
 use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const PREFIX: &str = "/barkcloud.";
 const PREFIX_SIZE: usize = 5;
 const FEED: &str = "/barkcloud.session_revocation.SessionRevocationApi/GetRevokedSessions";
-/// User calls share this pool. A separate worker serves the revocation feed.
+const ISSUE: &str = "/barkcloud.identity.ServiceCredentialsApi/GetServiceToken";
+/// User calls share this pool. Service tokens and revocations each have a dedicated worker.
 const WORKERS: usize = 4;
 const STACK_SIZE: usize = 524_288;
 /// `BaseGrpcException`'s own code, which any unexpected failure gets.
@@ -55,13 +57,15 @@ pub struct Service {
     verifier: Verifier,
     pub metrics: Arc<Metrics>,
     pub database: pg::Settings,
+    generation: AtomicUsize,
     users: Queue,
     feed: Queue,
+    tokens: Queue,
 }
 
 #[derive(Drop)]
 struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
+    jobs: Mutex<VecDeque<(Instant, Job)>>,
     changed: Condvar,
 }
 
@@ -86,7 +90,7 @@ impl Worker {
 
     /// Ends what the last call left open.
     #[unconfined]
-    fn reset(&mut self) {
+    fn reset(&mut self, generation: &AtomicUsize, current: usize) {
         let is_broken = match &mut self.connection {
             Some(connection) => {
                 connection.reset();
@@ -96,6 +100,8 @@ impl Worker {
         };
         if is_broken {
             self.connection = None;
+            // Invalidate idle connections once per outage. Never replay a failed operation.
+            let _ = generation.compare_exchange(current, current.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 }
@@ -155,6 +161,22 @@ fn milliseconds_since(start: Instant) -> i64 {
     i64::try_from(start.elapsed().as_millis()).unwrap_or(0)
 }
 
+fn timeout(value: &str) -> Option<Duration> {
+    if !(2..=9).contains(&value.len()) { return None; }
+    let (digits, unit) = value.split_at_checked(value.len()-1)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    let amount = digits.parse::<u64>().ok()?;
+    match unit {
+        "H" => Some(Duration::from_secs(amount * 3600)),
+        "M" => Some(Duration::from_secs(amount * 60)),
+        "S" => Some(Duration::from_secs(amount)),
+        "m" => Some(Duration::from_millis(amount)),
+        "u" => Some(Duration::from_micros(amount)),
+        "n" => Some(Duration::from_nanos(amount)),
+        _ => None,
+    }
+}
+
 impl Queue {
     fn new() -> Queue {
         Queue { jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
@@ -163,12 +185,12 @@ impl Queue {
     /// Takes a request from a connection's reader, which doesn't wait for the answer.
     #[unconfined]
     fn accept(&self, job: Job) {
-        self.jobs.lock().push_back(job);
+        self.jobs.lock().push_back((Instant::now(), job));
         self.changed.notify_one();
     }
 
     #[unconfined]
-    fn next_job(&self) -> Job {
+    fn next_job(&self) -> (Instant, Job) {
         loop {
             let mut jobs = self.jobs.lock();
             if let Some(job) = jobs.pop_front() {
@@ -183,7 +205,8 @@ impl Queue {
 
 impl Service {
     pub fn new(sessions: crate::sessions::Sessions, verifier: Verifier, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
-        Service { sessions, verifier, metrics, database, users: Queue::new(), feed: Queue::new() }
+        Service { sessions, verifier, metrics, database, generation: AtomicUsize::new(0),
+            users: Queue::new(), feed: Queue::new(), tokens: Queue::new() }
     }
 
     fn new_worker(&self) -> Worker {
@@ -193,15 +216,21 @@ impl Service {
     #[unconfined]
     fn work(&self, queue: &Queue) {
         let mut worker = self.new_worker();
+        let mut generation = self.generation.load(Ordering::Relaxed);
         loop {
-            let mut job = queue.next_job();
-            self.answer(&mut job, &mut worker);
-            worker.reset();
+            let (queued, mut job) = queue.next_job();
+            if !job.client.is_open(job.stream) { continue; }
+            let current = self.generation.load(Ordering::Relaxed);
+            if current != generation {
+                worker.connection = None;
+                generation = current;
+            }
+            self.answer(&mut job, &mut worker, queued, generation);
         }
     }
 
     #[unconfined]
-    fn answer(&self, job: &mut Job, worker: &mut Worker) {
+    fn answer(&self, job: &mut Job, worker: &mut Worker, queued: Instant, generation: usize) {
         if let Some(response) = web::preflight(&job.request) {
             job.client.respond(job.stream, response);
             return;
@@ -215,13 +244,19 @@ impl Service {
             respond_with_status(job, 405);
             return;
         }
-        if !job.is_too_long && web::text_request(&job.request) {
-            // A malformed base64 envelope is an incomplete unary message.
-            job.body = web::decode(&job.body).unwrap_or_default();
-        }
         let mut head = web::head(&job.request, 200);
         hpack::encode(&mut head, "content-type", content);
-        match self.call(job, path, worker) {
+        let result = if job.request.get("grpc-timeout").and_then(timeout).is_some_and(|limit| queued.elapsed() >= limit) {
+            Err(refusal(4, "Deadline exceeded"))
+        } else {
+            if !job.is_too_long && web::text_request(&job.request) {
+                // A malformed base64 envelope is an incomplete unary message.
+                job.body = web::decode(&job.body).unwrap_or_default();
+            }
+            self.call(job, path, worker)
+        };
+        worker.reset(&self.generation, generation);
+        match result {
             Ok(body) => {
                 let body = web::success(body, content);
                 let mut tail = Vec::new();
@@ -253,7 +288,7 @@ impl Service {
             return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
         };
         let feed = path == FEED;
-        let issue = name == "identity.ServiceCredentialsApi/GetServiceToken";
+        let issue = path == ISSUE;
         let refresh = name == "identity.IdentityApi/CreateToken";
         let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
         let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
@@ -417,11 +452,17 @@ pub fn start_workers(service: &Arc<Service>) {
         let service = service.clone();
         thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.users));
     }
+    let tokens = service.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || tokens.work(&tokens.tokens));
     let service = service.clone();
     thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.feed));
 }
 
 #[unconfined]
 pub fn accept(service: &Service, job: Job) {
-    if job.request.path() == FEED { service.feed.accept(job); } else { service.users.accept(job); }
+    match job.request.path() {
+        FEED => service.feed.accept(job),
+        ISSUE => service.tokens.accept(job),
+        _ => service.users.accept(job),
+    }
 }

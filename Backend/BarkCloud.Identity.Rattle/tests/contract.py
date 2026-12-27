@@ -58,7 +58,7 @@ def attestation(options, private_key):
     )
 
 
-def call(method, token, status=None, since=None, extra=(), **kwargs):
+def call(method, token, status=None, since=None, extra=(), timeout=5, **kwargs):
     api = (
         "session_revocation.SessionRevocationApi"
         if method == "GetRevokedSessions"
@@ -74,7 +74,7 @@ def call(method, token, status=None, since=None, extra=(), **kwargs):
     metadata.extend(extra)
     try:
         result = channel.unary_unary(path, response_deserializer=response.FromString)(
-            body.SerializeToString(), metadata=metadata, timeout=5
+            body.SerializeToString(), metadata=metadata, timeout=timeout
         )
     except grpc.RpcError as error:
         if status is None:
@@ -357,6 +357,20 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     assert not invoke("verify", password="wrong", hash=hashed)["valid"]
     legacy = base64.b64encode(hashlib.sha256(password.encode()).digest()).decode()
     assert invoke("verify", password=password, hash=legacy)["valid"]
+    # Responses can overtake one another. Different passwords must never share a result.
+    requests = [
+        dict(op="verify", hash=hashed, password="wrong"),
+        dict(op="verify", hash=legacy, password=password),
+        dict(op="service", caller=2, target=1),
+        dict(op="verify", hash=hashed, password=password),
+    ]
+    for i, request in enumerate(requests):
+        crypto.stdin.write(json.dumps(dict(requestId=str(i), **request)).encode() + b"\n")
+    crypto.stdin.flush()
+    replies = [json.loads(crypto.stdout.readline()) for _ in requests]
+    results = {reply["id"]: reply["result"] for reply in replies}
+    assert not results["0"]["valid"] and results["1"]["valid"] and results["3"]["valid"]
+    assert payload(results["2"]["token"])["x-target-service"] == "1"
     secret = secrets.token_bytes(20)
 
     def current_totp():
@@ -495,6 +509,9 @@ wait "$signer"
             assert info["x-service-id"] == "2" and info["x-target-service"] == "1"
             assert set(info["x-permissions"].split()) == {"revocation.read", "files-server.read"}
             assert info["exp"] == issued.expires_at.seconds and abs(info["exp"] - time.time() - 600) < 10
+            from auth import check_service_token_under_load
+
+            check_service_token_under_load(call, sql, db, hashed, password)
             refresh = "CreateToken"
             for value in ("missing", "expired"):
                 err = call(refresh, None, "FAILED_PRECONDITION", refresh_token=value)
@@ -1070,11 +1087,14 @@ wait "$signer"
                 try:
                     blocked.wait()
                     assert call(feed, service).sessions
+                    assert call(issue, None, credential="fixture=key", target_service=1, timeout=1).token
+                    call("Logout", token, "DEADLINE_EXCEEDED", timeout=0.1)
                 finally:
                     release.set()
                 for future in pending:
                     assert future.result().sessions
             sessions = call("GetActiveSessions", token).sessions
+            assert not deleted
             assert sorted(x.id for x in sessions) == [50, 51, 53]
             desk = next(x for x in sessions if x.id == 50)
             assert (
@@ -1159,6 +1179,20 @@ wait "$signer"
             assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "UserId"=1') == "1"
             call(otp, pair.access_token.value, "UNAUTHENTICATED")
             call(otp, latest.access_token.value)
+            # The first lost connection may fail. Other workers must discard their idle
+            # sockets before attempting the next request, without replaying a write.
+            call(feed, service)
+            run("pg_ctl", "-D", d, "-m", "fast", "-l", Path(td) / "log", "-w", "restart")
+            try:
+                call(feed, service)
+            except grpc.RpcError as error:
+                assert error.code() == grpc.StatusCode.UNKNOWN
+            for _ in range(4):
+                call(otp, latest.access_token.value)
+            call(feed, service)
+            call(begin, None, extra=(("x-real-ip", "192.0.2.55"),))
+            assert sql(db, """SELECT "Count" FROM "AuthAttemptCounters"
+                              WHERE "Key"='webauthn-ip:ip:192.0.2.55'""") == "1"
             if linux_helper:
                 (Path(td) / "alive.stop").touch()
                 time.sleep(0.4)

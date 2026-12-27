@@ -34,6 +34,31 @@ def check_otp(call, sql, db, active, password):
         status = call("ListOtpVerification", active)
         return status.authenticator_enabled, status.email_enabled
 
+    # First setup starts without a properties row. A concurrent change of selection
+    # during password verification must still reject the setup.
+    sql(db, """
+        CREATE TABLE otp_backup AS SELECT * FROM "AuthUserProperties" WHERE "UserId"=1;
+        DELETE FROM "AuthUserProperties" WHERE "UserId"=1;
+        CREATE FUNCTION select_email() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW."SelectedOtpType"=2; RETURN NEW; END $$;
+        CREATE TRIGGER select_email BEFORE INSERT ON "AuthUserProperties"
+            FOR EACH ROW EXECUTE FUNCTION select_email();
+    """)
+    assert setup(1, invalid, password=password)["x-error-code"] == "2C87D75D-F786-4BE8-B928-94C3EA4D7E72"
+    sql(db, """
+        DROP TRIGGER select_email ON "AuthUserProperties";
+        DROP FUNCTION select_email();
+        DELETE FROM "AuthUserProperties" WHERE "UserId"=1;
+    """)
+    first = setup(1, password=password)
+    assert first.otp_code and flags() == (False, False)
+    assert sql(db, 'SELECT "PendingOtpSecret" FROM "AuthUserProperties" WHERE "UserId"=1') == first.otp_code
+    sql(db, """
+        DELETE FROM "AuthUserProperties" WHERE "UserId"=1;
+        INSERT INTO "AuthUserProperties" SELECT * FROM otp_backup;
+        DROP TABLE otp_backup;
+    """)
+
     sql(
         db,
         """UPDATE "AuthUserProperties" SET "OtpEnabled"=false,"EmailOtpEnabled"=false,

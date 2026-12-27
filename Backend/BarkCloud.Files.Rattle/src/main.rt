@@ -84,7 +84,8 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 /// Reads a connection string of Npgsql.
-fn database_settings(text: &str) -> pg::Settings {
+fn database_settings(text: &str) -> Result<(pg::Settings, usize), String> {
+    let mut maximum = 100usize;
     let mut settings = pg::Settings {
         host: String::new(),
         port: 5432,
@@ -99,10 +100,17 @@ fn database_settings(text: &str) -> pg::Settings {
             "database" | "db" => settings.database = value,
             "username" | "userid" | "uid" | "user" => settings.username = value,
             "password" | "pwd" | "psw" => settings.password = value,
+            "maximumpoolsize" | "maxpoolsize" => {
+                let Ok(size) = value.trim().parse::<usize>() else {
+                    return Err("Invalid Maximum Pool Size in FilesDb.".to_string());
+                };
+                if size == 0 { return Err("Maximum Pool Size must be positive.".to_string()); }
+                maximum = size;
+            }
             _ => {}
         }
     }
-    settings
+    Ok((settings, maximum))
 }
 
 /// Splits `name=value;..`, where a value may be in quotes, which are doubled inside.
@@ -179,9 +187,10 @@ fn run() -> Result<(), String> {
     }
     let access =
         Access::new(&config.text("IdentityService:Host"), &config.text("UsersService:Host"), credential)?;
+    let (settings, maximum) = database_settings(&config.text("FilesDb"))?;
     let app = Arc::new(App {
         base_url: app::base_url(&config),
-        database: Database::new(database_settings(&config.text("FilesDb"))),
+        database: Database::new(settings, maximum),
         storage: Storage::new(&config)?,
         metrics: metrics.clone(),
         verifier,

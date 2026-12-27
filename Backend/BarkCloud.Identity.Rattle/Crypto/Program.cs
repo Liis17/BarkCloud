@@ -1,5 +1,6 @@
 using Fido2NetLib;
 using Fido2NetLib.Objects;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -71,26 +72,66 @@ IFido2 fido2 = new Fido2(new Fido2Configuration
 });
 
 var registry = ServiceCredentialRegistry.Parse(Environment.GetEnvironmentVariable("SERVICE_CREDENTIALS"));
-Console.WriteLine(pipeConfig ? "true" : "ready");
+// Only the four user RPC workers can submit password work. Keep the pipe reader free
+// for JWTs even on a single CPU, and serialize access to JwtService and FIDO2 there.
+const int userWorkers = 4;
+using var passwords = new BlockingCollection<(string Op, JsonElement Request)>(userWorkers);
+var workers = new Thread[Math.Clamp(Environment.ProcessorCount - 1, 1, userWorkers)];
+for (var i = 0; i < workers.Length; i++)
+{
+    workers[i] = new Thread(() =>
+    {
+        foreach (var (op, request) in passwords.GetConsumingEnumerable())
+            Respond(op, request);
+    }) { IsBackground = true };
+    workers[i].Start();
+}
+if (pipeConfig) Reply(settings!["requestId"], true);
+else Console.WriteLine("ready");
 while (Console.ReadLine() is { } line)
 {
-    var operation = "decode";
     try
     {
         using var doc = JsonDocument.Parse(line);
         var op = doc.RootElement.GetProperty("op").GetString();
-        if (op is "match" or "service" or "user" or "assertion" or "hash" or "verify" or "totp" or "enrollTotp" or "registration" or "attest" or "verifyAssertion" or "refresh" or "code")
-            operation = op;
-        Console.WriteLine(JsonSerializer.Serialize(Execute(operation, doc.RootElement)));
+        if (op is "hash" or "verify")
+            passwords.Add((op, doc.RootElement.Clone()));
+        else
+            Respond(op ?? "decode", doc.RootElement);
+    }
+    catch (Exception error)
+    {
+        Console.Error.WriteLine($"Crypto decode: {error.GetType().Name}");
+        Console.WriteLine("null");
+    }
+}
+passwords.CompleteAdding();
+foreach (var worker in workers) worker.Join();
+return 0;
+
+static void Reply(string? id, object? result)
+{
+    // A single synchronous WriteLine keeps each reply intact across threads.
+    Console.WriteLine(id is null ? JsonSerializer.Serialize(result) : JsonSerializer.Serialize(new { id, result }));
+}
+
+void Respond(string operation, JsonElement request)
+{
+    var id = request.TryGetProperty("requestId", out var value) ? value.GetString() : null;
+    try
+    {
+        Reply(id, Execute(operation, request));
     }
     catch (Exception error)
     {
         // Never log RPC arguments, secrets, tokens or exception text from cryptographic providers.
-        Console.Error.WriteLine($"Crypto {operation}: {error.GetType().Name}");
-        Console.WriteLine("null");
+        var label = operation is "match" or "service" or "user" or "assertion" or "hash" or "verify"
+            or "totp" or "enrollTotp" or "registration" or "attest" or "verifyAssertion" or "refresh" or "code"
+            ? operation : "decode";
+        Console.Error.WriteLine($"Crypto {label}: {error.GetType().Name}");
+        Reply(id, null);
     }
 }
-return 0;
 
 string Required(string name) => Setting(name) is { Length: > 0 } value
     ? value : throw new InvalidOperationException(name);

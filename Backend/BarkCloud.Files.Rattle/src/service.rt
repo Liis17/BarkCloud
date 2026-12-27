@@ -65,7 +65,11 @@ impl Queue {
         loop {
             let mut jobs = self.jobs.lock();
             if let Some(job) = jobs.pop_front() {
-                return job;
+                jobs.unlock();
+                if job.client.is_open(job.stream) {
+                    return job;
+                }
+                continue;
             }
             let listener = self.changed.listen();
             jobs.unlock();

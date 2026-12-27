@@ -14,7 +14,6 @@ use crate::service::Call;
 use crate::uri;
 use crate::{clock, crypto, text};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 const INVALID_ARGUMENT: u8 = 3;
 const NOT_FOUND: u8 = 5;
@@ -38,8 +37,29 @@ fn activity_key(id: &str) -> i64 {
 pub fn enter(app: &App, profile: &str, admission: bool) -> Result<Lease, Failure> {
     let profile = app.storage.profile(profile)?;
     let mut lease = app.open()?;
-    let pg = lease.pg();
+    lease.pg().begin();
+    lock_bucket(lease.pg(), profile, admission)?;
+    Ok(lease)
+}
+
+/// Borrows the caller's connection for the duration of a single storage operation.
+#[unconfined]
+pub fn write<T: Drop, F: FnOnce() -> Result<T, Failure> + Drop>(
+    app: &App, pg: &mut Connection, profile: &str, operation: F,
+) -> Result<T, Failure> {
+    let profile = app.storage.profile(profile)?;
     pg.begin();
+    let result = match lock_bucket(pg, profile, false) {
+        Ok(()) => operation(),
+        Err(failure) => Err(failure),
+    };
+    pg.rollback();
+    result
+}
+
+/// Holds the shared lock until the caller's transaction ends.
+#[unconfined]
+pub fn lock_bucket(pg: &mut Connection, profile: &Profile, admission: bool) -> Result<(), Failure> {
     pg.push(
         "SELECT pg_advisory_xact_lock_shared($1)",
         &[Parameter::Long(bucket_key(&profile.endpoint, &profile.bucket))],
@@ -61,7 +81,7 @@ pub fn enter(app: &App, profile: &str, admission: bool) -> Result<Lease, Failure
     {
         return failure::refuse(failure::STORAGE_MIGRATION_PAUSED);
     }
-    Ok(lease)
+    Ok(())
 }
 
 /// Those of the profiles that have different buckets, in the order in which the buckets are locked.
@@ -100,17 +120,15 @@ pub fn upload_profiles(
 
 /// Holds all buckets of the profiles.
 #[unconfined]
-pub fn enter_all(app: &App, profiles: &[String], admission: bool) -> Result<Vec<Lease>, Failure> {
-    let mut leases = Vec::new();
+pub fn enter_all(app: &App, pg: &mut Connection, profiles: &[String], admission: bool) -> Result<(), Failure> {
     for profile in distinct_buckets(app, profiles)? {
-        leases.push(enter(app, &profile.id, admission)?);
+        lock_bucket(pg, profile, admission)?;
     }
-    Ok(leases)
+    Ok(())
 }
 
 /// Work that writes to buckets over a longer time, which a move has to wait for.
 pub struct Activity {
-    app: Arc<App>,
     id: String,
     /// Its lock tells that the work is still alive.
     lock: Lease,
@@ -119,17 +137,20 @@ pub struct Activity {
 impl Drop for Activity {
     #[unconfined]
     fn drop(&mut self) {
-        if let Ok(mut lease) = self.app.open() {
-            let id = [Parameter::Text(&self.id)];
-            let _ = lease.pg().execute(r#"DELETE FROM "StorageWriteActivities" WHERE "Id" = $1"#, &id);
+        let pg = self.lock.pg();
+        let id = [Parameter::Text(&self.id)];
+        if pg.execute(r#"DELETE FROM "StorageWriteActivities" WHERE "Id" = $1"#, &id).is_ok() {
+            let _ = pg.commit();
         }
-        self.lock.pg().rollback();
     }
 }
 
 #[unconfined]
-pub fn track(app: &Arc<App>, profiles: &[String], file: Option<Id>, admission: bool) -> Result<Activity, Failure> {
-    let _leases = enter_all(app, profiles, admission)?;
+pub fn track(app: &App, profiles: &[String], file: Option<Id>, admission: bool) -> Result<Activity, Failure> {
+    let mut registration = app.open()?;
+    let pg = registration.pg();
+    pg.begin();
+    enter_all(app, pg, profiles, admission)?;
     let id = id::show(id::new());
     let mut lock = app.open()?;
     lock.pg().begin();
@@ -141,11 +162,12 @@ pub fn track(app: &Arc<App>, profiles: &[String], file: Option<Id>, admission: b
         }
     }
     let shown = json::show_texts(&unique);
-    app.open()?.pg().execute(
+    pg.execute(
         r#"INSERT INTO "StorageWriteActivities" ("Id", "ProfileIdsJson", "FileId") VALUES ($1, $2, $3)"#,
         &[Parameter::Text(&id), Parameter::Text(&shown), Parameter::OptionalId(file)],
     )?;
-    Ok(Activity { app: app.clone(), id, lock })
+    pg.commit()?;
+    Ok(Activity { id, lock })
 }
 
 /// Forgets the activities whose processes are gone, as nobody holds their locks. Works in a transaction.

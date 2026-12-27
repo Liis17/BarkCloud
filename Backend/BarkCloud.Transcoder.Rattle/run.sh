@@ -31,14 +31,19 @@ while IFS= read -r -d '' tool <&3; do
     args=()
     while IFS= read -r -d '' arg <&3 && [[ -n $arg ]]; do args+=("$arg"); done
     trap 'stopping=1' TERM INT
-    exec 5> >(exec tail -c 16384 > "$TRANSCODER_RUNTIME/error")
+    # Keep draining the pipe even if the diagnostic file cannot be opened.
+    exec 5> >(
+        if [[ ! -L $TRANSCODER_RUNTIME/error ]] && tail -c 16384 > "$TRANSCODER_RUNTIME/error"; then exit 0; fi
+        cat >/dev/null
+        exit 1
+    )
     reader=$!
     "$tool" "${args[@]}" </dev/null >&4 2>&5 3<&- 4>&- 5>&- &
     child=$!
     armed
     exec 5>&-
     while kill -0 "$child" 2>/dev/null; do
-        if [[ -f $TRANSCODER_RUNTIME/cancel ]] || ! kill -0 "$server" 2>/dev/null; then
+        if [[ ! -L $TRANSCODER_RUNTIME/cancel && -f $TRANSCODER_RUNTIME/cancel ]] || ! kill -0 "$server" 2>/dev/null; then
             kill -KILL "$child" 2>/dev/null || true
             break
         fi
@@ -47,7 +52,7 @@ while IFS= read -r -d '' tool <&3; do
     code=0
     wait "$child" || code=$?
     child=
-    wait "$reader"
+    wait "$reader" || printf '\nstderr=unavailable\n' >&4
     printf '\nexit=%s\n' "$code" >&4
 done
 wait "$server"

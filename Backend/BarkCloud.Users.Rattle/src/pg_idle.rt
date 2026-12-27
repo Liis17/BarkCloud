@@ -1,0 +1,14 @@
+
+impl Connection {
+    /// Between requests the server should have nothing to send. EOF, a pending
+    /// shutdown message or a socket error means we must reconnect before use.
+    #[unconfined]
+    pub fn is_idle(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let idle = matches!(self.stream.peek(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock);
+        self.stream.set_nonblocking(false).is_ok() && idle
+    }
+}

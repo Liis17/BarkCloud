@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import grpc
+import drain
 import parity
 import pika
 
@@ -130,7 +131,7 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
             "RunSettings:Port": str(57004 + i),
         }
         cfg = Path(td) / (db + ".json")
-        cfg.write_text(json.dumps(dict(settings=settings, revoked=[1])))
+        cfg.write_text(json.dumps(dict(settings=settings, revoked=[1], deny_files_token=True)))
         jobs.append(
             start("dep" + db, [sys.executable, "-B", base / "dependencies.py", proto, td, str(port), cfg])
         )
@@ -163,7 +164,7 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
                         "-c",
                         "export "
                         + " ".join(k + "=" + v for k, v in env.items())
-                        + '; "$1" & pid=$!; read -r line; kill $pid; wait $pid',
+                        + '; "$1" & pid=$!; read -r line; kill -TERM $pid; wait $pid',
                         "bash",
                         binary,
                     ],
@@ -184,7 +185,24 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
                 except grpc.FutureTimeoutError:
                     pass
     print("both ready", flush=True)
-    parity.compare(proto, td, 57004, 57005)
+    expected = parity.compare(proto, td, 57004, 57005)
+    expected.update(accounts_deleted=1, user_deleted_published=1, user_events_published=7,
+                    files_fetch_errors=6, files_fetch_success=2, users_reserved_username_blocked=1,
+                    users_username_conflicts=1, users_email_conflicts=2)
+    deadline = time.monotonic() + 12
+    while True:
+        totals = Counter()
+        for line in (Path(td) / "bc-users-rt.log").read_text(encoding="utf8").splitlines():
+            if "ServiceMetrics " in line and line.endswith("}"):
+                totals.update(json.loads(line.split("ServiceMetrics ", 1)[1])["Metrics"])
+        if totals["grpc_requests_total"] >= expected["grpc_requests_total"] or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for name, value in expected.items():
+        assert totals[name] == value, (name, totals[name], value)
+    for name in ("last_draft_created_unix", "last_user_confirmed_unix", "last_device_registered_unix"):
+        assert totals[name] > 0, name
+    print("request, event and profile metrics passed")
     for table in ["Users", "UserContacts", "UserPrivacies", "UserDevices", "__EFMigrationsHistory"]:
         stmt = f"""SELECT (to_jsonb(t)-'RegistrationDate'-'AuthorizedAt'-'ProductVersion')::text FROM "{table}" t ORDER BY 1"""
         a, b = [sql(db, stmt) for db in ["net", "rt"]]
@@ -230,8 +248,12 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
         assert sql(db, 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "About"
         sql(db, 'ALTER TABLE "OutboxMessage" DROP CONSTRAINT simulate_failure')
     print("rollback passed")
-    jobs[-1].stdin.close()
-    jobs[-1].wait(timeout=10)
+    psql = [pg / "psql.exe", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+            "-p", "55826", "-U", "users_test", "-d", "rt"]
+    drain.cancel_queued_write(57005, contracts, token, psql, sql)
+    drain.drain_response(57005, contracts, token, jobs[-1], Path(td) / "bc-users-rt.log")
+    assert sql("rt", 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "About", "cancelled write ran"
+    print("cancelled write skipped and SIGTERM drained flow-controlled response")
     settings["UsersDb"] = settings["UsersDb"].replace("Database=rt", "Database=net")
     # Start Rattle over the database migrated by .NET, keeping .NET stopped.
     jobs[1].terminate()
@@ -242,12 +264,56 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
     start("dep2", [sys.executable, "-B", base / "dependencies.py", proto, td, str(57112), cfg])
     with grpc.insecure_channel("127.0.0.1:57112") as c:
         grpc.channel_ready_future(c).result(timeout=15)
-    start("rt", jobs[-1].args, stdin=sp.PIPE)
+    restarted = start("rt", jobs[-1].args, stdin=sp.PIPE)
     with grpc.insecure_channel("127.0.0.1:57005") as c:
         grpc.channel_ready_future(c).result(timeout=30)
         path, request, response = contracts.method("barkcloud.users.UsersApi", "GetUser")
-        result = c.unary_unary(path, request.SerializeToString, response.FromString)(
-            request(), metadata=[("x-auth-token", token)], timeout=10
-        )
-        assert result.user.username == "alice123"
-    print("restart over .NET database passed")
+        get_user = c.unary_unary(path, request.SerializeToString, response.FromString)
+        metadata = [("x-auth-token", token)]
+
+        def check_workers():
+            calls = [get_user.future(request(), metadata=metadata, timeout=15) for _ in range(64)]
+            for call in calls:
+                assert call.result().user.username == "alice123"
+
+        check_workers()
+        run("pg_ctl", "-D", d, "-l", Path(td) / "log", "-w", "restart")
+        check_workers()
+        print("restart over .NET database and PostgreSQL restart passed")
+
+        # A sequence survives rollback, so a replay after a lost connection is observable.
+        sql("net", """
+            CREATE SEQUENCE update_attempts;
+            CREATE FUNCTION disconnect() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('update_attempts') = 1 THEN
+                    PERFORM pg_terminate_backend(pg_backend_pid());
+                END IF;
+                PERFORM pg_sleep(2);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER disconnect BEFORE UPDATE ON "Users" FOR EACH ROW EXECUTE FUNCTION disconnect();
+        """)
+        path, request, response = contracts.method("barkcloud.users.UsersApi", "ChangeBio")
+        change = c.unary_unary(path, request.SerializeToString, response.FromString)
+        try:
+            change(request(bio="must not replay"), metadata=metadata, timeout=10)
+        except grpc.RpcError as err:
+            assert err.code() == grpc.StatusCode.UNKNOWN, err
+        else:
+            raise AssertionError("unexpected mutation success")
+        assert sql("net", "SELECT last_value, is_called FROM update_attempts") == "1|t"
+        assert sql("net", 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "About"
+        print("lost mutation was not replayed")
+
+        # Deliver SIGTERM while the update is in the trigger, before it can commit.
+        pending = change.future(request(bio="drained"), metadata=metadata, timeout=10)
+        deadline = time.monotonic() + 5
+        while sql("net", "SELECT count(*) FROM pg_stat_activity WHERE datname='net' AND wait_event='PgSleep'") == "0":
+            if pending.done() or time.monotonic() >= deadline:
+                raise AssertionError("did not observe pending update")
+        restarted.stdin.close()
+        pending.result()
+        assert restarted.wait(timeout=10) == 0
+        assert sql("net", 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "drained"
+        print("SIGTERM drained pending update")

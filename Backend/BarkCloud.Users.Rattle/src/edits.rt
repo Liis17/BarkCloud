@@ -48,6 +48,7 @@ fn draft(service: &Service, pg: &mut Connection, replace: bool, args: &Arguments
     let name = args.text(3).trim();
     let email = args.text(4).trim();
     if !replace && service.reserved.contains(&text::to_lower(name)) {
+        service.metrics.increment("users_reserved_username_blocked");
         return failure::refuse(RESERVED);
     }
     let lookup = r#"SELECT u."Id", u."IsDraft" FROM "Users" u JOIN "UserContacts" c ON u."Id" = c."UserId"
@@ -55,6 +56,9 @@ fn draft(service: &Service, pg: &mut Connection, replace: bool, args: &Arguments
     let address = [Parameter::Text(email)];
     let found = pg.query(lookup, &address)?;
     let owner = if let Some(mut row) = found.first() {
+        if !replace {
+            service.metrics.increment("users_email_conflicts");
+        }
         let id = row.long();
         if !row.bool() {
             return failure::refuse(EMAIL);
@@ -68,6 +72,9 @@ fn draft(service: &Service, pg: &mut Connection, replace: bool, args: &Arguments
     } else { None };
     let taken = pg.query(r#"SELECT "Id" FROM "Users" WHERE lower("Username") = lower($1)"#, &[Parameter::Text(name)])?;
     if !taken.is_empty() && owner != Some(taken.scalar_long()) {
+        if !replace {
+            service.metrics.increment("users_username_conflicts");
+        }
         return failure::refuse(TAKEN);
     }
     let result = if let Some(id) = owner {
@@ -116,8 +123,15 @@ fn avatar(service: &Service, user: i64, file: &str) -> Result<(String, String), 
     let mut request = Message::new();
     request.text(1, &id::show(key));
     request.long(2, user);
-    let bytes = access.ask_files("GetFileData", request)?;
-    let Some(response) = Arguments::read(&bytes) else { return failure::status(13, "Invalid file response") };
+    let bytes = access.ask_files("GetFileData", request).map_err(|error| {
+        service.metrics.increment("files_fetch_errors");
+        error
+    })?;
+    let Some(response) = Arguments::read(&bytes) else {
+        service.metrics.increment("files_fetch_errors");
+        return failure::status(13, "Invalid file response");
+    };
+    service.metrics.increment("files_fetch_success");
     let Some(info) = response.nested(1) else { return failure::other("Object reference not set to an instance of an object.") };
     if info.int(6) != 1 {
         return failure::refuse(AVATAR);
@@ -195,6 +209,10 @@ pub fn run(service: &Service, pg: &mut Connection, method: Method, viewer: i64, 
         Method::ChangeUsername => "user_username_changed_published",
         Method::ChangeBio => "user_bio_changed_published",
         Method::SetProfilePicture | Method::SetProfilePictureServer => "user_avatar_changed_published",
+        Method::DeleteAccount => {
+            service.metrics.increment("accounts_deleted");
+            "user_deleted_published"
+        }
         _ => return Ok(Some(Message::new())),
     };
     service.metrics.increment("user_events_published");

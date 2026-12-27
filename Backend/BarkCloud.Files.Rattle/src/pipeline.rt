@@ -38,13 +38,39 @@ fn content_type_of(session: &Session) -> String {
     }
 }
 
+/// Return to the queue without persisting an attempt or scheduling cleanup.
+fn paused(failure: &Failure) -> bool {
+    failure.is(failure::STORAGE_MIGRATION_PAUSED) || crate::db::is_pool_exhausted(failure)
+}
+
+/// Only for the local media copy and its derivatives. S3, integrity and database checks remain mandatory.
+fn optional_media<T: Drop>(result: Result<T, Failure>, attempts: i32, file: id::Id) -> Result<Option<T>, Failure> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(failure) if paused(&failure) => Err(failure),
+        Err(Failure::Other(why)) if attempts >= MAX_ATTEMPTS => {
+            let key = id::show(file);
+            log::warning(SOURCE, &format!("Не удалось обработать медиа {key}. Сохраняем оригинал без превью. {why}"));
+            Ok(None)
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+#[unconfined]
+fn create_copy(app: &App) -> Result<(Temporary, std::fs::File), Failure> {
+    let copy = Temporary::new(app, "upload", "tmp")?;
+    let output = copy.create()?;
+    Ok((copy, output))
+}
+
 /// Reads the object of a session, checks it, and leaves a copy in a file if somebody has to look into it.
 #[unconfined]
 fn receive(app: &App, session: &Session, has_copy: bool) -> Result<Option<Temporary>, Failure> {
-    let copy = if has_copy { Some(Temporary::new(app, "upload", "tmp")?) } else { None };
-    let mut output = match &copy {
-        Some(copy) => Some(copy.create()?),
-        None => None,
+    let mut copy = if has_copy {
+        optional_media(create_copy(app), session.attempts, session.file)?
+    } else {
+        None
     };
     let mut hash = Sha256::new();
     let mut size = 0i64;
@@ -58,8 +84,9 @@ fn receive(app: &App, session: &Session, has_copy: bool) -> Result<Option<Tempor
         let bytes = space.get(..count).unwrap_or(&[]);
         hash.update(bytes);
         size = size.saturating_add(i64::try_from(count).unwrap_or(0));
-        if let Some(output) = &mut output && let Err(error) = output.write_all(bytes) {
-            return failure::other(&format!("Could not write a temporary file: {error}"));
+        if let Some((_, output)) = &mut copy && let Err(error) = output.write_all(bytes) {
+            let failed = failure::other(&format!("Could not write a temporary file: {error}"));
+            copy = optional_media(failed, session.attempts, session.file)?;
         }
     }
     app.storage.finish(reply);
@@ -69,7 +96,7 @@ fn receive(app: &App, session: &Session, has_copy: bool) -> Result<Option<Tempor
     if !text::is_blank(&session.sha256) && crypto::to_hex(&hash.finish()) != session.sha256 {
         return broken("SHA-256 загруженного объекта не совпадает с заявленным.");
     }
-    Ok(copy)
+    Ok(copy.map(|(copy, _)| copy))
 }
 
 const UPDATE: &str = r#"UPDATE "UploadedFiles" SET "Filename" = $2, "MediaKind" = $3, "StorageProfileId" = $4, "Etag" = $5,
@@ -139,7 +166,10 @@ fn enrich(app: &App, session: &Session) -> Result<(), Failure> {
     let interest = media::interest_of(&content_type, is_svg, is_cloud);
     let copy = receive(app, session, interest.is_some())?;
     let mut look = match (interest, &copy) {
-        (Some(interest), Some(copy)) => media::look(app, copy.path(), &session.name, &content_type, interest, is_cloud)?,
+        (Some(interest), Some(copy)) => {
+            let result = media::look(app, copy.path(), &session.name, &content_type, interest, is_cloud);
+            optional_media(result, session.attempts, session.file)?.unwrap_or(Look::none())
+        }
         _ => Look::none(),
     };
     drop(copy);
@@ -243,7 +273,7 @@ pub fn process_next(app: &Arc<App>, id: id::Id) -> Result<&'static str, Failure>
     };
     match result {
         Ok(()) => {}
-        Err(failure) if failure.is(failure::STORAGE_MIGRATION_PAUSED) => return Err(failure),
+        Err(failure) if paused(&failure) => return Err(failure),
         Err(Failure::Damaged(message)) => {
             fail(app, &mut session, "integrity_mismatch", &message)?;
             return Ok(FAILED);

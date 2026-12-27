@@ -671,9 +671,18 @@ fn is_of(envelope: &Json, kind: &str) -> bool {
     envelope.get("messageType").items().iter().any(|item| item.text() == name.as_str())
 }
 
-/// Sends a message to the scheduler, so that it comes again later.
+/// Pool pressure must not consume a redelivery, even at the end of the normal retry schedule.
 #[unconfined]
-fn retry_later(app: &App, link: &Link, envelope: &Json, count: i64, seconds: i64) -> Result<(), Failure> {
+fn redelivery(app: &App, envelope: &Json, failure: &Failure) -> Option<Outgoing> {
+    let count = match envelope.get("headers").get("MT-Redelivery-Count") {
+        Json::Text(text) => text::parse_digits(text).unwrap_or(0),
+        number => number.long().unwrap_or(0),
+    };
+    let (count, seconds) = if crate::db::is_pool_exhausted(failure) {
+        (count, 10i64)
+    } else {
+        (count.saturating_add(1), *RETRIES.get(usize::try_from(count).ok()?)?)
+    };
     let bus = &app.bus;
     let message = Json::Object(vec![
         field("correlationId", Json::Text(id::show(id::new()))),
@@ -707,13 +716,13 @@ fn retry_later(app: &App, link: &Link, envelope: &Json, count: i64, seconds: i64
         message,
         headers,
     );
-    link.publish(&[Outgoing {
+    Some(Outgoing {
         exchange: SCHEDULER.to_string(),
         content_type: CONTENT_TYPE.to_string(),
         message_id: id::show(key),
         headers: transport,
         body: wrapped.show(),
-    }])
+    })
 }
 
 #[unconfined]
@@ -731,14 +740,9 @@ fn handle_upload(app: &Arc<App>, link: &Link, envelope: &Json) -> Result<Outcome
         Err(failure) => failure,
     };
     app.metrics.increment("upload_processing_retry");
-    let count = match envelope.get("headers").get("MT-Redelivery-Count") {
-        Json::Text(text) => text::parse_digits(text).unwrap_or(0),
-        number => number.long().unwrap_or(0),
-    };
-    let delay = usize::try_from(count).ok().and_then(|count| RETRIES.get(count).copied());
-    match delay {
-        Some(seconds) => {
-            retry_later(app, link, envelope, count.saturating_add(1), seconds)?;
+    match redelivery(app, envelope, &failure) {
+        Some(message) => {
+            link.publish(&[message])?;
             Ok(Outcome::Done)
         }
         None => {

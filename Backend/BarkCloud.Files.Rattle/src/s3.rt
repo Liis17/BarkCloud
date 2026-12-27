@@ -9,6 +9,8 @@ use crate::{clock, crypto, text};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
+use std::thread;
+use std::time::Duration;
 
 pub const AVATARS_OLD: &str = "user-avatars-old-v1";
 pub const FILES_OLD: &str = "cloud-files-old-v1";
@@ -138,6 +140,24 @@ fn is_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// Only buffered requests and GETs whose response hasn't reached a reader can be replayed.
+#[unconfined]
+fn request<F: FnMut() -> Result<(Reply, Vec<u8>), Failure> + Drop>(
+    method: &str, mut send: F,
+) -> Result<(Reply, Vec<u8>), Failure> {
+    if matches!(method, "GET" | "HEAD" | "PUT" | "DELETE") {
+        for delay in [100u64, 200] {
+            match send() {
+                Err(Failure::Lost(_)) => {}
+                Ok((reply, _)) if matches!(reply.status, 408 | 429 | 500 | 502 | 503 | 504) => {}
+                result => return result,
+            }
+            thread::sleep(Duration::from_millis(delay));
+        }
+    }
+    send()
+}
+
 impl Profile {
     fn region_name(&self) -> &str {
         if self.is_r2 {
@@ -184,6 +204,9 @@ impl Profile {
         let day = time.get(..8).unwrap_or("").to_string();
         let mut headers = Vec::new();
         for (name, value) in call.headers {
+            if value.contains('\r') || value.contains('\n') {
+                return Err(Failure::Other(format!("Invalid S3 header: {name}")));
+            }
             headers.push((name.to_string(), value.trim().to_string()));
         }
         headers.push(("host".to_string(), host));
@@ -377,18 +400,24 @@ impl Storage {
         let has_body = matches!(call.method, "PUT" | "POST");
         let size = if has_body { i64::try_from(body.len()).ok() } else { None };
         let (address, head) = profile.sign(call, size, &crypto::to_hex(&crypto::sha256(body)))?;
-        self.pool.exchange(&address, &head, body, call.method == "HEAD")
+        request(call.method, || self.pool.exchange(&address, &head, body, call.method == "HEAD"))
     }
 
-    /// Makes such a request, and gives the text of the response if it succeeds.
+    /// Makes such a request, and gives the bytes of the response if it succeeds.
     #[unconfined]
-    fn run(&self, profile: &Profile, call: Call<'_>, body: &[u8]) -> Result<String, Failure> {
+    fn bytes(&self, profile: &Profile, call: Call<'_>, body: &[u8]) -> Result<Vec<u8>, Failure> {
         let (reply, content) = self.exchange(profile, call, body)?;
         let status = reply.status;
         self.pool.keep(reply);
         if !is_success(status) {
             return Err(refused(status, &content));
         }
+        Ok(content)
+    }
+
+    #[unconfined]
+    fn run(&self, profile: &Profile, call: Call<'_>, body: &[u8]) -> Result<String, Failure> {
+        let content = self.bytes(profile, call, body)?;
         Ok(String::from_utf8_lossy(&content).to_string())
     }
 
@@ -475,7 +504,10 @@ impl Storage {
         let headers = if range.is_some() { headers.as_slice() } else { &[] };
         let call = Call { method: "GET", key, query: &[], headers };
         let (address, head) = profile.sign(call, None, &crypto::to_hex(&crypto::sha256(&[])))?;
-        let mut reply = self.pool.send(&address, &head, 0, |_: &mut [u8]| 0)?;
+        let (mut reply, _) = request(call.method, || {
+            let reply = self.pool.send(&address, &head, 0, |_: &mut [u8]| 0)?;
+            Ok((reply, Vec::new()))
+        })?;
         if !is_success(reply.status) {
             let content = reply.read_all()?;
             let status = reply.status;
@@ -510,10 +542,7 @@ impl Storage {
 
     #[unconfined]
     pub fn get_all(&self, id: &str, key: &str) -> Result<Vec<u8>, Failure> {
-        let mut reply = self.get(id, key, None)?;
-        let content = reply.read_all()?;
-        self.pool.keep(reply);
-        Ok(content)
+        self.bytes(self.profile(id)?, Call { method: "GET", key, query: &[], headers: &[] }, &[])
     }
 
     #[unconfined]

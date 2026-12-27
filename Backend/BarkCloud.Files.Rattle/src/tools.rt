@@ -1,4 +1,4 @@
-//! Programs that we need: ffmpeg, ffprobe and rsvg-convert.
+//! Programs that we need: ffmpeg, ffprobe, Pillow and rsvg-convert.
 //!
 //! We can't start them, so `tools.sh` does it for us. We tell it what to run through a named pipe, and it tells us
 //! how it went through another one.
@@ -6,6 +6,7 @@
 use crate::app::App;
 use crate::failure::{self, Failure};
 use crate::id;
+use crate::json::Json;
 use crate::text;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -20,6 +21,8 @@ pub enum Tool<'a> {
     Probe,
     /// Turns a picture into a PNG.
     Picture,
+    /// Decodes the first frame of a WebP (including animations) or a TGA.
+    WebpOrTga,
     /// Turns a HEIC picture into a JPEG.
     Heic,
     /// Takes a picture out of a video, at this second.
@@ -45,9 +48,17 @@ impl Drop for Reply {
     }
 }
 
-/// Runs a program, and gives whether it went well.
+/// Pass a failed probe to the missing-stream checks only for AVERROR_INVALIDDATA.
 #[unconfined]
-pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<bool, Failure> {
+fn invalid_input(output: &str) -> bool {
+    let Ok(json) = fs::read_to_string(output) else { return false };
+    let Some(answer) = Json::parse(&json) else { return false };
+    answer.get("error").get("code").int() == Some(-1094995529)
+}
+
+/// Preserve exit codes, including timeout (124) and SIGKILL (137).
+#[unconfined]
+pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<(), Failure> {
     let configured = app.config.text("Tools:Folder");
     let folder = if text::is_blank(&configured) { "/tmp/barkcloud-tools" } else { configured.as_str() };
     let requests = format!("{folder}/requests");
@@ -67,6 +78,7 @@ pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<bool,
     let (name, position) = match tool {
         Tool::Probe => ("probe", ""),
         Tool::Picture => ("picture", ""),
+        Tool::WebpOrTga => ("webp-or-tga", ""),
         Tool::Heic => ("heic", ""),
         Tool::Frame(position) => ("frame", position),
         Tool::Cover => ("cover", ""),
@@ -81,5 +93,15 @@ pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<bool,
     if let Err(error) = exchange() {
         return failure::other(&format!("Could not run {name}: {error}"));
     }
-    Ok(answer.trim() == "0")
+    match answer.trim() {
+        "0" => Ok(()),
+        "1" if matches!(tool, Tool::Probe) && invalid_input(output) => Ok(()),
+        "65" if matches!(tool, Tool::WebpOrTga) => {
+            Err(Failure::Damaged("Изображение превышает лимит декодирования 200 MP.".to_string()))
+        }
+        "66" if matches!(tool, Tool::WebpOrTga) => {
+            Err(Failure::Damaged("Заявленный формат изображения не удалось декодировать.".to_string()))
+        }
+        code => failure::other(&format!("Tool {name} failed with exit code {code}.")),
+    }
 }

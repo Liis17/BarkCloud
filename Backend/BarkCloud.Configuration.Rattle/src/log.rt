@@ -1,16 +1,28 @@
 //! Lines on standard output, in the format of the other services' console sink.
 
-use crate::clock;
+use crate::{clock, defaults};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static IS_OFF: AtomicBool = AtomicBool::new(false);
 
-/// The variable `ConsoleOutput` turns the console off, as in the original.
-pub fn configure(console: Option<&str>) {
-    if let Some(value) = console && value.trim().eq_ignore_ascii_case("false") {
-        IS_OFF.store(true, Ordering::Release);
+/// Validate all startup switches before disabling console diagnostics.
+#[unconfined]
+pub fn configure() -> Result<(), String> {
+    let mut is_off = false;
+    for name in ["ConsoleOutput", "SeqEnable", "LognaraEnable"] {
+        let Some(value) = defaults::variable(name) else { continue };
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("false") {
+            if name == "ConsoleOutput" {
+                is_off = true;
+            }
+        } else if !value.eq_ignore_ascii_case("true") {
+            return Err(format!("Invalid startup logging option '{name}'. Expected 'true' or 'false'."));
+        }
     }
+    IS_OFF.store(is_off, Ordering::Release);
+    Ok(())
 }
 
 fn line(level: &str, source: &str, message: &str) {
