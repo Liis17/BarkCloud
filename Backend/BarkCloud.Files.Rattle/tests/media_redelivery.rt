@@ -1,0 +1,44 @@
+
+/// Appended to bus.rt by media_pictures.sh. Exercise the envelopes actually sent to Quartz.
+#[unconfined]
+pub fn test_redelivery(app: &App) -> Option<()> {
+    let pool = Failure::Lost(crate::db::EXHAUSTED.to_string());
+    let migration = Failure::Refused(crate::failure::STORAGE_MIGRATION_PAUSED);
+    let other = Failure::Other("temporary".to_string());
+    if !pipeline::paused(&pool) || !pipeline::paused(&migration) || pipeline::paused(&other) {
+        return None;
+    }
+    let last = Json::parse(r#"{"messageId":"original","headers":{"MT-Redelivery-Count":"4"},"message":{"sessionId":"s"}}"#)?;
+    if redelivery(app, &last, &migration).is_some() || redelivery(app, &last, &other).is_some() {
+        return None;
+    }
+    let before = clock::now();
+    let first = redelivery(app, &last, &pool)?;
+    let second = redelivery(app, &last, &pool)?;
+    let one = Json::parse(&first.body)?;
+    let two = Json::parse(&second.body)?;
+    let token = |body: &Json| id::parse(body.get("message").get("correlationId").text());
+    if token(&one)? == token(&two)? || first.message_id == second.message_id {
+        return None;
+    }
+    for (out, body) in [(&first, &one), (&second, &two)] {
+        let headers = body.get("headers");
+        let request = body.get("message");
+        if out.exchange != SCHEDULER || out.message_id.as_str() != body.get("messageId").text()
+            || headers.get("MT-OriginalMessageId").text() != "original"
+            || headers.get("MT-Redelivery-Count").long() != Some(4)
+            || request.get("payload").get("sessionId").text() != "s"
+            || read_time(request.get("scheduledTime").text())? <= before {
+            return None;
+        }
+    }
+    let early = Json::parse(r#"{"headers":{"MT-Redelivery-Count":1}}"#)?;
+    for (why, expected) in [(&pool, 1i64), (&migration, 2), (&other, 2)] {
+        let body = Json::parse(&redelivery(app, &early, why)?.body)?;
+        if body.get("headers").get("MT-Redelivery-Count").long() != Some(expected) {
+            return None;
+        }
+    }
+    if pipeline::optional_media::<()>(Err(pool), 5, id::EMPTY).is_ok() { return None; }
+    Some(())
+}

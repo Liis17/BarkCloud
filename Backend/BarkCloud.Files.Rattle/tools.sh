@@ -14,11 +14,27 @@ mkfifo -m 600 "$folder/requests"
 run() {
     case $1 in
     probe)
-        timeout -k 5 120 "${bin}ffprobe" -loglevel error -print_format json -show_format -show_streams "$2" > "$3"
+        timeout -k 5 120 "${bin}ffprobe" -loglevel error -print_format json -show_error -show_format -show_streams "$2" > "$3"
         ;;
     # A picture that only ffmpeg can read.
     picture)
         timeout -k 5 120 "${bin}ffmpeg" -loglevel error -y -i "$2" -frames:v 1 -f image2 -c:v png -pix_fmt rgba "$3"
+        ;;
+    webp-or-tga)
+        # TGA has no reliable signature for ffmpeg. libwebp also composites the first frame on the full canvas.
+        timeout -k 5 120 prlimit --as=3221225472 --fsize=1073741824 -- python3 -P - "$2" "$3" <<'PY'
+import sys
+import warnings
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = 200_000_000
+warnings.simplefilter("error", Image.DecompressionBombWarning)
+try:
+    with Image.open(sys.argv[1], formats=("WEBP", "TGA")) as image:
+        image.convert("RGBA").save(sys.argv[2], format="PNG")
+except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+    sys.exit(65)
+PY
         ;;
     heic)
         timeout -k 5 900 "${bin}ffmpeg" -loglevel error -y -i "$2" -frames:v 1 -q:v 2 -f image2 "$3"

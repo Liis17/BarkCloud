@@ -3,42 +3,73 @@
 use crate::failure::Failure;
 use crate::log;
 use crate::pg::{self, Connection};
-use std::sync::{Arc, Mutex};
+use std::lang::rust::sync::{Condvar, Mutex};
+use std::sync::Arc;
+use std::thread::{self, ThreadId};
+use std::time::Duration;
 
 /// How many connections stay open when nobody uses them.
 const MAX_IDLE: usize = 48;
+const WAIT: Duration = Duration::from_secs(15);
+const EXHAUSTED: &str = "PostgreSQL connection pool exhausted.";
+
+pub fn is_pool_exhausted(failure: &Failure) -> bool {
+    matches!(failure, Failure::Lost(message) if message.as_str() == EXHAUSTED)
+}
+
+#[derive(Drop)]
+struct Pool {
+    idle: Vec<Connection>,
+    /// One entry per lease, including connections still logging in.
+    owners: Vec<ThreadId>,
+}
 
 #[derive(Drop)]
 pub struct Database {
     settings: pg::Settings,
-    idle: Mutex<Vec<Connection>>,
+    maximum: usize,
+    pool: Mutex<Pool>,
+    available: Condvar,
 }
 
 /// A connection that goes back to the others when it is dropped. An open transaction rolls back.
 pub struct Lease {
     database: Arc<Database>,
+    owner: ThreadId,
     connection: Option<Connection>,
 }
 
 impl Database {
-    pub fn new(settings: pg::Settings) -> Arc<Database> {
-        Arc::new(Database { settings, idle: Mutex::new(Vec::new()) })
+    pub fn new(settings: pg::Settings, maximum: usize) -> Arc<Database> {
+        let pool = Mutex::new(Pool { idle: Vec::new(), owners: Vec::new() });
+        Arc::new(Database { settings, maximum, pool, available: Condvar::new() })
     }
 
     #[unconfined]
     pub fn open(database: &Arc<Database>) -> Result<Lease, Failure> {
-        let idle = database.idle.lock().pop();
-        let connection = match idle {
-            Some(connection) => connection,
-            None => Connection::open(&database.settings)?,
-        };
-        Ok(Lease { database: database.clone(), connection: Some(connection) })
-    }
-
-    /// Forgets the idle connections, which are most likely broken too once one of them is.
-    #[unconfined]
-    fn forget(&self) {
-        self.idle.lock().clear();
+        let owner = thread::current().id();
+        let mut pool = database.pool.lock().unwrap();
+        if pool.owners.len() >= database.maximum {
+            // A nested caller must never wait for a slot it or another nested caller holds.
+            if pool.owners.contains(&owner) {
+                return Err(Failure::Lost(EXHAUSTED.to_string()));
+            }
+            let (ready, timeout) = database.available.wait_timeout_while(
+                pool, WAIT, |pool: &mut Pool| pool.owners.len() >= database.maximum,
+            ).unwrap();
+            if timeout.timed_out() {
+                return Err(Failure::Lost(EXHAUSTED.to_string()));
+            }
+            pool = ready;
+        }
+        pool.owners.push(owner);
+        let mut lease = Lease { database: database.clone(), owner, connection: pool.idle.pop() };
+        drop(pool);
+        // The lease releases its reservation even if opening fails.
+        if lease.connection.is_none() {
+            lease.connection = Some(Connection::open(&database.settings)?);
+        }
+        Ok(lease)
     }
 }
 
@@ -54,16 +85,21 @@ impl Lease {
 impl Drop for Lease {
     #[unconfined]
     fn drop(&mut self) {
-        let Some(mut connection) = self.connection.take() else { return };
-        connection.reset();
-        if connection.is_broken() {
-            self.database.forget();
-            return;
+        if let Some(connection) = &mut self.connection {
+            connection.reset();
         }
-        let mut idle = self.database.idle.lock();
-        if idle.len() < MAX_IDLE {
-            idle.push(connection);
+        let mut pool = self.database.pool.lock().unwrap();
+        if let Some(connection) = self.connection.take() {
+            if connection.is_broken() {
+                pool.idle.clear();
+            } else if pool.idle.len() < MAX_IDLE {
+                pool.idle.push(connection);
+            }
         }
+        let index = pool.owners.iter().position(|owner| *owner == self.owner).unwrap();
+        pool.owners.swap_remove(index);
+        drop(pool);
+        self.database.available.notify_one();
     }
 }
 

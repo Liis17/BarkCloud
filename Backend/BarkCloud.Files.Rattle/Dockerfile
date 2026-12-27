@@ -1,6 +1,7 @@
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 ca-certificates librsvg2-bin fonts-dejavu-core util-linux tini \
+    python3 python3-pil ca-certificates librsvg2-bin fonts-dejavu-core util-linux tini \
+    && python3 -c 'from PIL import features; assert features.check("webp_anim")' \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=mwader/static-ffmpeg:latest /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=mwader/static-ffmpeg:latest /ffprobe /usr/local/bin/ffprobe

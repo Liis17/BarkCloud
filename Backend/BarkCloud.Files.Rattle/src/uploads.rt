@@ -211,6 +211,9 @@ struct Wish {
 impl Wish {
     fn read(request: &Arguments<'_>) -> Option<Wish> {
         let content_type = request.text(4);
+        if content_type.contains('\r') || content_type.contains('\n') {
+            return None;
+        }
         let wish = Wish {
             key: request.text(1).trim().to_string(),
             name: s3::file_name(request.text(2).trim()).to_string(),
@@ -370,7 +373,7 @@ fn start(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
         version: id::new(),
     };
     let buckets = gate::upload_profiles(app, session.kind, &session.profile, &session.name, &session.content_type)?;
-    let _admission = gate::enter_all(app, &buckets, true)?;
+    gate::enter_all(app, pg, &buckets, true)?;
     let content_type = if session.content_type.as_str() == kinds::OCTET_STREAM {
         kinds::content_type(&session.name)
     } else {
@@ -602,8 +605,9 @@ fn assemble(app: &App, pg: &mut Connection, session: &Session) -> Result<String,
         );
         return failure::refuse(failure::UPLOAD_PARTS_INCOMPLETE);
     }
-    let _lease = gate::enter(app, &session.profile, false)?;
-    app.storage.complete_upload(&session.profile, &key, &session.upload, &parts)
+    gate::write(app, pg, &session.profile, || {
+        app.storage.complete_upload(&session.profile, &key, &session.upload, &parts)
+    })
 }
 
 #[unconfined]
@@ -655,9 +659,10 @@ fn process(app: &App, pg: &mut Connection, mut session: Session, etag: String) -
 }
 
 #[unconfined]
-fn abort(app: &App, session: &Session) -> Result<(), Failure> {
-    let _lease = gate::enter(app, &session.profile, false)?;
-    app.storage.abort_upload(&session.profile, &session.key(), &session.upload)
+fn abort(app: &App, pg: &mut Connection, session: &Session) -> Result<(), Failure> {
+    gate::write(app, pg, &session.profile, || {
+        app.storage.abort_upload(&session.profile, &session.key(), &session.upload)
+    })
 }
 
 /// Removes the row of a file that never came.
@@ -676,7 +681,7 @@ pub fn cancel(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
         if session.status != kinds::UPLOADING {
             return failure::refuse(failure::UPLOAD_SESSION_STATE);
         }
-        if let Err(failure) = abort(app, &session) {
+        if let Err(failure) = abort(app, call.pg, &session) {
             session.needs_cleanup = true;
             let (id, why) = (id::show(session.id), failure.message());
             log::warning(SOURCE, &format!("Отмена multipart upload-сессии {id} будет повторена. {why}"));
@@ -708,7 +713,9 @@ pub struct Coming {
 /// Takes a part, whose bytes come from `source`, and gives its size.
 #[unconfined]
 pub fn take_part<F: FnMut(&mut [u8]) -> usize + Drop>(app: &App, coming: &Coming, source: F) -> Result<i64, Failure> {
-    let session = find(app.open()?.pg(), coming.session)?;
+    let mut lease = app.open()?;
+    let pg = lease.pg();
+    let session = find(pg, coming.session)?;
     let Some(session) = session else { return failure::refuse(failure::UPLOAD_SESSION_NOT_FOUND) };
     if session.status != kinds::UPLOADING {
         return failure::refuse(failure::UPLOAD_SESSION_STATE);
@@ -731,15 +738,11 @@ pub fn take_part<F: FnMut(&mut [u8]) -> usize + Drop>(app: &App, coming: &Coming
     if !is_valid {
         return failure::refuse(failure::UPLOAD_PART_INVALID);
     }
-    let etag = {
-        let _lease = gate::enter(app, &session.profile, false)?;
-        app.storage.put_part(&session.profile, &session.key(), &session.upload, coming.number, size, source)?
-    };
-
-    let now = clock::now();
-    let mut lease = app.open()?;
-    let pg = lease.pg();
+    let profile = app.storage.profile(&session.profile)?;
     pg.begin();
+    gate::lock_bucket(pg, profile, false)?;
+    let etag = app.storage.put_part(&session.profile, &session.key(), &session.upload, coming.number, size, source)?;
+    let now = clock::now();
     pg.push(
         r#"INSERT INTO "UploadSessionParts" ("SessionId", "PartNumber", "Size", "Etag", "UpdatedAt") VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT ("SessionId", "PartNumber") DO UPDATE SET "Size" = $3, "Etag" = $4, "UpdatedAt" = $5"#,
@@ -826,7 +829,7 @@ fn maintain_once(app: &App) -> Result<(), Failure> {
     let pg = lease.pg();
 
     for mut session in list(pg, r#""Status" = 1 AND "ExpiresAt" <= $1"#, "ExpiresAt")? {
-        session.needs_cleanup = match abort(app, &session) {
+        session.needs_cleanup = match abort(app, pg, &session) {
             Ok(()) => false,
             Err(failure) => {
                 let (id, why) = (id::show(session.id), failure.message());
@@ -876,7 +879,7 @@ fn maintain_once(app: &App) -> Result<(), Failure> {
             clean_artifacts(app, pg, &mut session)?;
             continue;
         }
-        let result = if session.upload.is_empty() { Ok(()) } else { abort(app, &session) };
+        let result = if session.upload.is_empty() { Ok(()) } else { abort(app, pg, &session) };
         match result {
             Ok(()) => {
                 session.needs_cleanup = false;

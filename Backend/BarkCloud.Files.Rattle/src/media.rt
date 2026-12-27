@@ -92,36 +92,44 @@ pub fn interest_of(content_type: &str, is_svg: bool, is_cloud: bool) -> Option<I
     }
 }
 
-/// Reads a picture of any format that ImageSharp knows. Those that are rare are first turned into a PNG by ffmpeg.
+/// Pick a decoder by content, including for avatars and thumbnails without a file name.
+fn picture_tool(file: &[u8]) -> Option<Tool<'static>> {
+    match file.get(..4)? {
+        b"GIF8" | [b'B', b'M', ..] | [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | b"qoif" => Some(Tool::Picture),
+        [b'P', b'1'..=b'6', byte, _] if byte.is_ascii_whitespace() => Some(Tool::Picture),
+        b"RIFF" if file.get(8..12)? == b"WEBP" => Some(Tool::WebpOrTga),
+        // TGA has no signature. Check the palette flag, image type and depth before asking the decoder.
+        [_, 0 | 1, 1 | 2 | 3 | 9 | 10 | 11, _] if file.len() >= 18
+            && matches!(file.get(16), Some(8 | 16 | 24 | 32)) => Some(Tool::WebpOrTga),
+        _ => None,
+    }
+}
+
+/// Only a rejection of the original itself is evidence of damage. A bad intermediate PNG isn't.
 #[unconfined]
-pub fn read_picture(app: &App, file: &[u8]) -> Option<Picture> {
+pub fn read_picture(app: &App, file: &[u8]) -> Result<Option<Picture>, Failure> {
     if file.starts_with(&[0xff, 0xd8]) {
-        return jpeg::read(file);
+        return Ok(jpeg::read(file));
     }
     if file.starts_with(b"\x89PNG") {
-        return png::read(file);
+        return Ok(png::read(file));
     }
-    let is_known = match file.get(..4)? {
-        b"GIF8" | [b'B', b'M', ..] | [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | b"qoif" => true,
-        [b'P', b'1'..=b'6', byte, _] => byte.is_ascii_whitespace(),
-        b"RIFF" => file.get(8..12)? == b"WEBP",
-        _ => false,
-    };
-    if !is_known {
-        return None;
+    let Some(tool) = picture_tool(file) else { return Ok(None) };
+    let input = Temporary::new(app, "picture", "tmp")?;
+    if let Err(error) = input.create()?.write_all(file) {
+        return failure::other(&format!("Could not write temporary picture: {error}"));
     }
-    let input = Temporary::new(app, "picture", "tmp").ok()?;
-    input.create().ok()?.write_all(file).ok()?;
-    png::read(&convert(app, Tool::Picture, input.path(), "png").ok()?)
+    match png::read(&convert(app, tool, input.path(), "png")?) {
+        Some(picture) => Ok(Some(picture)),
+        None => failure::other("The picture decoder produced an invalid PNG."),
+    }
 }
 
 /// Runs a tool on a file, and gives what it has written.
 #[unconfined]
 fn convert(app: &App, tool: Tool<'_>, path: &str, extension: &str) -> Result<Vec<u8>, Failure> {
     let output = Temporary::new(app, "tool", extension)?;
-    if !tools::run(app, tool, path, output.path())? {
-        return failure::other("The tool failed.");
-    }
+    tools::run(app, tool, path, output.path())?;
     read_file(output.path())
 }
 
@@ -267,6 +275,10 @@ fn probe(app: &App, path: &str) -> Result<Probe, Failure> {
     let Some(answer) = std::str::from_utf8(&output).ok().and_then(|text| Json::parse(text)) else {
         return failure::other("ffprobe gave no JSON.");
     };
+    // tools::run only accepts probe errors for AVERROR_INVALIDDATA (no streams).
+    if !matches!(answer.get("streams"), Json::List(_)) && matches!(answer.get("error"), Json::Null) {
+        return failure::other("ffprobe did not report any streams or an invalid input.");
+    }
     let seconds = |of: Option<&Json>| {
         let seconds = of.and_then(|of| of.get("duration").text().parse::<f64>().ok()).unwrap_or(0.0);
         // Match the whole milliseconds reported by FFMpegCore.
@@ -363,7 +375,7 @@ fn describe_sound(probe: &Probe) -> Metadata {
 #[unconfined]
 fn look_at_video(app: &App, path: &str) -> Result<Look, Failure> {
     let broken = || Err(Failure::Damaged("Заявленный видеоформат не удалось разобрать.".to_string()));
-    let Ok(probe) = probe(app, path) else { return broken() };
+    let probe = probe(app, path)?;
     let Some(video) = &probe.video else { return broken() };
     let size = |name: &str| video.get(name).int().filter(|size| *size > 0);
     let (Some(width), Some(height)) = (size("width"), size("height")) else { return broken() };
@@ -385,10 +397,10 @@ fn look_at_video(app: &App, path: &str) -> Result<Look, Failure> {
 
 #[unconfined]
 fn look_at_sound(app: &App, path: &str) -> Result<Look, Failure> {
-    let probe = match probe(app, path) {
-        Ok(probe) if Probe::codec(&probe.audio).is_some() => probe,
-        _ => return Err(Failure::Damaged("Заявленный аудиоформат не удалось разобрать.".to_string())),
-    };
+    let probe = probe(app, path)?;
+    if Probe::codec(&probe.audio).is_none() {
+        return Err(Failure::Damaged("Заявленный аудиоформат не удалось разобрать.".to_string()));
+    }
     let mut look = Look::none();
     look.metadata = Some(describe_sound(&probe));
     // Without a cover, there is nothing to take.
@@ -437,16 +449,16 @@ fn look_at_picture(app: &App, path: &str, name: &str, interest: Interest, is_clo
         }
         Interest::Heic => {
             look.metadata = exif::find_in(&read_file(path)?).and_then(|exif| exif::read(exif));
-            let jpeg = convert(app, Tool::Heic, path, "jpg").ok();
-            let Some((jpeg, picture)) = jpeg.and_then(|jpeg| jpeg::read(&jpeg).map(|picture| (jpeg, picture))) else {
-                return Err(Failure::Damaged("Заявленный HEIC/HEIF-файл не удалось декодировать.".to_string()));
+            let jpeg = convert(app, Tool::Heic, path, "jpg")?;
+            let Some(picture) = jpeg::read(&jpeg) else {
+                return failure::other("The HEIC/HEIF decoder produced an invalid JPEG.");
             };
             converted = Some(jpeg);
             picture
         }
         _ => {
             let file = read_file(path)?;
-            let Some(mut picture) = read_picture(app, &file) else {
+            let Some(mut picture) = read_picture(app, &file)? else {
                 return Err(Failure::Damaged("Заявленный формат изображения не удалось декодировать.".to_string()));
             };
             look.metadata = if picture.extras.exif.is_empty() {

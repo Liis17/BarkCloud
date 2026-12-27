@@ -25,7 +25,7 @@ const PREVIEW_QUALITY: i32 = 75;
 
 #[unconfined]
 fn read(app: &App, bytes: &[u8]) -> Result<Picture, Failure> {
-    let Some(mut picture) = media::read_picture(app, bytes) else {
+    let Some(mut picture) = media::read_picture(app, bytes)? else {
         return failure::other("Image cannot be loaded.");
     };
     picture.extras.exif = exif::without_thumbnail(std::mem::take(&mut picture.extras.exif));

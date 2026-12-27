@@ -147,7 +147,7 @@ fn delete_orphan(app: &App, pg: &mut Connection, orphan: &File) -> Result<bool, 
         return Ok(false);
     }
     let profile = app.storage.read_profile(Some(&orphan.profile), orphan.kind, orphan.media)?;
-    if let Err(failure) = delete_object(app, &profile, orphan.id) {
+    if let Err(failure) = delete_object(app, pg, &profile, orphan.id) {
         let (file, message) = (id::show(orphan.id), failure.message());
         log::warning(
             SOURCE,
@@ -168,8 +168,8 @@ fn delete_orphan(app: &App, pg: &mut Connection, orphan: &File) -> Result<bool, 
 
 /// Deletes an object while its bucket is open.
 #[unconfined]
-pub fn delete_object(app: &App, profile: &str, id: Id) -> Result<(), Failure> {
-    let _lease = gate::enter(app, profile, false)?;
+fn delete_object(app: &App, pg: &mut Connection, profile: &str, id: Id) -> Result<(), Failure> {
+    gate::lock_bucket(pg, app.storage.profile(profile)?, false)?;
     app.storage.delete(profile, &id::show(id))
 }
 

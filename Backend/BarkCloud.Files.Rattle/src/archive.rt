@@ -3,7 +3,6 @@
 //! An archive is a file of its user that starts in the trash, so that it goes away by itself.
 
 use crate::api::Reply;
-use crate::app::App;
 use crate::clock;
 use crate::failure::{self, Failure, ARCHIVE_CREATION};
 use crate::files::{self, File};
@@ -166,22 +165,19 @@ impl Output {
         Ok(())
     }
 
-    /// Adds a file that is in S3. One that can't be read any more is left out.
+    /// A ZIP entry must contain the whole object, even when S3 omits Content-Length.
     #[unconfined]
-    fn add(&mut self, app: &App, file: &File, path: &str, space: &mut [u8]) -> Result<(), Failure> {
-        let source = app.storage.read_profile(Some(&file.profile), file.kind, file.media);
-        let source = source.and_then(|profile| app.storage.get(&profile, &id::show(file.id), None));
-        let mut reply = match source {
-            Ok(reply) => reply,
-            Err(failure) => {
-                let (id, why) = (id::show(file.id), failure.message());
-                log::warning("CreateArchive", &format!("Архив: не удалось скачать блоб {id} из S3, пропускаем. {why}"));
-                return Ok(());
-            }
-        };
+    fn add(&mut self, storage: &s3::Storage, file: &File, path: &str, space: &mut [u8]) -> Result<(), Failure> {
+        let profile = storage.read_profile(Some(&file.profile), file.kind, file.media)?;
+        let mut reply = storage.get(&profile, &id::show(file.id), None)?;
+        let mut left = file.size;
         self.archive.start(path, u64::try_from(file.size).unwrap_or(0));
         loop {
             let count = reply.read(space)?;
+            left = left.saturating_sub(i64::try_from(count).unwrap_or(0));
+            if left < 0 || (count == 0 && left != 0) {
+                return Err(Failure::Damaged("Размер объекта S3 не совпадает с размером файла.".to_string()));
+            }
             if count == 0 {
                 break;
             }
@@ -189,7 +185,7 @@ impl Output {
             self.flush(FLUSH_FROM)?;
         }
         self.archive.end();
-        app.storage.finish(reply);
+        storage.finish(reply);
         Ok(())
     }
 }
@@ -215,8 +211,13 @@ pub fn create_archive(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
     let mut output = Output { file: temporary.create()?, archive: Archive::new(now), size: 0 };
     let mut space = vec![0u8; COPY_SIZE];
     for (file, path) in &items.items {
-        if let Some(file) = sources.get(file) && file.kind == kinds::CLOUD_FILE {
-            output.add(app, file, path, &mut space)?;
+        let Some(file) = sources.get(file).filter(|file| file.kind == kinds::CLOUD_FILE) else {
+            return failure::refuse(ARCHIVE_CREATION);
+        };
+        if let Err(failure) = output.add(&app.storage, file, path, &mut space) {
+            let (id, why) = (id::show(file.id), failure.message());
+            log::warning("CreateArchive", &format!("Архив: не удалось добавить файл {id}. {why}"));
+            return failure::refuse(ARCHIVE_CREATION);
         }
     }
     output.archive.finish();
@@ -225,10 +226,9 @@ pub fn create_archive(call: &mut Call<'_>, request: &Arguments<'_>) -> Reply {
     drop(output);
 
     let archive = id::new();
-    let etag = {
-        let _lease = gate::enter(app, &profile, false)?;
-        app.storage.put_file(&profile, &id::show(archive), temporary.path(), size, "application/zip")?
-    };
+    let etag = gate::write(app, call.pg, &profile, || {
+        app.storage.put_file(&profile, &id::show(archive), temporary.path(), size, "application/zip")
+    })?;
     drop(temporary);
     let file = File {
         id: archive,
