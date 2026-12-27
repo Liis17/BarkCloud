@@ -14,12 +14,14 @@ use crate::pg::Parameter;
 use crate::workers;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 const SOURCE: &str = "VideoVariantWorker";
 const HEIGHTS: [i32; 5] = [360, 720, 1080, 1440, 2160];
+const MARKER: &str = ".barkcloud-variants";
 
 #[derive(Drop)]
 struct Worker {
@@ -58,11 +60,110 @@ pub fn start(app: &Arc<App>) -> Result<(), String> {
 
 #[unconfined]
 fn directory(path: &str) -> Result<(), Failure> {
-    fs::create_dir_all(path).map_err(|err| Failure::Other(format!("{path}: {err}")))?;
-    if !fs::symlink_metadata(path).is_ok_and(|item| item.is_dir()) {
-        return failure::other("Рабочая папка видео не должна быть ссылкой.");
+    let mut current = String::new();
+    for part in path.split('/') {
+        if part.is_empty() { continue; }
+        current.push('/');
+        current.push_str(part);
+        if let Err(err) = fs::create_dir(current.as_str())
+            && !fs::symlink_metadata(current.as_str()).is_ok_and(|item| item.is_dir()) {
+            return failure::other(&format!("{current}: {err}"));
+        }
     }
     Ok(())
+}
+
+// A lease can expire while Files is still downloading or publishing. Keep a separate
+// lock until local I/O and any outstanding Transcoder job have both finished.
+#[unconfined]
+fn prepare(parent: &str, folder: &str) -> Result<fs::File, Failure> {
+    // Only one file is processed at a time. Never adopt an existing generation directory.
+    let Some((root, _)) = parent.rsplit_once('/') else { return failure::other("Invalid work directory") };
+    directory(root)?;
+    fs::create_dir(parent).map_err(|err| Failure::Other(format!("{parent}: {err}")))?;
+    fs::create_dir(folder).map_err(|err| {
+        let _ = fs::remove_dir(parent);
+        Failure::Other(format!("{folder}: {err}"))
+    })?;
+    let path = format!("{folder}/{MARKER}");
+    let marker = fs::File::create_new(path.as_str()).map_err(|err| {
+        let _ = fs::remove_dir(folder);
+        let _ = fs::remove_dir(parent);
+        Failure::Other(format!("{path}: {err}"))
+    })?;
+    if marker.try_lock().is_err() {
+        let _ = fs::remove_file(path.as_str());
+        let _ = fs::remove_dir(folder);
+        let _ = fs::remove_dir(parent);
+        return failure::other(&format!("Не удалось заблокировать {path}"));
+    }
+    Ok(marker)
+}
+
+#[unconfined]
+fn clean(parent: &str, folder: &str, marker: &fs::File) {
+    if !fs::symlink_metadata(parent).is_ok_and(|item| item.is_dir())
+        || !fs::symlink_metadata(folder).is_ok_and(|item| item.is_dir()) { return; }
+    let path = format!("{folder}/{MARKER}");
+    let Ok(locked) = marker.metadata() else { return };
+    let Ok(current) = fs::symlink_metadata(path.as_str()) else { return };
+    if current.dev() != locked.dev() || current.ino() != locked.ino() || current.nlink() != 1 { return; }
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { return };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) { return; }
+        if name == MARKER { continue; }
+        if name != "source" && !HEIGHTS.iter().any(|h| name == format!("{h}p.webm")) {
+            return;
+        }
+        files.push(format!("{folder}/{name}"));
+    }
+    for file in files {
+        if fs::remove_file(file.as_str()).is_err() { return; }
+    }
+    let _ = fs::remove_file(path.as_str());
+    let _ = fs::remove_dir(folder);
+    let _ = fs::remove_dir(parent);
+}
+
+// Called only after Transcoder has confirmed that no previous job is running.
+#[unconfined]
+fn reclaim(root: &str, generation: i64) -> bool {
+    if !fs::symlink_metadata(root).is_ok_and(|item| item.is_dir()) { return false; }
+    let Ok(entries) = fs::read_dir(root) else { return false };
+    let mut busy = false;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(old) = name.parse::<i64>() else { continue };
+        if old < 1 || old >= generation || name != old.to_string()
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        let parent = format!("{root}/{name}");
+        let Ok(jobs) = fs::read_dir(parent.as_str()) else { continue };
+        for job in jobs {
+            let Ok(job) = job else { continue };
+            let key = job.file_name();
+            let Some(key) = key.to_str() else { continue };
+            if !id::parse(key).is_some_and(|file| id::show_plain(file) == key)
+                || !job.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            let folder = format!("{parent}/{key}");
+            let path = format!("{folder}/{MARKER}");
+            if !fs::symlink_metadata(path.as_str()).is_ok_and(|item| item.is_file() && item.len() == 0) { continue; }
+            let Ok(marker) = fs::OpenOptions::new().read(true).write(true).custom_flags(0o400000) // O_NOFOLLOW
+                .open(path.as_str()) else { continue };
+            if marker.try_lock().is_err() { busy = true; continue; }
+            clean(&parent, &folder, &marker);
+        }
+    }
+    busy
+}
+
+fn stopped(job: &Json) -> bool {
+    matches!(job, Json::Null) || matches!(job.get("status").text(), "completed" | "failed" | "cancelled")
 }
 
 impl Worker {
@@ -122,19 +223,24 @@ impl Worker {
     }
 
     #[unconfined]
-    fn stop_previous(&self) -> Result<(), Failure> {
+    fn stop_previous(&self, own_only: bool) -> Result<(), Failure> {
         let job = self.request("GET", "", "")?;
-        if job.get("status").text() == "running" {
-            if job.get("generation").long().unwrap_or(i64::MAX) > self.generation {
-                return failure::other("Transcoder выполняет задание более нового поколения.");
-            }
-            let key = job.get("id").text();
-            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                return failure::other("Invalid transcoder job id");
-            }
-            if self.request("DELETE", &format!("/{key}"), "")?.get("status").text() == "running" {
-                return failure::other("Transcoder не подтвердил остановку задания.");
-            }
+        if stopped(&job) { return Ok(()); }
+        let Some(generation) = job.get("generation").long() else {
+            return failure::other("Invalid transcoder generation");
+        };
+        if job.get("status").text() != "running" { return failure::other("Invalid transcoder status"); }
+        // The single occupied slot belongs to a different worker. Our own files are idle.
+        if own_only && generation != self.generation { return Ok(()); }
+        if generation > self.generation {
+            return failure::other("Transcoder выполняет задание более нового поколения.");
+        }
+        let key = job.get("id").text();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return failure::other("Invalid transcoder job id");
+        }
+        if !stopped(&self.request("DELETE", &format!("/{key}"), "")?) {
+            return failure::other("Transcoder не подтвердил остановку задания.");
         }
         Ok(())
     }
@@ -161,7 +267,7 @@ impl Worker {
 
     #[unconfined]
     fn queue(&self, active: &AtomicBool) -> Result<(), Failure> {
-        self.stop_previous()?;
+        let mut recover = true;
         let cols = files::COLUMNS;
         let sql = format!(r#"SELECT {cols}, m."DurationSeconds", s."SkippedHeights" FROM "UploadedFiles" f
             LEFT JOIN "FileMetadata" m ON m."FileId"=f."Id"
@@ -170,36 +276,34 @@ impl Worker {
             AND (s."Status" IS NULL OR s."Status"=0 OR (s."Status"=3 AND s."Attempts"<3))
             ORDER BY f."CreatedAt" DESC, f."Id" DESC LIMIT 1"#, files::IS_READY);
         while active.load(Ordering::Acquire) {
+            if recover {
+                self.stop_previous(false)?;
+                recover = reclaim(&self.root, self.generation);
+            }
             self.reconcile()?;
             let rows = self.app.open()?.pg().query(&sql, &[])?;
             let Some(mut row) = rows.first() else { workers::sleep(60); continue };
             let file = File::read(&mut row);
             let duration = row.optional_double();
             let skipped = row.ints();
-            if let Err(error) = self.process(&file, duration, &skipped) {
-                self.stop_previous()?;
-                self.clean(file.id);
+            let mut marker = None;
+            let result = self.process(&file, duration, &skipped, &mut marker);
+            if let Some(marker) = marker {
+                if result.is_err() { self.stop_previous(true)?; }
+                let parent = format!("{}/{}", self.root, self.generation);
+                clean(&parent, &format!("{parent}/{}", id::show_plain(file.id)), &marker);
+            } else {
+                // A failure before claiming the workspace is not a failed encode.
+                result?;
+                continue;
+            }
+            if let Err(error) = result {
                 log::error(SOURCE, &error.message());
                 self.progress(file.id, 3, Some(&error.message()), None)?;
                 workers::sleep(5);
             }
         }
         Ok(())
-    }
-
-    #[unconfined]
-    fn clean(&self, file: Id) {
-        let parent = format!("{}/{}", self.root, self.generation);
-        let folder = format!("{parent}/{}", id::show_plain(file));
-        if !fs::symlink_metadata(parent.as_str()).is_ok_and(|item| item.is_dir())
-            || !fs::symlink_metadata(folder.as_str()).is_ok_and(|item| item.is_dir()) {
-            return;
-        }
-        let _ = fs::remove_file(format!("{folder}/source").as_str());
-        for height in HEIGHTS {
-            let _ = fs::remove_file(format!("{folder}/{height}p.webm").as_str());
-        }
-        let _ = fs::remove_dir(folder.as_str());
     }
 
     #[unconfined]
@@ -218,7 +322,7 @@ impl Worker {
     }
 
     #[unconfined]
-    fn process(&self, file: &File, duration: Option<f64>, skipped: &[i32]) -> Result<(), Failure> {
+    fn process(&self, file: &File, duration: Option<f64>, skipped: &[i32], marker: &mut Option<fs::File>) -> Result<(), Failure> {
         let cfg = &self.app.config;
         if let Some(limit) = cfg.int("VideoVariants:MaxSourceSizeMb") && file.size > i64::from(limit).saturating_mul(1048576) {
             return self.progress(file.id, 2, Some(&format!("Размер исходного видео превышает ограничение {limit} МБ.")), None);
@@ -236,21 +340,16 @@ impl Worker {
         let relative = format!("{generation}/{}", id::show_plain(file.id));
         let folder = format!("{root}/{relative}");
         let path = format!("{folder}/source");
-        let mut downloaded = false;
         for height in HEIGHTS {
             if skipped.contains(&height) || (0..existing.len()).any(|i| existing.row(i).int() == height) { continue; }
             if short > 0 && short <= height { break; }
-            if !downloaded {
-                directory(&format!("{root}/{generation}"))?;
-                directory(&folder)?;
-                let _ = fs::remove_file(path.as_str());
+            if marker.is_none() {
+                *marker = Some(prepare(&format!("{root}/{generation}"), &folder)?);
                 self.download(file, &path)?;
-                downloaded = true;
                 if short <= 0 {
                     let (w, h) = media::dimensions(&self.app, &path)?;
                     short = w.min(h);
                     if short <= 0 {
-                        self.clean(file.id);
                         return self.progress(file.id, 2, Some("Не удалось определить размеры исходного видео."), None);
                     }
                     if short <= height { break; }
@@ -258,7 +357,6 @@ impl Worker {
             }
             self.fence()?.pg().commit()?;
             let output = format!("{folder}/{height}p.webm");
-            let _ = fs::remove_file(output.as_str());
             self.transcode(&relative, height)?;
             let info = fs::symlink_metadata(output.as_str()).map_err(|err| Failure::Other(format!("{err}")))?;
             if !info.is_file() { return failure::other("Invalid transcoder output"); }
@@ -270,7 +368,6 @@ impl Worker {
             }
             let _ = fs::remove_file(output.as_str());
         }
-        if downloaded { self.clean(file.id); }
         self.progress(file.id, 1, None, None)
     }
 
