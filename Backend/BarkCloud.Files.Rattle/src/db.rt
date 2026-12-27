@@ -45,6 +45,8 @@ impl Database {
         Arc::new(Database { settings, maximum, pool, available: Condvar::new() })
     }
 
+    pub fn maximum(&self) -> usize { self.maximum }
+
     #[unconfined]
     pub fn open(database: &Arc<Database>) -> Result<Lease, Failure> {
         let owner = thread::current().id();
