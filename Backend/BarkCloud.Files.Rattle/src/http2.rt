@@ -11,6 +11,7 @@ use crate::frames::{ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, GO_AWAY, H
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -51,10 +52,26 @@ pub struct Response {
     pub tail: Vec<u8>,
 }
 
+// A blocked response outlives its worker. Reset and close drop its guard too.
+static DEFERRED: AtomicUsize = AtomicUsize::new(0);
+
+pub fn has_deferred_responses() -> bool {
+    DEFERRED.load(Ordering::SeqCst) != 0
+}
+
+struct Deferred {}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        DEFERRED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A stream that has no whole response yet.
 #[derive(Drop)]
 struct Outgoing {
     window: i64,
+    deferred: Option<Deferred>,
     /// What is left of its body, and the headers that follow it.
     rest: Option<(Vec<u8>, usize, Vec<u8>)>,
 }
@@ -108,6 +125,10 @@ impl Sending {
             let left = body.len().saturating_sub(*sent);
             let count = left.min(allowed);
             if count == 0 {
+                if stream.deferred.is_none() {
+                    DEFERRED.fetch_add(1, Ordering::SeqCst);
+                    stream.deferred = Some(Deferred {});
+                }
                 return false;
             }
             let end = sent.saturating_add(count);
@@ -234,7 +255,7 @@ impl Client {
             return false;
         }
         let window = sending.initial_window;
-        sending.streams.insert(id, Outgoing { window, rest: None });
+        sending.streams.insert(id, Outgoing { window, deferred: None, rest: None });
         true
     }
 
@@ -246,19 +267,21 @@ impl Client {
     /// Goes on with the responses that waited for a window.
     #[unconfined]
     fn resume(&self, sending: &mut Sending) {
+        // Keep the guards through the socket write, even when advance removes the last bytes.
         let mut waiting = Vec::new();
-        for (id, stream) in &sending.streams {
+        for (id, stream) in &mut sending.streams {
             if stream.rest.is_some() {
-                waiting.push(*id);
+                waiting.push((*id, stream.deferred.take()));
             }
         }
         let mut out = Vec::new();
-        for id in waiting {
-            if sending.advance(id, &mut out) {
-                sending.streams.remove(&id);
+        for (id, _) in &waiting {
+            if sending.advance(*id, &mut out) {
+                sending.streams.remove(id);
             }
         }
         self.write(sending, &out);
+        drop(waiting);
     }
 
     #[unconfined]

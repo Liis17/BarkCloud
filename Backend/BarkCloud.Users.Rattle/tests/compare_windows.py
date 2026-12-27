@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import grpc
+import drain
 import parity
 import pika
 
@@ -247,8 +248,12 @@ with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
         assert sql(db, 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "About"
         sql(db, 'ALTER TABLE "OutboxMessage" DROP CONSTRAINT simulate_failure')
     print("rollback passed")
-    jobs[-1].stdin.close()
-    assert jobs[-1].wait(timeout=10) == 0, "SIGTERM failed"
+    psql = [pg / "psql.exe", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+            "-p", "55826", "-U", "users_test", "-d", "rt"]
+    drain.cancel_queued_write(57005, contracts, token, psql, sql)
+    drain.drain_response(57005, contracts, token, jobs[-1], Path(td) / "bc-users-rt.log")
+    assert sql("rt", 'SELECT "Bio" FROM "Users" WHERE "Id"=1') == "About", "cancelled write ran"
+    print("cancelled write skipped and SIGTERM drained flow-controlled response")
     settings["UsersDb"] = settings["UsersDb"].replace("Database=rt", "Database=net")
     # Start Rattle over the database migrated by .NET, keeping .NET stopped.
     jobs[1].terminate()

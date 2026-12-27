@@ -47,7 +47,8 @@ pub fn watch_shutdown() -> Result<(), String> {
         STOPPING.store(true, Ordering::SeqCst);
         log::info("Program", "SIGTERM received, waiting for pending requests");
         let start = Instant::now();
-        while PENDING.load(Ordering::SeqCst) != 0 && start.elapsed() < Duration::from_secs(8) {
+        while (PENDING.load(Ordering::SeqCst) != 0 || http2::has_deferred_responses())
+            && start.elapsed() < Duration::from_secs(8) {
             thread::sleep(Duration::from_millis(10));
         }
         std::process::exit(0);
@@ -208,8 +209,10 @@ impl Service {
         let mut worker = self.new_worker();
         loop {
             let job = self.next_job();
-            self.answer(&job, &mut worker);
-            worker.reset();
+            if job.client.is_open(job.stream) {
+                self.answer(&job, &mut worker);
+                worker.reset();
+            }
             PENDING.fetch_sub(1, Ordering::SeqCst);
         }
     }
