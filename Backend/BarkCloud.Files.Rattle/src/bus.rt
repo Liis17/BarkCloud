@@ -646,6 +646,18 @@ enum Outcome {
     Failed,
 }
 
+// provision-rabbitmq.sh permits binding the side queues through bus exchanges, but
+// not through their namesakes. Stable, distinct fanouts keep replicas on the same routes.
+fn side_exchange(queue: &str, suffix: &str) -> Result<String, Failure> {
+    let key = match queue {
+        UPLOADS => "b0a3d95f111a4018ab6314a181bad8fd",
+        DELETED_USERS => "86471fafa0784edd9ff4a1d5e7c89aa2",
+        SCHEDULER => "77bb89ab3f9940eaafc353bb017c2102",
+        _ => return crate::failure::other("Unknown Files queue"),
+    };
+    Ok(format!("bark-files-bus-{key}_{suffix}"))
+}
+
 /// Puts a message that couldn't be handled where the original does.
 #[unconfined]
 fn set_aside(link: &Link, queue: &str, delivery: &Delivery, why: Option<&str>) -> Result<(), Failure> {
@@ -658,7 +670,7 @@ fn set_aside(link: &Link, queue: &str, delivery: &Delivery, why: Option<&str>) -
         headers.push(("MT-Fault-Message".to_string(), Value::Text(why.to_string())));
     }
     link.publish(&[Outgoing {
-        exchange: format!("{queue}_{suffix}"),
+        exchange: side_exchange(queue, suffix)?,
         content_type: CONTENT_TYPE.to_string(),
         message_id: id::show(id::new()),
         headers,
@@ -863,7 +875,7 @@ fn connect(bus: &Bus) -> Result<Input, Failure> {
     for queue in [UPLOADS, DELETED_USERS, SCHEDULER] {
         input.declare_queue(queue)?;
         for suffix in ["error", "skipped"] {
-            input.declare_queue(&format!("{queue}_{suffix}"))?;
+            input.declare_bound_queue(&format!("{queue}_{suffix}"), &side_exchange(queue, suffix)?)?;
         }
     }
     for (kind, queue) in
