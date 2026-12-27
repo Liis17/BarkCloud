@@ -62,6 +62,9 @@ pub struct Worker {
 impl Worker {
     #[unconfined]
     pub fn connection(&mut self) -> Result<&mut Connection, Failure> {
+        if let Some(connection) = &self.connection && !connection.is_idle() {
+            self.connection = None;
+        }
         if self.connection.is_none() {
             self.connection = Some(Connection::open(&self.database)?);
         }

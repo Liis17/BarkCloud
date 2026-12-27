@@ -220,6 +220,7 @@ fn check_environment(is_development: bool) -> Result<(), Failure> {
 struct Defaults {
     issuer: String,
     audience: String,
+    postgres_port: i32,
     /// The gRPC port of each service that has one.
     ports: Vec<(i32, i32)>,
 }
@@ -273,7 +274,7 @@ impl Defaults {
     #[unconfined]
     fn value_of(&self, entry: &Entry) -> Option<String> {
         if let Some((section, database, username)) = database_of(entry.service) && entry.section == section {
-            return connection_string(entry.service, database, username);
+            return connection_string(entry.service, database, username, self.postgres_port);
         }
         let value = match (entry.section, entry.key) {
             ("RunSettings", "Port") => self.port_of(entry.service).to_string(),
@@ -316,12 +317,11 @@ impl Defaults {
 }
 
 #[unconfined]
-fn connection_string(service: i32, database: &str, username: &str) -> Option<String> {
+fn connection_string(service: i32, database: &str, username: &str, port: i32) -> Option<String> {
     let password = variable(&format!("{}_DB_PASSWORD", upper_name(service)))?;
     if password.is_empty() {
         return None;
     }
-    let port = text::parse_int(&variable_or("POSTGRES_PORT", "")).unwrap_or(5432);
     let mut value = String::new();
     value.push_str("Host=");
     put_quoted(&mut value, &variable_or("POSTGRES_HOST", "cloud-postgres"));
@@ -353,6 +353,10 @@ fn stored_port(pg: &mut Connection, service: i32, fallback: i32) -> Result<i32, 
 
 #[unconfined]
 fn read_defaults(pg: &mut Connection) -> Result<Defaults, Failure> {
+    let postgres_port = text::parse_int(&variable_or("POSTGRES_PORT", "")).unwrap_or(5432);
+    if postgres_port <= 0 {
+        return Err(Failure::invalid("POSTGRES_PORT must be positive."));
+    }
     let mut issuer = "BarkCloud".to_string();
     let mut audience = "BarkCloudMicroservices".to_string();
     let rows = pg.query("SELECT \"Key\", \"Value\"\nFROM \"GlobalSettings\"", &[])?;
@@ -374,7 +378,7 @@ fn read_defaults(pg: &mut Connection) -> Result<Defaults, Failure> {
         ports.push((service, port_from(name, fallback)));
     }
     ports.push((catalog::NOTIFICATION, stored_port(pg, catalog::NOTIFICATION, 7022)?));
-    Ok(Defaults { issuer, audience, ports })
+    Ok(Defaults { issuer, audience, postgres_port, ports })
 }
 
 /// The deployment owns these values, so a changed password replaces the one that was stored.
