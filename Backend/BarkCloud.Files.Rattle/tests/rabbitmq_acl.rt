@@ -1,0 +1,28 @@
+
+// Exercise the real consumer channels and publisher confirms without opening a database.
+#[unconfined]
+pub fn test_acl() -> Result<(), Failure> {
+    let mut bus = Bus::new(&Config::new());
+    bus.settings.port = variable("TEST_PORT").unwrap_or(String::new()).parse::<u16>().unwrap_or(0);
+    let mut input = connect(&bus)?;
+    let jobs = Arc::new(Jobs::new());
+    let pending = jobs.clone();
+    let link = input.link.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || {
+        input.run(|delivery: Delivery| pending.add(Job { link: link.clone(), delivery }));
+    });
+    log::info(SOURCE, "Consumers ready");
+    for _ in 0..6 {
+        let Job { link, delivery } = jobs.next();
+        let queue = match delivery.channel {
+            UPLOADS_CHANNEL => UPLOADS,
+            USERS_CHANNEL => DELETED_USERS,
+            SCHEDULER_CHANNEL => SCHEDULER,
+            _ => return crate::failure::other("Unexpected channel"),
+        };
+        let error = String::from_utf8_lossy(&delivery.body).ends_with("_error");
+        set_aside(&link, queue, &delivery, if error { Some("Test failure") } else { None })?;
+        link.acknowledge(&delivery);
+    }
+    Ok(())
+}
