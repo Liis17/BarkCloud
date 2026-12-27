@@ -2,6 +2,8 @@
 
 Parent: [[Index]] · See also: [[Backend/Files]] · [[Backend/VideoVariants]]
 
+Интеграционный тест `Backend/BarkCloud.Files.Rattle/tests/rabbitmq_acl.sh` принимает путь к SDK Rattle. Он запускает отдельный локальный RabbitMQ, берёт права Files из `Backend/provision-rabbitmq.sh` и дважды проверяет запуск потребителей и маршрутизацию после переподключения. Нужны Linux, RabbitMQ, epmd и Python с pika.
+
 Для очередей `process-uploaded-file`, `user-deleted-files` и `files-upload-scheduler` сервис сохраняет стандартные имена очередей с суффиксами `_error` и `_skipped`. У каждой из шести очередей собственный постоянный обменник `bark-files-bus-<32 hex>_<суффикс>`. Учётная запись `barkcloud_files` из `Backend/provision-rabbitmq.sh` может привязывать очереди к этим обменникам. Привязка к одноимённым обменникам служебных очередей вызывает `403 ACCESS_REFUSED` и прерывает запуск всех трёх потребителей. Успешный запуск отмечается в журнале Files строкой `Bus started`.
 
 Общий клиент `src/rpc.rt` завершает вызов по HTTP/2 `END_STREAM`, в том числе при разделении заголовков на несколько кадров. Если `grpc-status` отсутствует, клиент преобразует HTTP-статус в ошибку gRPC. Очередь Files пропускает отменённые запросы перед запуском обработчика. Эти сценарии проверяет `tests/rpc_transport.sh`.
