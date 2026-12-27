@@ -17,6 +17,7 @@ const HEARTBEAT: u8 = 8;
 const END: u8 = 0xce;
 /// In seconds.
 const HEARTBEAT_INTERVAL: u16 = 60;
+const MAX_CHANNEL: u16 = 2047;
 const MAX_FRAME: u32 = 131_072;
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
@@ -228,15 +229,14 @@ impl Input {
         put_short(&mut start, "en_US");
         send(&mut socket, 0, &start)?;
         let tune = expect(&mut socket, 10, 30)?;
-        let mut frame_size = MAX_FRAME;
-        if let Some((_, _, mut arguments)) = tune.method() {
-            arguments.u16();
-            if let Some(size) = arguments.u32() && size > 0 {
-                frame_size = frame_size.min(size);
-            }
-        }
+        let (_, _, mut arguments) = tune.method().ok_or(lost("invalid connection.tune"))?;
+        let channels = arguments.u16().ok_or(lost("missing channel_max"))?;
+        let size = arguments.u32().ok_or(lost("missing frame_max"))?;
+        // Zero means the broker imposes no limit. Never exceed a nonzero offer.
+        let channel_max = if channels == 0 { MAX_CHANNEL } else { MAX_CHANNEL.min(channels) };
+        let frame_size = if size == 0 { MAX_FRAME } else { MAX_FRAME.min(size) };
         let mut tuned = method(10, 31);
-        tuned.extend_from_slice(&2047u16.to_be_bytes());
+        tuned.extend_from_slice(&channel_max.to_be_bytes());
         tuned.extend_from_slice(&frame_size.to_be_bytes());
         tuned.extend_from_slice(&HEARTBEAT_INTERVAL.to_be_bytes());
         send(&mut socket, 0, &tuned)?;

@@ -35,8 +35,8 @@ def handshake(conn, stream):
     assert stream.read(8) == b"AMQP\0\0\x09\x01"
     conn.sendall(method(0, 10, 10, b"\x00\x09" + bytes(4) + b"\x00\x00\x00\x05PLAIN\x00\x00\x00\x05en_US"))
     assert read(stream)[2][:4] == struct.pack(">HH", 10, 11)
-    conn.sendall(method(0, 10, 30, struct.pack(">HIH", 2047, 131072, 60)))
-    assert read(stream)[2][:4] == struct.pack(">HH", 10, 31)
+    conn.sendall(method(0, 10, 30, struct.pack(">HIH", 256, 131072, 60)))
+    assert read(stream) == (1, 0, struct.pack(">HHHIH", 10, 31, 256, 131072, 60))
     assert read(stream)[2][:4] == struct.pack(">HH", 10, 40)
     conn.sendall(method(0, 10, 41, b"\0"))
     while True:
