@@ -48,6 +48,52 @@ services:
     }
 
     [Fact]
+    public void TryRewrite_PreservesRattleAndRestoresOriginalComposeOnRoundTrip()
+    {
+        const string master = "services:\r\n  cloud-files:\r\n    image: 'docker.barkfluff.com/barkcloud-files-rattle:1.2.3'\r\n";
+        const string dev = "services:\r\n  cloud-files:\r\n    image: 'docker.barkfluff.com/barkcloud-files-dev-rattle:1.2.3'\r\n";
+
+        ComposeImageService.TryRewrite(master, "cloud-files", "dev", out var updated, out _).Should().BeTrue();
+        updated.Should().Be(dev);
+        ComposeImageService.TryRewrite(dev, "cloud-files", "master", out var restored, out _).Should().BeTrue();
+        restored.Should().Be(master);
+    }
+
+    [Theory]
+    [InlineData("barkcloud-files-dev-rattle", "dev")]
+    [InlineData("barkcloud-files-rattle", "master")]
+    [InlineData("barkcloud-files-master-rattle", "master")]
+    public void Parse_PreservesPublishedRattleReferenceAndResolvesChannel(string repository, string branch)
+    {
+        var reference = $"docker.barkfluff.com/{repository}:latest";
+        var compose = $"services:\n  cloud-files:\n    image: {reference}";
+
+        var image = ComposeImageService.Parse(compose)["cloud-files"];
+
+        image.Branch.Should().Be(branch);
+        image.BaseRepository.Should().Be("barkcloud-files-rattle");
+        ComposeImageService.ImageReference(image).Should().Be(reference);
+        ComposeImageService.TryRewrite(compose, "cloud-files", branch, out var unchanged, out _).Should().BeTrue();
+        unchanged.Should().Be(compose);
+        ComposeImageService.TryRewrite(compose, "cloud-files", "dev", out var updated, out _).Should().BeTrue();
+        updated.Should().Contain("docker.barkfluff.com/barkcloud-files-dev-rattle:latest");
+    }
+
+    [Fact]
+    public void BranchSwitch_RequiresMatchingRuntimeAndChecksTheRepositoryComposeWillPull()
+    {
+        const string compose = "services:\n  cloud-users:\n    image: docker.barkfluff.com/barkcloud-users-master-rattle:latest";
+        var image = ComposeImageService.Parse(compose)["cloud-users"];
+
+        image.IsRunningOnBranch("docker.barkfluff.com/barkcloud-users:latest", "master").Should().BeFalse();
+        image.IsRunningOnBranch("docker.barkfluff.com/barkcloud-users-dev-rattle:latest", "master").Should().BeFalse();
+        image.IsRunningOnBranch("docker.barkfluff.com/barkcloud-users-dev-rattle:latest", "dev").Should().BeFalse();
+        image.IsRunningOnBranch("docker.barkfluff.com/barkcloud-users-rattle:latest", "master").Should().BeTrue();
+        image.RepositoryForBranch("master").Should().Be("barkcloud-users-master-rattle");
+        image.RepositoryForBranch("dev").Should().Be("barkcloud-users-dev-rattle");
+    }
+
+    [Fact]
     public void TryRewrite_PreservesCrlfAndTrailingContent()
     {
         var crlf = Compose.ReplaceLineEndings("\r\n");

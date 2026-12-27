@@ -9,6 +9,37 @@ namespace BarkCloud.Web.Tests.Infrastructure;
 
 public sealed class DockerRegistryServiceTests
 {
+    [Theory]
+    [InlineData("barkcloud-users-dev-rattle", "dev", "barkcloud-users-rattle")]
+    [InlineData("barkcloud-users-rattle", "master", "barkcloud-users-rattle")]
+    [InlineData("barkcloud-users-master-rattle", "master", "barkcloud-users-rattle")]
+    [InlineData("barkcloud-users-dev", "dev", "barkcloud-users")]
+    [InlineData("barkcloud-users", "master", "barkcloud-users")]
+    public void TryParseImageReference_SeparatesChannelFromRuntime(string repository, string branch, string expectedBase)
+    {
+        var image = $"docker.barkfluff.com/{repository}@sha256:installed";
+
+        DockerRegistryService.TryParseImageReference(image, out var reference).Should().BeTrue();
+
+        reference.Repository.Should().Be(repository);
+        reference.BaseRepository.Should().Be(expectedBase);
+        reference.Branch.Should().Be(branch);
+        reference.Digest.Should().Be("sha256:installed");
+        ComposeImageService.BranchFromImage(image).Should().Be(branch);
+    }
+
+    [Fact]
+    public async Task GetVersionStatusAsync_UsesPublishedRattleDevRepository()
+    {
+        var service = CreateService("{\"tags\":[\"1.2.3\"]}", request =>
+            request.RequestUri!.AbsolutePath.Should().Be("/v2/barkcloud-users-dev-rattle/tags/list"));
+
+        var result = await service.GetVersionStatusAsync("docker.barkfluff.com/barkcloud-users-dev-rattle:1.2.3");
+
+        result.Branch.Should().Be("dev");
+        result.State.Should().Be(ImageVersionState.Ready);
+    }
+
     [Fact]
     public void ResolveImageReference_UsesComposeForUnrecognisedRuntimeImageId()
     {

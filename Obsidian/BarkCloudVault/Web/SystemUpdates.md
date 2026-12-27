@@ -24,7 +24,7 @@ Parent: [[Web/WebApp]] · See also: [[Platform/Infrastructure]] · [[Web/Setting
 | `POST /api/system/unlock`, `POST /api/system/lock` | Открыть или закрыть AdminGate |
 | `GET /api/system/services`, `GET /api/system/branches` | Статус контейнеров, образов и доступных каналов. `includeVersions=false` пропускает проверку версий образов в реестре |
 | `POST /api/system/services/{service}/{action}` | Операция над сервисом; `action` — `update`, `restart`, `start` или `stop` |
-| `POST /api/system/services/{service}/branch` | Переключить канал образа сервиса |
+| `POST /api/system/services/{service}/branch` | Переключить канал, сохранив реализацию и тег образа. Для Rattle канал dev использует `-dev-rattle`, master использует `-rattle`. При повторном применении master сохраняется и имя `-master-rattle` |
 | `POST /api/system/update-available`, `POST /api/system/update-all`, `POST /api/system/restart-all` | Массовые операции |
 | `GET /api/system/deploy/jobs`, `GET /api/system/deploy/jobs/{id}` | Список и состояние задач |
 | `POST /api/system/web/update-self`, `POST /api/system/web/restart-self` | Обновить или перезапустить Web через отдельный helper; ответ содержит operation id |
