@@ -161,7 +161,7 @@ fn enable(pg: &mut Connection, sessions: &Sessions, user: i64, args: &Arguments,
     if kind==2 && !sessions.email_enabled {
         return Err(Failure::Refused(Refusal {code:"A1F0C3E2-5B47-4E8A-9C21-7D6F0B2E9A14",message:"Почта на сервере не настроена — операция недоступна"}));
     }
-    let old = state(pg,user)?;
+    let mut old = state(pg,user)?;
     if kind==2 {
         let mut contact = Message::new();
         contact.long(1,user);
@@ -171,6 +171,9 @@ fn enable(pg: &mut Connection, sessions: &Sessions, user: i64, args: &Arguments,
         return issue(pg,sessions,user,2,&old,headers,peer);
     }
     check_password(pg,sessions,user,args.text(2),"otp_setup_failed_invalid_password")?;
+    // Password verification creates a missing row with SelectedOtpType=0. Still require
+    // that exact selection, both flags and the security version under the owner lock.
+    if old.selected.is_none() { old.selected = Some(0); }
     let mut email = None;
     let mut step = None;
     if old.app {

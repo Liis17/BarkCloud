@@ -3,13 +3,21 @@ use crate::failure::{Failure, Refusal};
 use crate::json::Json;
 use crate::pg::{Connection, Parameter};
 use crate::proto::{Arguments, Message};
-use std::io;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::{io, thread};
+use std::sync::{Arc, Condvar, Mutex};
 
-// One request and its response own the inherited pipes together.
+// At most one outstanding request per caller. BCrypt may finish after a later JWT.
+#[derive(Drop)]
+struct Reply {
+    value: Mutex<Option<Json>>,
+    ready: Condvar,
+}
+
 #[derive(Drop)]
 pub struct Tokens {
-    channel: Mutex<()>,
+    writer: Mutex<usize>,
+    pending: Arc<Mutex<BTreeMap<String, Arc<Reply>>>>,
     users: Mutex<Option<(String, i64)>>,
 }
 
@@ -39,24 +47,48 @@ impl Signed {
 }
 
 impl Tokens {
-    pub fn new() -> Tokens { Tokens { channel: Mutex::new(()), users: Mutex::new(None) } }
+    #[unconfined]
+    pub fn new() -> Tokens {
+        let pending = Arc::new(Mutex::new(BTreeMap::<String, Arc<Reply>>::new()));
+        let replies = pending.clone();
+        thread::spawn_detached_with_stack(524_288, move || loop {
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).unwrap_or(0) == 0 { std::process::exit(1); }
+            let Some(message) = Json::parse(line.trim()) else { std::process::exit(1) };
+            let Some(reply) = replies.lock().remove(message.get("id").text()) else { std::process::exit(1) };
+            *reply.value.lock() = Some(message.get("result").clone());
+            reply.ready.notify_one();
+        });
+        Tokens { writer: Mutex::new(0), pending, users: Mutex::new(None) }
+    }
 
     #[unconfined]
     pub fn exchange(&self, op: &str, fields: Vec<(&str, Json)>) -> Result<Json, Failure> {
         let mut data = vec![("op".to_string(), Json::Text(op.to_string()))];
         for (key, value) in fields { data.push((key.to_string(), value)); }
+        let reply = Arc::new(Reply { value: Mutex::new(None), ready: Condvar::new() });
+        let mut writer = self.writer.lock();
+        *writer = writer.wrapping_add(1);
+        let id = writer.to_string();
+        self.pending.lock().insert(id.clone(), reply.clone());
+        data.push(("requestId".to_string(), Json::Text(id)));
         let line = format!("{}\n", Json::Object(data).show());
-        let guard = self.channel.lock();
         let mut bytes = line.as_bytes();
         while !bytes.is_empty() {
             let count = io::write(1, bytes).unwrap_or(0);
             if count == 0 { std::process::exit(1); }
             bytes = bytes.get(count..).unwrap_or(&[]);
         }
-        let mut response = String::new();
-        if io::stdin().read_line(&mut response).unwrap_or(0) == 0 { std::process::exit(1); }
-        guard.unlock();
-        Json::parse(response.trim()).filter(|j| !j.is_null()).ok_or_else(unavailable)
+        writer.unlock();
+        loop {
+            let mut value = reply.value.lock();
+            if let Some(result) = value.take() {
+                return if result.is_null() { Err(unavailable()) } else { Ok(result) };
+            }
+            let listener = reply.ready.listen();
+            value.unlock();
+            listener.wait();
+        }
     }
 
     #[unconfined]

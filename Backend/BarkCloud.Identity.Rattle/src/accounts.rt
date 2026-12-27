@@ -113,7 +113,8 @@ fn activate(sessions: &Sessions, owner: i64) -> Result<(),Failure> {
 fn refresh(pg: &mut Connection, sessions: &Sessions, headers: &Request, owner: i64, field: u64) -> Result<Message,Failure> {
     let value = sessions.tokens.exchange("refresh",Vec::new())?.get("value").optional_text()
         .filter(|s| !s.is_empty()).ok_or(Failure::Other("Missing refresh token".to_string()))?;
-    let device = if headers.get("x-device-id").is_some() { header(headers,"x-device-id") } else { header(headers,"x-device-name") };
+    let mut device = header(headers,"x-device-id");
+    if device.is_empty() { device = header(headers,"x-device-name"); }
     let now = clock::now();
     let expires = now + 9999 * 1440 * clock::MINUTE;
     pg.execute(r#"INSERT INTO "RefreshTokens" ("UserId","DeviceId","Value","CreatedAt","ExpiresAt") VALUES ($1,$2,$3,$4,$5)"#,

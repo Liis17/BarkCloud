@@ -118,8 +118,11 @@ def check_accounts(call, sql, db, metadata, email_enabled=True):
         assert sql(db, 'SELECT count(*) FROM "RefreshTokens" WHERE "UserId"=709') == "0"
         assert sql(db, 'SELECT count(*) FROM "UserPasswords" WHERE "UserId"=709') == "0"
         sql(db, 'ALTER TABLE "PendingNotifications" DROP CONSTRAINT reject_welcome')
-        result = invoke(confirm, code_id=start.code_id, code_value=code, initial_password=password)
+        result = call(confirm, None, extra=[*metadata, ("x-device-id", "")],
+                      code_id=start.code_id, code_value=code, initial_password=password)
         assert len(result.refresh_token.value) == 43
+        assert sql(db, 'SELECT "DeviceId" FROM "RefreshTokens" WHERE "UserId"=709') == "test"
+        assert call("CreateToken", None, refresh_token=result.refresh_token.value).access_token.value
         assert failed(confirm, code_id=start.code_id, code_value=code, initial_password=password) == _MISSING
         sql(db, 'UPDATE "ConfirmationCodes" SET "Expires"=now() WHERE "OwnerId"=710')
         assert failed("ConfirmAccount", code_id=other.code_id, code_value=other_code) == _EXPIRED
