@@ -99,6 +99,9 @@ pub fn run(app: &App, tool: Tool<'_>, input: &str, output: &str) -> Result<(), F
         "65" if matches!(tool, Tool::WebpOrTga) => {
             Err(Failure::Damaged("Изображение превышает лимит декодирования 200 MP.".to_string()))
         }
+        "66" if matches!(tool, Tool::WebpOrTga) => {
+            Err(Failure::Damaged("Заявленный формат изображения не удалось декодировать.".to_string()))
+        }
         code => failure::other(&format!("Tool {name} failed with exit code {code}.")),
     }
 }

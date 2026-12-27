@@ -29,7 +29,8 @@ cat >> "$work/src/main.rt" <<'RT'
         let examine = || media::look(&app, &path, "", &mime, interest, true);
         match pipeline::optional_media(examine(), 4, id::EMPTY) {
             Ok(Some(look)) if expected == "picture" && look.width == Some(160) && look.height == Some(80)
-                && look.shots.len() == 1 && look.view.is_some() => Ok(()),
+                && look.shots.len() == 1 && look.view.is_some()
+                && matches!(pipeline::optional_media(examine(), 5, id::EMPTY), Ok(Some(_))) => Ok(()),
             Err(failure::Failure::Damaged(_)) if expected == "damaged"
                 && matches!(pipeline::optional_media(examine(), 5, id::EMPTY), Err(failure::Failure::Damaged(_))) => Ok(()),
             Err(failure::Failure::Other(why)) if why.contains(expected.as_str())
@@ -59,8 +60,40 @@ folder = Path(sys.argv[1])
 first = Image.new("RGB", (160, 80), "red")
 second = Image.new("RGB", first.size, "blue")
 first.save(folder / "animated.webp", save_all=True, append_images=[second], duration=100)
+first.save(folder / "static.webp")
+first.save(folder / "lossless.webp", lossless=True)
+static = (folder / "static.webp").read_bytes()
+(folder / "short.webp").write_bytes(static[:26])
+(folder / "bad-chunk.webp").write_bytes(static[:16] + (1).to_bytes(4, "little") + static[20:])
+# ImageSharp tolerates these three malformed streams. They lack payload bytes or fail libwebp decoding.
+assert static[12:16] == b"VP8 " and len(static) > 30 and static[16] % 2 == 0
+(folder / "missing-body-byte.webp").write_bytes(static[:-1])
+(folder / "long-chunk.webp").write_bytes(static[:16] + len(static).to_bytes(4, "little") + static[20:])
+(folder / "broken-vp8.webp").write_bytes(static[:30] + b"\xff" * (len(static) - 30))
+# A missing final alignment byte is harmless. The entire VP8L payload is still present.
+# Fixed 160x80 fixture so the encoder version cannot change the 25-byte payload length.
+padded = bytes.fromhex("5249464626000000574542505650384c190000002f9fc013000f10f31ff31f66100b26fed28ba227a2ffa97b0000")
+(folder / "odd.webp").write_bytes(padded)
+(folder / "without-pad.webp").write_bytes(padded[:-1])
+(folder / "short-riff.webp").write_bytes(b"RIFF" + (len(padded) - 9).to_bytes(4, "little") + padded[8:-1])
+# Preserve RIFF and VP8L lengths, signature and dimensions. Corrupt the compressed data.
+lossless = (folder / "lossless.webp").read_bytes()
+assert lossless[12:16] == b"VP8L" and len(lossless) > 25
+(folder / "broken.webp").write_bytes(lossless[:25] + b"\xff" * (len(lossless) - 25))
 first.save(folder / "image.tga")
 first.save(folder / "image.gif")
+first.save(folder / "animated.gif", save_all=True, append_images=[second], loop=0, duration=100, comment=b",;" * 150)
+(folder / "short.gif").write_bytes(b"GIF8")
+screen = b"GIF89a\xa0\0\x50\0"
+header = screen + b"\0\0\0"
+(folder / "header.gif").write_bytes(header)
+# The image separator can occur inside a palette or an extension.
+palette = screen + b"\x80\0\0" + b",\0\0\xff\xff\xff"
+(folder / "palette.gif").write_bytes(palette)
+(folder / "comment.gif").write_bytes(palette + b"!\xfe\x03,ab\0;")
+(folder / "partial-frame.gif").write_bytes(palette + b",\0\0")
+# ImageSharp accepts a complete frame descriptor with an empty data block.
+(folder / "no-data.gif").write_bytes(palette + b",\0\0\0\0\xa0\0\x50\0\0\x02\0;")
 header = bytearray((folder / "image.tga").read_bytes()[:18])
 header[12:16] = (20000).to_bytes(2, "little") * 2
 (folder / "oversize.tga").write_bytes(header)
@@ -78,7 +111,29 @@ esac
 SH
 chmod +x "$work/ffmpeg"
 ln -s ffmpeg "$work/ffprobe"
-TOOLS_FOLDER="$work/tools" FFMPEG_FOLDER="$work" sh tools.sh &
+# Inject failures only into the test tool process, including an ambiguous decoder rejection.
+cat > "$work/sitecustomize.py" <<'PY'
+import errno
+from pathlib import Path
+from PIL import Image
+
+mode = Path(__file__).with_name("status").read_text().strip()
+def fail(*args, **kwargs):
+    if mode == "oom":
+        raise MemoryError()
+    if mode == "full":
+        raise OSError(errno.ENOSPC, "No space left")
+    raise OSError("could not create decoder object")
+
+if mode in ("decoder", "oom"):
+    Image.open = fail
+elif mode == "missing":
+    import ctypes
+    ctypes.CDLL = fail
+elif mode == "full":
+    Image.Image.save = fail
+PY
+PYTHONPATH="$work${PYTHONPATH:+:$PYTHONPATH}" TOOLS_FOLDER="$work/tools" FFMPEG_FOLDER="$work" sh tools.sh &
 runner=$!
 for ((i=0; i<100; ++i)); do [[ -p "$work/tools/requests" ]] && break; sleep .01; done
 [[ -p "$work/tools/requests" ]]
@@ -92,6 +147,31 @@ check() {
         INPUT="$work/$1" EXPECTED="$3" MIME="${5:-image/test}" timeout 30 "$work/test" || failed=1
 }
 check animated.webp ok picture
+check static.webp ok picture
+check lossless.webp ok picture
+check odd.webp ok picture
+check without-pad.webp ok picture
+check short-riff.webp ok picture
+check missing-body-byte.webp ok damaged
+check long-chunk.webp ok damaged
+check broken-vp8.webp ok damaged
+check short.webp ok damaged
+check bad-chunk.webp ok damaged
+check broken.webp ok damaged
+check short.gif ok damaged
+check header.gif 1 damaged
+check palette.gif ok damaged
+check comment.gif ok damaged
+check partial-frame.gif ok damaged
+check no-data.gif 1 'exit code 1'
+check animated.gif ok picture
+check animated.gif 1 'exit code 1'
+check animated.webp decoder 'exit code 1'
+check static.webp decoder 'exit code 1'
+check lossless.webp decoder 'exit code 1'
+check broken.webp missing 'exit code 1'
+check animated.webp oom 'exit code 1'
+check animated.webp full 'exit code 1'
 check image.tga ok picture
 check oversize.tga ok damaged
 check image.gif ok picture
@@ -99,6 +179,7 @@ check bad ok damaged
 check image.gif ok 'Could not create' "$work/bad"
 check image.gif 124 124
 check image.gif 137 137
+check image.gif 1 'exit code 1'
 check image.gif empty 'Could not read'
 check image.gif corrupt 'invalid PNG'
 check image.gif 124 124 '' image/heic
