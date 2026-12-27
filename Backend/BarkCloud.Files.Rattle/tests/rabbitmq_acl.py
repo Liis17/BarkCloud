@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -22,7 +23,7 @@ observer_password = secrets.token_hex()
 
 @contextmanager
 def running(command, **kwargs):
-    with subprocess.Popen(command, cwd=work, **kwargs) as process:
+    with subprocess.Popen(command, cwd=work, start_new_session=True, **kwargs) as process:
         try:
             yield process
         finally:
@@ -31,7 +32,8 @@ def running(command, **kwargs):
                 try:
                     process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    # The RabbitMQ launcher can still have a child Erlang VM.
+                    os.killpg(process.pid, signal.SIGKILL)
 
 
 def wait_for_port(process, port):
