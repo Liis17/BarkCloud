@@ -14,6 +14,8 @@ public static class SystemDynamicFolders
     public const string KeyScreenshots = "sys-screenshots";
     public const string KeyDuplicateMedia = "sys-duplicate-media";
     public const string KeyDuplicateFiles = "sys-duplicate-files";
+    public const string KeyUnattachedFiles = "sys-unattached-files";
+    public const string KeyUnattachedMedia = "sys-unattached-media";
 
     /// <summary>«Недавно загруженные» — за последние N дней.</summary>
     public const int RecentDays = 3;
@@ -61,6 +63,10 @@ public static class SystemDynamicFolders
             Build(KeyDuplicateMedia, "Дубликаты фото и видео", "photo", "#2F8F83", 4, DfViewMode.Grid),
 
             Build(KeyDuplicateFiles, "Дубликаты файлов", "doc", "#8A6BBE", 5, DfViewMode.List),
+
+            Build(KeyUnattachedFiles, "Файлы без папки", "doc", "#5C97A8", 6, DfViewMode.List, nonMediaKinds),
+
+            Build(KeyUnattachedMedia, "Фото и видео без папки", "photo", "#2F8F83", 7, DfViewMode.Grid, mediaKinds),
         };
     }
 
@@ -95,6 +101,7 @@ public static class SystemDynamicFolders
             Criteria = new DynamicFolderCriteria
             {
                 Combinator = DfCombinator.All,
+                WithoutEntries = key is KeyUnattachedFiles or KeyUnattachedMedia,
                 Rules = rules.ToList()
             },
             CreatedAt = DateTime.UnixEpoch,

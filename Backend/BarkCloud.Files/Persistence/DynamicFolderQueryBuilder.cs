@@ -24,6 +24,8 @@ public static class DynamicFolderQueryBuilder
         // Базовый фильтр идентичен ListUserMediaPage: файлы владельца, реальные блобы (не превью),
         // не «эффективно удалённые» (есть запись в корзине и нет живой записи).
         var query = BuildBaseQuery(ctx, ownerId);
+        if (criteria.WithoutEntries)
+            query = query.Where(f => !ctx.CloudFileEntries.Any(e => e.OwnerId == ownerId && e.FileId == f.Id));
 
         var predicates = new List<Expression<Func<UploadFile, bool>>>();
         foreach (var rule in criteria.Rules)

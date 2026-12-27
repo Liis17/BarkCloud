@@ -70,6 +70,8 @@ struct Folder {
 
 const DUPLICATE_MEDIA: &str = "sys-duplicate-media";
 const DUPLICATE_FILES: &str = "sys-duplicate-files";
+const UNATTACHED_FILES: &str = "sys-unattached-files";
+const UNATTACHED_MEDIA: &str = "sys-unattached-media";
 
 fn is_system(id: &str) -> bool {
     id.starts_with("sys-")
@@ -103,6 +105,8 @@ fn system_folders() -> Vec<Folder> {
         folder(3, "sys-screenshots", "Скриншоты", "camera", "#7E57C2", 0, screenshots),
         folder(4, DUPLICATE_MEDIA, "Дубликаты фото и видео", "photo", "#2F8F83", 0, Vec::new()),
         folder(5, DUPLICATE_FILES, "Дубликаты файлов", "doc", "#8A6BBE", 1, Vec::new()),
+        folder(6, UNATTACHED_FILES, "Файлы без папки", "doc", "#5C97A8", 1, vec![rule(MEDIA_KIND, EQUALS, "3,4,0")]),
+        folder(7, UNATTACHED_MEDIA, "Фото и видео без папки", "photo", "#2F8F83", 0, vec![rule(MEDIA_KIND, EQUALS, "1,2")]),
     ]
 }
 
@@ -430,6 +434,10 @@ fn is_duplicates(folder: &Folder) -> bool {
 /// The rows of a folder: the files `f`, and their hashes `h` if it shows duplicates.
 fn source(folder: &Folder, condition: &Condition) -> String {
     let listed = files::IS_LISTED;
+    if matches!(folder.key, UNATTACHED_FILES | UNATTACHED_MEDIA) {
+        return format!(r#"FROM "UploadedFiles" f WHERE {listed} AND {} AND NOT EXISTS (
+            SELECT 1 FROM "CloudFileEntries" e WHERE e."OwnerId" = $1 AND e."FileId" = f."Id")"#, condition.sql);
+    }
     if !is_duplicates(folder) {
         return format!(r#"FROM "UploadedFiles" f WHERE {listed} AND {}"#, condition.sql);
     }

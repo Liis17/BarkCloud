@@ -6,6 +6,8 @@ namespace BarkCloud.Files.Domain;
 /// </summary>
 public class DynamicFolderCriteria
 {
+    internal bool WithoutEntries { get; init; }
+
     public DfCombinator Combinator { get; set; } = DfCombinator.All;
 
     public List<DynamicFolderRule> Rules { get; set; } = new();
