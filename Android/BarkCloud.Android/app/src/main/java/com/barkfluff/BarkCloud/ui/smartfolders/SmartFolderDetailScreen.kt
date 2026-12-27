@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,6 +61,8 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
+import com.barkfluff.BarkCloud.files.data.MimeIcon
+import com.barkfluff.BarkCloud.files.ui.formatSize
 import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.CloudMediaTransitionLayout
@@ -95,6 +99,7 @@ fun SmartFolderDetailScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHostState = rememberNoticeHostState()
     val gridState = rememberLazyGridState()
+    val fileList = folderId == "sys-unattached-files"
     var viewer by remember { mutableStateOf<MediaAsset?>(null) }
     val app = LocalContext.current.applicationContext as BarkCloudApplication
     val scope = rememberCoroutineScope()
@@ -159,7 +164,7 @@ fun SmartFolderDetailScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 120.dp),
+                        columns = if (fileList) GridCells.Fixed(1) else GridCells.Adaptive(minSize = 120.dp),
                         state = gridState,
                         modifier = Modifier.fillMaxSize().dragSelection(dragController) { id ->
                             if (state.busy) return@dragSelection
@@ -172,7 +177,12 @@ fun SmartFolderDetailScreen(
                         userScrollEnabled = !dragging,
                     ) {
                         items(state.items, key = { it.id }) { asset ->
-                            SmartFolderMediaCell(asset = asset, selecting = selecting, selected = asset.id in state.selected)
+                            val selected = asset.id in state.selected
+                            if (fileList) {
+                                SmartFolderFileRow(asset, selecting, selected)
+                            } else {
+                                SmartFolderMediaCell(asset, selecting, selected)
+                            }
                         }
                     }
                 }
@@ -265,6 +275,26 @@ fun SmartFolderDetailScreen(
             },
         )
     }
+}
+
+@Composable
+private fun SmartFolderFileRow(asset: MediaAsset, selecting: Boolean, selected: Boolean) {
+    ListItem(
+        headlineContent = { Text(asset.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = { Text(formatSize(LocalContext.current, asset.fileSize)) },
+        leadingContent = {
+            Icon(
+                when {
+                    selected -> Icons.Filled.CheckCircle
+                    selecting -> Icons.Outlined.RadioButtonUnchecked
+                    else -> MimeIcon.iconFor(MimeIcon.mimeFor(asset.fileName), asset.fileName)
+                },
+                contentDescription = null,
+                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        trailingContent = { SavedOnDeviceMark(asset.id) },
+    )
 }
 
 @Composable

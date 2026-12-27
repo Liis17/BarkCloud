@@ -70,7 +70,7 @@ def run(parity):
         text += parity.insert("FileHashes", FileId=seeded(number), Hash=f"hash{number % 5 if number % 7 in (1, 2, 5) else number}")
     parity.run_sql(text + """UPDATE "UploadedFiles" SET "CreatedAt" = date_trunc('hour', now()) - interval '1 hour' WHERE "Filename" LIKE '1%' AND "Type" = 2;""")
     dynamic("ListDynamicFolders")
-    for key in ("recent-media", "recent-docs", "large", "screenshots", "duplicate-media", "duplicate-files", "none"):
+    for key in ("recent-media", "recent-docs", "large", "screenshots", "duplicate-media", "duplicate-files", "unattached-files", "unattached-media", "none"):
         parity.pages(ME, "DynamicFolderApi", "ListDynamicFolderItems", (3, 4), f1="sys-" + key, f2=3)
     dynamic("ListDynamicFolderItems", f1="sys-duplicate-media", f5=2)
     rules = [

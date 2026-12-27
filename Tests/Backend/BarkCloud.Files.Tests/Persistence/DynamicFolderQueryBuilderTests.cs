@@ -131,7 +131,41 @@ public sealed class DynamicFolderQueryBuilderTests : IDisposable
         ids.Should().Contain(originalId).And.NotContain(variantId);
     }
 
-    private Guid AddFile(string uploadDevice, string? cameraMake, string? cameraModel, bool ready = true)
+    [Fact]
+    public async Task UnattachedFolders_SplitReadyOriginalsAndExcludeRootAndTrash()
+    {
+        var photo = AddFile("phone", null, null);
+        var video = AddFile("phone", null, null, kind: MediaKind.Video);
+        var document = AddFile("phone", null, null, kind: MediaKind.Document);
+        var audio = AddFile("phone", null, null, kind: MediaKind.Audio);
+        var other = AddFile("phone", null, null, kind: MediaKind.Other);
+        var root = AddFile("phone", null, null);
+        var trash = AddFile("phone", null, null, kind: MediaKind.Document);
+        AddFile("phone", null, null, ready: false);
+        _db.Context.CloudFileEntries.AddRange(
+            new CloudFileEntry { OwnerId = OwnerId, FileId = root, Name = "root.jpg" },
+            new CloudFileEntry { OwnerId = OwnerId, FileId = trash, Name = "trash.pdf", IsDeleted = true },
+            new CloudFileEntry { OwnerId = OwnerId + 1, FileId = photo, Name = "shared.jpg" });
+        await _db.Context.SaveChangesAsync();
+
+        var storage = new DynamicFolderStorage(_db.Context);
+        var folders = SystemDynamicFolders.All();
+        var grid = folders.Single(f => f.SystemKey == SystemDynamicFolders.KeyUnattachedMedia);
+        var list = folders.Single(f => f.SystemKey == SystemDynamicFolders.KeyUnattachedFiles);
+        grid.ViewMode.Should().Be(DfViewMode.Grid);
+        list.ViewMode.Should().Be(DfViewMode.List);
+        var media = await storage.ListItemsPage(OwnerId, grid.Criteria, Now, null, null, 10);
+        var files = await storage.ListItemsPage(OwnerId, list.Criteria, Now, null, null, 10);
+        media.Select(f => f.Id).Should().BeEquivalentTo(new[] { photo, video });
+        files.Select(f => f.Id).Should().BeEquivalentTo(new[] { document, audio, other });
+
+        _db.Context.CloudFileEntries.Add(new CloudFileEntry { OwnerId = OwnerId, FileId = photo, Name = "attached.jpg" });
+        await _db.Context.SaveChangesAsync();
+        (await storage.CountByCriteria(OwnerId, grid.Criteria, Now)).Should().Be(1);
+        (await storage.GetFirstItem(OwnerId, grid.Criteria, Now))!.Id.Should().Be(video);
+    }
+
+    private Guid AddFile(string uploadDevice, string? cameraMake, string? cameraModel, bool ready = true, MediaKind kind = MediaKind.Photo)
     {
         var fileId = Guid.NewGuid();
         _db.Context.UploadedFiles.Add(new UploadFile
@@ -140,7 +174,7 @@ public sealed class DynamicFolderQueryBuilderTests : IDisposable
             Uploaders = new List<long> { OwnerId },
             CreatedAt = Now,
             Type = UploadFileType.CloudFile,
-            MediaKind = MediaKind.Photo,
+            MediaKind = kind,
             Filename = $"{fileId}.jpg",
             UploadDeviceName = uploadDevice,
             Size = 1,
