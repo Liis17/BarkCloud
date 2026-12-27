@@ -133,6 +133,12 @@ impl Client {
         self.socket.peer_addr().ok().map(|address| address.ip().to_string())
     }
 
+    #[unconfined]
+    pub fn is_open(&self, id: u32) -> bool {
+        let sending = self.sending.lock();
+        !sending.is_closed && sending.streams.contains_key(&id)
+    }
+
     /// A streaming call can receive more requests before its response window opens.
     #[unconfined]
     fn send_part(&self, id: u32, first: bool, bytes: &[u8], end: bool) -> bool {

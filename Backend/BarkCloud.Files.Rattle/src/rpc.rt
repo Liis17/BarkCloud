@@ -104,6 +104,7 @@ pub fn call_with_errors(
     let mut fields = Request::new();
     let mut content = Vec::new();
     let mut block = Vec::new();
+    let mut headers_end_stream = false;
     loop {
         let mut read = 0usize;
         while let Some((kind, flags, id, payload)) = frame_at(&input, read) {
@@ -128,6 +129,10 @@ pub fn call_with_errors(
                 }
                 is_end = flags & frames::END_STREAM != 0;
             } else if id == STREAM && (kind == frames::HEADERS || kind == frames::CONTINUATION) {
+                // END_STREAM belongs to HEADERS even when CONTINUATION ends the block.
+                if kind == frames::HEADERS {
+                    headers_end_stream = flags & frames::END_STREAM != 0;
+                }
                 if let Some(part) = frames::unpad(payload, if kind == frames::HEADERS { flags } else { 0 }, true) {
                     block.extend_from_slice(part);
                 }
@@ -136,7 +141,7 @@ pub fn call_with_errors(
                         return Err(failed(UNAVAILABLE, "The response is malformed."));
                     }
                     block.clear();
-                    is_end = fields.get("grpc-status").is_some();
+                    is_end = headers_end_stream || fields.get("grpc-status").is_some();
                 }
             }
             if is_end {
@@ -198,7 +203,15 @@ fn percent_decode(text: &str) -> String {
 fn finish(fields: &Request, content: &[u8], errors: &[Refusal]) -> Result<Vec<u8>, Failure> {
     let status = match fields.get("grpc-status") {
         Some(status) => status.parse::<u8>().unwrap_or(2),
-        None => 2,
+        // gRPC's HTTP status mapping applies only when grpc-status is absent.
+        None => match fields.get(":status") {
+            Some("400") => 13,
+            Some("401") => 16,
+            Some("403") => 7,
+            Some("404") => 12,
+            Some("429" | "502" | "503" | "504") => UNAVAILABLE,
+            _ => 2,
+        },
     };
     if status != 0 {
         if let Some(code) = fields.get("x-error-code") {

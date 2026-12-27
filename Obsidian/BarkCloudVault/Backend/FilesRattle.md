@@ -2,6 +2,8 @@
 
 Parent: [[Index]] · See also: [[Backend/Files]] · [[Backend/VideoVariants]]
 
+Общий клиент `src/rpc.rt` завершает вызов по HTTP/2 `END_STREAM`, в том числе при разделении заголовков на несколько кадров. Если `grpc-status` отсутствует, клиент преобразует HTTP-статус в ошибку gRPC. Очередь Files пропускает отменённые запросы перед запуском обработчика. Эти сценарии проверяет `tests/rpc_transport.sh`.
+
 Общий клиент RabbitMQ в `src/amqp.rt` используют Files, Users, Identity и Notification на Rattle. При согласовании AMQP он выбирает меньший из лимитов каналов брокера и клиента (2047). Если брокер передал 0, действует лимит клиента. Проверка в `Backend/BarkCloud.Identity.Rattle/tests/outbox.py` воспроизводит предложение 256 каналов.
 
 `Backend/BarkCloud.Files.Rattle/` — отдельный эксперимент для Linux x86-64. В Compose по умолчанию работает .NET. Отдельный образ публикует [[Platform/CI#Образы Rattle|CI]]. Контейнер запускает сервис и tools.sh под tini от UID 1654. `src/api.rt` сопоставляет RPC из `Shared/BarkCloud.Proto/files_api.proto` с обработчиками и политиками, `src/web.rt` обслуживает загрузку частей и скачивание. Сервис работает с PostgreSQL, S3 и RabbitMQ. При старте `src/main.rt` вызывает `db::migrate`, для сравнений нужны отдельные тестовые базы.
