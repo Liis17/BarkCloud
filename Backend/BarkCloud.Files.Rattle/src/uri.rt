@@ -108,7 +108,7 @@ impl Uri {
         self.is_plain() || self.scheme.as_str() == "https"
     }
 
-    /// Whether it is an address that needs no TLS, which is all that our clients speak.
+    /// Whether it is an address that needs no TLS, as opposed to HTTPS.
     pub fn is_plain(&self) -> bool {
         self.scheme.as_str() == "http"
     }

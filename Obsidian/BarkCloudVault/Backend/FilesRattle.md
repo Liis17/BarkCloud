@@ -9,3 +9,5 @@ Parent: [[Index]] · See also: [[Backend/Files]] · [[Backend/VideoVariants]]
 `src/variants.rt` при включённом `VideoVariants:Enabled` получает аренду в PostgreSQL, вызывает `cloud-transcoder` через HTTP и сохраняет AV1-варианты. Поколение аренды проверяется перед записью. Незавершённая загрузка остаётся в `VideoTranscodeStates` до сверки регистрации блоба и очистки в S3. Нужны общий каталог с транскодером и `TRANSCODER_TOKEN`.
 
 `build.sh` использует готовый компилятор с флагом `--unproved`. `tests/parity.py` сравнивает ответы и состояние тестовых баз .NET и Rattle. Набор `media` запускается отдельно и требует ffmpeg.
+
+Для HTTPS в S3 скрипт start.sh запускает tls.py (Python 3.12, системные CA) на случайном порту 127.0.0.1 и передаёт FILES_TLS_PORT процессу Files. Подпись SigV4 и HTTP остаются в Rattle. До передачи запроса проверяются цепочка сертификата и имя узла. HTTP-профили подключаются напрямую. Для локального запуска с HTTPS используйте start.sh с бинарником service. Проверка из Backend/BarkCloud.Files.Rattle — `bash tests/s3_tls.sh /path/to/rattle` (Linux, Python 3.12 и openssl).

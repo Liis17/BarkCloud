@@ -152,13 +152,11 @@ impl Profile {
     /// The address to connect to, and the head of the request.
     #[unconfined]
     fn sign(&self, call: Call<'_>, size: Option<i64>, payload: &str) -> Result<(String, String), Failure> {
-        let uri = match Uri::parse(&self.endpoint) {
-            Ok(uri) if uri.is_plain() => uri,
-            _ => {
-                let message = format!("S3 endpoint {} needs TLS, which is not supported.", self.endpoint);
-                return Err(Failure::Other(message));
-            }
-        };
+        let uri = Uri::parse(&self.endpoint).map_err(|err| Failure::Other(err.to_string()))?;
+        if !uri.is_web() { return Err(Failure::Other("Invalid S3 endpoint scheme".to_string())); }
+        let mut address = uri.address();
+        if !uri.is_plain() && !self.has_path_style { address = format!("{}.{address}",self.bucket); }
+        if !uri.is_plain() { address = format!("https://{address}"); }
         let base = text::trim_slashes(uri.path());
         let (host, mut path) = if self.has_path_style {
             (uri.authority(), format!("{base}/{}", self.bucket))
@@ -227,7 +225,7 @@ impl Profile {
             head.push_str(&format!("content-length: {size}\r\n"));
         }
         head.push_str("\r\n");
-        Ok((uri.address(), head))
+        Ok((address, head))
     }
 }
 

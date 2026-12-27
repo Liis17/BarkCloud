@@ -11,5 +11,8 @@ EOF
 chmod +x "$sdk/build/rattle"
 tar -xzf .github/rattle/library.tar.gz -C "$sdk"
 bash "$1" "$sdk" "$sdk/service" -O3 --whole-program
+if [[ -n ${2:-} ]]; then
+  bash "$2" "$sdk"
+fi
 install -m 755 "$sdk/service" publish/service
 cp .github/rattle/{LICENSE,NOTICE,NOTICE.rattle} publish/
