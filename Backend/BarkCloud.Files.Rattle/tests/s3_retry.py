@@ -16,6 +16,7 @@ responses = {
     "GET 00000000-0000-0000-0000-000000000006": [503, 200],
     "GET 00000000-0000-0000-0000-000000000007": ["long"],
     "GET buffered": ["truncated", 200],
+    "GET trailer": ["missing-trailer-end"],
     "GET range": ["disconnect", 206],
     "HEAD head": [408, 200],
     "HEAD missing": [404],
@@ -47,6 +48,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         result = sequence[calls[key] - 1]
         if result == "disconnect":
+            return
+        if result == "missing-trailer-end":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"3\r\nabc\r\n0\r\n")
             return
         status = result if isinstance(result, int) else 200
         data = b"abc" if status in (200, 206) else b""

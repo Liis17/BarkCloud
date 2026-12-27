@@ -7,9 +7,15 @@ from pathlib import Path
 context = ssl.create_default_context()
 
 
-async def copy(reader, writer):
+async def copy(reader, writer, tls=None):
     while data := await reader.read(65536):
-        writer.write(data)
+        writer.write(data if tls is None else len(data).to_bytes(4, "big") + data)
+        await writer.drain()
+    if tls is not None:
+        # asyncio also signals EOF on a TCP FIN without close_notify. Only confirm
+        # a clean end to Files if the TLS shutdown handshake actually completed.
+        tls.unwrap()
+        writer.write(bytes(4))
         await writer.drain()
 
 
@@ -26,10 +32,13 @@ async def tunnel(reader, writer):
             upstream, remote = await asyncio.open_connection(
                 host, int(port), ssl=context, server_hostname=host
             )
-        # No HTTP headers or credentials before a verified handshake.
-        writer.write(b"\x01")
+        # Version 2 frames the response only. No credentials before a verified handshake.
+        tls = remote.get_extra_info("ssl_object")
+        if tls is None:
+            raise OSError("Missing TLS session")
+        writer.write(b"\x02")
         await writer.drain()
-        tasks = [asyncio.create_task(copy(reader, remote)), asyncio.create_task(copy(upstream, writer))]
+        tasks = [asyncio.create_task(copy(reader, remote)), asyncio.create_task(copy(upstream, writer, tls))]
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         # S3 may reject a PUT before consuming the body. Let its response drain.
         if tasks[0] in done and tasks[0].exception() and tasks[1] in pending:
