@@ -18,6 +18,8 @@ jobs:
         run: |
           for service in Configuration Files Users Transcoder Notification Identity; do
             dir="Backend/BarkCloud.$service.Rattle"
-            bash .github/rattle/build.sh "$dir/build.sh"
+            test_script=""
+            if [[ "$service" == Files ]]; then test_script="$dir/tests/s3_tls.sh"; fi
+            bash .github/rattle/build.sh "$dir/build.sh" "$test_script"
             docker build -f "$dir/Dockerfile" -t "barkcloud-${service,,}-rattle:check" .
           done

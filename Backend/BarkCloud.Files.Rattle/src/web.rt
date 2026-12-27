@@ -300,6 +300,7 @@ fn send_file(app: &App, stream: &mut Stream, download: Download, is_last: bool) 
     head.push_str(if is_last { "Connection: close\r\n\r\n" } else { "\r\n" });
     // The head goes out together with the first bytes.
     let mut space = vec![0u8; COPY_SIZE.min(usize::try_from(size).unwrap_or(0).max(1)).saturating_add(head.len())];
+    let mut remaining = size;
     let mut start = head.len();
     if let Some(place) = space.get_mut(..start) {
         place.copy_from_slice(head.as_bytes());
@@ -315,6 +316,8 @@ fn send_file(app: &App, stream: &mut Stream, download: Download, is_last: bool) 
             },
             None => 0,
         };
+        remaining = remaining.saturating_sub(i64::try_from(count).unwrap_or(i64::MAX));
+        if remaining < 0 || (count == 0 && remaining != 0) { return false; }
         let filled = start.saturating_add(count);
         if filled > 0 && !stream.send(space.get(..filled).unwrap_or(&[])) {
             return false;
