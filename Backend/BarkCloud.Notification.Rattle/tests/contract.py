@@ -55,10 +55,16 @@ class SMTP(socketserver.StreamRequestHandler):
                 cmd = line.split()[0].upper()
                 server.commands.append(cmd)
                 if cmd in (b"HELO", b"EHLO"):
-                    sock.sendall(b"250-localhost\r\n")
-                    if server.mode in ("starttls", "broken", "refused") and not isinstance(
-                        sock, ssl.SSLSocket
+                    if (server.mode == "helo" and cmd == b"EHLO") or (
+                        server.mode == "tls-helo" and isinstance(sock, ssl.SSLSocket)
                     ):
+                        sock.sendall(b"502 Not implemented\r\n")
+                        continue
+                    sock.sendall(b"250-localhost\r\n")
+                    offer_tls = server.mode in ("starttls", "broken", "refused", "fallback", "tls-helo") or (
+                        server.mode == "lost-tls" and b"AUTH" not in server.commands
+                    )
+                    if offer_tls and not isinstance(sock, ssl.SSLSocket):
                         sock.sendall(b"250-STARTTLS\r\n")
                     if server.mode == "login":
                         sock.sendall(b"250-AUTH LOGIN\r\n")
@@ -75,7 +81,10 @@ class SMTP(socketserver.StreamRequestHandler):
                     secure()
                 elif cmd == b"AUTH":
                     parts = line.split()
-                    if server.mode == "login" and parts[1] == b"LOGIN":
+                    if server.mode in ("fallback", "lost-tls") and parts[1] == b"PLAIN":
+                        sock.sendall(b"535 Rejected\r\n")
+                        continue
+                    if server.mode in ("login", "fallback") and parts[1] == b"LOGIN":
                         sock.sendall(b"334 VXNlcm5hbWU6\r\n")
                         user = base64.b64decode(self.rfile.readline())
                         sock.sendall(b"334 UGFzc3dvcmQ6\r\n")
@@ -96,6 +105,11 @@ class SMTP(socketserver.StreamRequestHandler):
                         sock.sendall(b"535 Rejected\r\n")
                     else:
                         sock.sendall(b"235 OK\r\n")
+                elif cmd == b"RCPT" and server.mode == "idn":
+                    if line.strip() == b"RCPT TO:<recipient@xn--80a1acny.xn--p1ai>":
+                        sock.sendall(b"250 OK\r\n")
+                    else:
+                        sock.sendall(b"550 ASCII address required\r\n")
                 elif cmd == b"DATA":
                     sock.sendall(b"354 Send\r\n")
                     data = bytearray()
@@ -103,11 +117,19 @@ class SMTP(socketserver.StreamRequestHandler):
                         if row == b".\r\n":
                             break
                         data.extend(row)
+                    if server.mode == "rejected":
+                        sock.sendall(b"554 Rejected\r\n")
+                        continue
                     server.messages.put(
                         (isinstance(sock, ssl.SSLSocket), BytesParser(policy=policy.default).parsebytes(data))
                     )
+                    if server.mode == "term":
+                        assert server.release.wait(5)
                     sock.sendall(b"250 Accepted\r\n")
                 elif cmd == b"QUIT":
+                    if server.mode == "silent":
+                        self.rfile.read(1)
+                        return
                     sock.sendall(b"221 Bye\r\n")
                     return
                 else:
@@ -177,13 +199,15 @@ def service(binary, url, ca):
             *[f"{k}={v}" for k, v in env.items()],
             "bash",
             "-c",
-            'bash ../BarkCloud.Notification.Rattle/run.sh "$1" & pid=$!; read -r line; kill "$pid"; wait "$pid"',
+            'bash ../BarkCloud.Notification.Rattle/run.sh "$1" & pid=$!; read -r line; kill "$pid"; echo TERM; wait "$pid"',
             "bash",
             binary,
         ]
         if os.name == "nt":
             command = ["wsl", "-d", "rattle", "--exec", *command]
-        process = subprocess.Popen(command, cwd=BACKEND / "BarkCloud.Notification", stdin=subprocess.PIPE)
+        process = subprocess.Popen(
+            command, cwd=BACKEND / "BarkCloud.Notification", stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
     try:
         yield process
     finally:
@@ -234,6 +258,7 @@ def run(
         server.commands = []
         server.auth = auth
         server.messages = queue.Queue()
+        server.release = threading.Event()
         server.tls = tls
         server.mode = mode
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -262,12 +287,18 @@ def run(
                     time.sleep(0.1)
                 results = []
                 if success:
-                    for kind in range(1, 11 if all_templates else 2):
-                        publish(channel, kind)
-                        encrypted, msg = server.messages.get(timeout=12)
-                        assert encrypted == (mode not in ("plain", "login"))
+                    kinds = range(1, 11) if all_templates else (1, 2) if mode == "silent" else (1,)
+                    for kind in kinds:
+                        publish(channel, kind, "recipient@почта.рф" if mode == "idn" else TO)
+                        encrypted, msg = server.messages.get(timeout=5 if mode == "silent" else 12)
+                        if mode == "term":
+                            proc.stdin.close()
+                            assert proc.stdout.readline().strip() == b"TERM"
+                            server.release.set()
+                        assert encrypted == (mode in ("starttls", "implicit", "fallback"))
+                        expected_to = "recipient@xn--80a1acny.xn--p1ai" if mode == "idn" else TO
                         assert (
-                            msg["To"].addresses[0].addr_spec == TO
+                            msg["To"].addresses[0].addr_spec == expected_to
                             and msg["From"].addresses[0].addr_spec == SENDER
                         )
                         assert str(msg["Subject"]).rstrip() == TITLE.rstrip(), msg["Subject"]
@@ -275,6 +306,10 @@ def run(
                         html = msg.get_content().replace("\r\n", "\n").strip()
                         results.append(html)
                     assert (b"AUTH" in server.commands) == auth
+                    if mode == "fallback":
+                        assert server.commands.count(b"AUTH") == 2
+                    if mode == "helo":
+                        assert b"HELO" in server.commands
                     if binary != "dotnet" and all_templates:
                         key = publish(channel, 1, message_type="Different")
                         assert receive(channel, QUEUE + "_skipped")[0]["messageId"] == key
@@ -297,9 +332,17 @@ def run(
                         "urn:message:MassTransit:Fault[[BarkCloud.Shared.Queue.Notifications:Notification]]",
                         "urn:message:MassTransit:Fault",
                     ]
-                    assert server.messages.empty() and b"AUTH" not in server.commands
-                # Give SMTP QUIT and the broker ACK time to finish before terminating the process.
-                mq.sleep(0.3)
+                    assert server.messages.empty()
+                    assert server.commands.count(b"AUTH") == (1 if mode == "lost-tls" else 0)
+                if binary == "dotnet":
+                    mq.sleep(0.3)
+            if binary != "dotnet":
+                end = time.monotonic() + 5
+                while (state := channel.queue_declare(QUEUE, passive=True).method).consumer_count:
+                    assert time.monotonic() < end
+                    mq.sleep(0.05)
+                assert state.message_count == 0, "Delivery requeued on shutdown"
+                assert channel.queue_declare(QUEUE + "_error", passive=True).method.message_count == 0
             print(binary, mode, insecure, auth, "sent" if success else "rejected", len(results), flush=True)
             return results
 
@@ -338,6 +381,15 @@ def main():
         assert original == actual, [n for n, (x, y) in enumerate(zip(original, actual), 1) if x != y]
         run(binary, protoc, tls, auth=False)
         run(binary, protoc, tls, mode="login")
+        run(binary, protoc, tls, mode="fallback", insecure=False, ca=cert)
+        run(binary, protoc, tls, mode="lost-tls", success=False)
+        run(binary, protoc, tls, mode="idn")
+        run(binary, protoc, tls, mode="helo", auth=False)
+        run(binary, protoc, tls, mode="helo", auth=False, insecure=False, success=False)
+        run(binary, protoc, tls, mode="tls-helo", success=False)
+        run(binary, protoc, tls, mode="rejected", auth=False, success=False)
+        run(binary, protoc, tls, mode="silent")
+        run(binary, protoc, tls, mode="term")
         run(binary, protoc, tls, mode="starttls")
         run(binary, protoc, tls, mode="implicit")
         run(binary, protoc, tls, mode="starttls", insecure=False, ca=cert)
