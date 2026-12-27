@@ -203,7 +203,16 @@ impl Profile {
                 names.push(';');
             }
             names.push_str(name);
-            canonical.push_str(&format!("{name}:{value}\n"));
+            // SigV4 compresses runs of spaces in the signature, not in the stored metadata.
+            canonical.push_str(name);
+            canonical.push(':');
+            let mut first = true;
+            for word in value.split_whitespace() {
+                if !first { canonical.push(' '); }
+                canonical.push_str(word);
+                first = false;
+            }
+            canonical.push('\n');
             head.push_str(&format!("{name}: {value}\r\n"));
         }
 
@@ -473,6 +482,23 @@ impl Storage {
             self.pool.keep(reply);
             return Err(refused(status, &content));
         }
+        if let Some((start, end)) = range {
+            let expected = format!("bytes {start}-");
+            let last = reply.head.get("content-range")
+                .and_then(|value| value.strip_prefix(expected.as_str()))
+                .and_then(|rest| rest.split_once("/"))
+                .and_then(|(last, _)| text::parse_digits(last));
+            let Some(last) = last else { return Err(Failure::Lost("Invalid S3 Content-Range".to_string())); };
+            let size = last.saturating_sub(start).saturating_add(1);
+            if reply.status != 206 || last < start || last > end
+                || reply.head.length().is_some_and(|length| length != size) {
+                return Err(Failure::Lost("S3 did not return the requested byte range".to_string()));
+            }
+            // The body reader already tracks the wire framing. Expose the decoded size to the download handler.
+            if reply.head.length().is_none() {
+                reply.head.headers.push(("content-length".to_string(),size.to_string()));
+            }
+        }
         Ok(reply)
     }
 
@@ -557,6 +583,7 @@ impl Storage {
                 });
             }
             match next_page(&xml, "NextPartNumberMarker") {
+                Some(next) if next.is_empty() || next == marker => return Err(Failure::Lost("Invalid S3 part marker".to_string())),
                 Some(next) => marker = next,
                 None => break,
             }
@@ -579,10 +606,11 @@ impl Storage {
         let call = Call { method: "POST", key, query: &[("uploadId", upload)], headers: &headers };
         let answer = self.run(profile, call, xml.as_bytes())?;
         // This operation may report an error after it has already sent a status of 200.
-        if answer.contains("<Error>") {
+        if answer.contains("<Error>") || answer.contains("<Error ") {
             return Err(refused(500, answer.as_bytes()));
         }
-        Ok(element(&answer, "ETag").unwrap_or(String::new()))
+        element(&answer, "ETag").filter(|tag| !tag.trim().is_empty())
+            .ok_or(Failure::Lost("S3 did not confirm multipart completion with an ETag".to_string()))
     }
 
     #[unconfined]
@@ -628,6 +656,7 @@ impl Storage {
                 total = total.saturating_add(number(&object, "Size"));
             }
             match next_page(&xml, "NextContinuationToken") {
+                Some(next) if next.is_empty() || next == token => return Err(Failure::Lost("Invalid S3 listing token".to_string())),
                 Some(next) => token = next,
                 None => return Ok(total),
             }

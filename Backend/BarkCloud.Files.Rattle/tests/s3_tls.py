@@ -14,6 +14,13 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_PUT(self):
+        if self.path == "/bucket/multipart?partNumber=1&uploadId=a%2B%2F%3D":
+            assert self.rfile.read(int(self.headers["Content-Length"])) == b"aaaaa"
+            self.send_response(200)
+            self.send_header("ETag", "part")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         assert self.path == "/bucket/dir/a%20b.jpg"
         assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=fixture/")
         assert self.headers["Host"] == f"localhost:{self.server.server_port}"
@@ -23,12 +30,42 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def xml(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/bucket/multipart?uploads=":
+            assert "x-amz-meta-original-filename" not in self.headers
+            self.server.responses = iter([
+                b'<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Message>failed</Message></Error>',
+                b"<CompleteMultipartUploadResult/>",
+                b"<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
+            ])
+            return self.xml(b"<InitiateMultipartUploadResult><UploadId>a+/=</UploadId></InitiateMultipartUploadResult>")
+        assert self.path == "/bucket/multipart?uploadId=a%2B%2F%3D"
+        assert b"<PartNumber>1</PartNumber>" in body
+        return self.xml(next(self.server.responses))
+
     def do_GET(self):
+        if self.path == "/bucket/multipart?uploadId=a%2B%2F%3D":
+            return self.xml(b"<ListPartsResult><Part><PartNumber>1</PartNumber><Size>5</Size><ETag>part</ETag></Part></ListPartsResult>")
+        if self.path == "/bucket/ignored":
+            return self.xml(b"full object")
         data = self.server.data
         if "Range" in self.headers:
-            assert self.headers["Range"] == "bytes=3-7"
+            assert self.headers["Range"] == ("bytes=3-10" if self.path == "/bucket/short" else "bytes=3-7")
             data = data[3:8]
             self.send_response(206)
+            total = 8 if self.path == "/bucket/short" else len(self.server.data)
+            self.send_header("Content-Range", f"bytes 3-7/{total}")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"5\r\n" + data + b"\r\n0\r\n\r\n")
+            return
         else:
             self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -80,4 +117,4 @@ with tempfile.TemporaryDirectory() as folder:
                         worker.terminate()
                         worker.wait(timeout=5)
             server.shutdown()
-print("S3 HTTP, verified TLS, PUT, GET, Range, untrusted CA and hostname mismatch passed")
+print("S3 HTTP, verified TLS, PUT, GET, chunked Range, multipart, untrusted CA and hostname mismatch passed")
