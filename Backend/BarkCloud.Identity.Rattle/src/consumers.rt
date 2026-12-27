@@ -1,0 +1,123 @@
+//! Identity's MassTransit endpoint, sharing one confirmed RabbitMQ link with the notification outbox.
+use crate::amqp::{Delivery,Input,Link,Outgoing,Settings};
+use crate::{clock,config,id,log,outbox,passkeys};
+use crate::config::Config;
+use crate::failure::Failure;
+use crate::json::Json;
+use crate::pg::{Connection,Parameter};
+use crate::service::Service;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const QUEUE: &str = "user-deleted-identity";
+const DELETED: &str = "BarkCloud.Shared.Queue.Users:UserDeleted";
+// The provisioned account may write both side queues but may only bind its bus exchanges.
+const SKIPPED: &str = "bark-identity-bus-4dda7cf908fa46d5b553378ceba33182_skipped";
+const ERROR: &str = "bark-identity-bus-4dda7cf908fa46d5b553378ceba33182_error";
+
+#[unconfined]
+fn connect(settings: &Settings) -> Result<Input,Failure> {
+    let mut input = Input::open(settings)?;
+    input.declare_exchange(outbox::EMAIL)?;
+    input.declare_exchange(outbox::BASE)?;
+    input.bind_exchange(outbox::BASE,outbox::EMAIL)?;
+    input.declare_queue(QUEUE)?;
+    input.declare_bound_queue(&format!("{QUEUE}_skipped"),SKIPPED)?;
+    input.declare_bound_queue(&format!("{QUEUE}_error"),ERROR)?;
+    input.declare_exchange(DELETED)?;
+    input.bind_exchange(QUEUE,DELETED)?;
+    input.consume(2,QUEUE,1)?;
+    Ok(input)
+}
+
+#[unconfined]
+fn cleanup(service: &Service, user: i64) -> Result<(),Failure> {
+    let mut pg = Connection::open(&service.database)?;
+    passkeys::lock(&mut pg,user)?;
+    let now = clock::now();
+    pg.execute(r#"DELETE FROM "RevokedSessions" WHERE "ExpiresAt"<=$1"#,&[Parameter::Time(now)])?;
+    pg.execute(r#"WITH removed AS (DELETE FROM "RefreshTokens" WHERE "UserId"=$1 RETURNING "DeviceId","Id")
+        INSERT INTO "RevokedSessions" ("UserId","DeviceId","RevokedAt","ExpiresAt","MaxSessionId")
+        SELECT $1,"DeviceId",$2,$3,max("Id") FROM removed GROUP BY "DeviceId""#,
+        &[Parameter::Long(user),Parameter::Time(now),Parameter::Time(now+service.sessions.lifetime)])?;
+    let owner = [Parameter::Long(user)];
+    pg.push(r#"DELETE FROM "UserPasswords" WHERE "UserId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "AuthUserProperties" WHERE "UserId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "ResetPasswords" WHERE "UserId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "ConfirmationCodes" WHERE "OwnerId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "ReauthPermissions" WHERE "UserId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "WebAuthnChallenges" WHERE "UserId"=$1"#,&owner);
+    pg.push(r#"DELETE FROM "WebAuthnCredentials" WHERE "UserId"=$1"#,&owner);
+    pg.finish()?;
+    pg.commit()?;
+    service.metrics.increment("accounts_cleaned_identity");
+    Ok(())
+}
+
+#[unconfined]
+fn aside(link: &Link, exchange: &str, raw: &str) -> Result<(),Failure> {
+    link.publish(&[Outgoing { exchange:exchange.to_string(), content_type:"application/vnd.masstransit+json".to_string(),
+        message_id:id::show(id::new()), headers:Vec::new(), body:raw.to_string() }])
+}
+
+#[unconfined]
+fn handle(service: &Service, link: &Link, delivery: &Delivery) -> Result<(),Failure> {
+    let raw = String::from_utf8_lossy(&delivery.body).to_string();
+    let Some(envelope) = Json::parse(&raw) else { return aside(link,ERROR,&raw); };
+    let kind = format!("urn:message:{DELETED}");
+    if !envelope.get("messageType").items().iter().any(|t| t.text()==kind.as_str()) {
+        return aside(link,SKIPPED,&raw);
+    }
+    let Some(user) = envelope.get("message").get("userId").long().filter(|value| *value>0) else {
+        return aside(link,ERROR,&raw);
+    };
+    service.metrics.increment("rabbitmq_events_consumed");
+    service.metrics.increment("user_deleted_received");
+    if let Err(error) = cleanup(service,user) {
+        log::error("UserDeleted",&error.message());
+        return aside(link,ERROR,&raw);
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn start(service: &Arc<Service>, config: &Config) {
+    let settings = if config::variable("IDENTITY_PRODUCTION").as_deref()==Some("true") {
+        Settings { host:config.text("RabbitMQ:Host"), port:config.text("RabbitMQ:Port").parse::<u16>().unwrap_or(5672),
+            username:config.text("RabbitMQ:Username"), password:config.text("RabbitMQ:Password"),
+            virtual_host:config.text("RabbitMQ:VirtualHost") }
+    } else {
+        let Some(port) = config::variable("IDENTITY_TEST_AMQP_PORT").and_then(|p| p.parse::<u16>().ok()) else { return; };
+        Settings { host:"127.0.0.1".to_string(), port, username:"fixture".to_string(),password:"fixture".to_string(),virtual_host:"/".to_string() }
+    };
+    let app = service.clone();
+    thread::spawn_detached_with_stack(1048576,move || loop {
+        match connect(&settings) {
+            Ok(mut input) => {
+                let timer = input.link.clone();
+                thread::spawn_detached_with_stack(262144,move || {
+                    while !timer.is_closed() {
+                        thread::sleep(Duration::from_secs(20));
+                        if !timer.is_closed() { timer.beat(); }
+                    }
+                });
+                let link = input.link.clone();
+                outbox::start(app.clone(),link.clone());
+                let failure = input.run(|delivery| {
+                    let instance = app.clone();
+                    let channel = link.clone();
+                    thread::spawn_detached_with_stack(1048576,move || {
+                        match handle(&instance,&channel,&delivery) {
+                            Ok(()) => channel.acknowledge(&delivery),
+                            Err(_) => channel.close(),
+                        }
+                    });
+                });
+                log::warning("IdentityBus",&failure.message());
+            }
+            Err(error) => log::warning("IdentityBus",&error.message()),
+        }
+        thread::sleep(Duration::from_secs(5));
+    });
+}

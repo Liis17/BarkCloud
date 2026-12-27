@@ -9,7 +9,6 @@ use std::env;
 use std::thread;
 use std::time::Duration;
 
-const USERS: i32 = 2;
 const MAX_ATTEMPTS: i32 = 5;
 const DEFAULTS: [(&str, &str); 2] = [
     ("RunSettings:Port", "57004"),
@@ -56,7 +55,7 @@ impl Config {
     }
 
     #[unconfined]
-    fn load(&mut self) -> Result<(), String> {
+    fn load(&mut self, service: i32) -> Result<(), String> {
         let address = match variable("CONFIGURATION_SERVICE_URL") {
             Some(address) => address,
             None => self.text("ConfigurationServiceAddr"),
@@ -68,7 +67,7 @@ impl Config {
         source.wait(&address)?;
 
         let mut request = Message::new();
-        request.int(1, USERS);
+        request.int(1, service);
         let answer = source.ask("GetConfiguration", request, 100).map_err(|failure| failure.message())?;
         let Some(answer) = Arguments::read(&answer) else { return Err("GetConfiguration: malformed".to_string()) };
         for item in answer.all(1) {
@@ -115,7 +114,7 @@ impl Source {
                 Err(Failure::Status(DEADLINE_EXCEEDED, _)) => "DeadlineExceeded",
                 Err(failure) => {
                     return Err(format!(
-                        "[Users] Проверка готовности Configuration ({address}) завершилась ошибкой: {}. \
+                        "Проверка готовности Configuration ({address}) завершилась ошибкой: {}. \
                          Проверьте bootstrap-ключ и версию Configuration.",
                         failure.message()
                     ));
@@ -123,7 +122,7 @@ impl Source {
             };
             if attempt == MAX_ATTEMPTS {
                 return Err(format!(
-                    "[Users] Configuration ({address}) не готов после {MAX_ATTEMPTS} проверок. \
+                    "Configuration ({address}) не готов после {MAX_ATTEMPTS} проверок. \
                      Последняя причина: {reason}."
                 ));
             }
@@ -141,10 +140,10 @@ impl Source {
 
 /// The error is what the original writes to the log before it stops.
 #[unconfined]
-pub fn load() -> Result<Config, String> {
+pub fn load(service: i32, local: bool) -> Result<Config, String> {
     let mut config = Config::new();
-    if variable("USERS_TEST_LOCAL").as_deref() != Some("1") {
-        config.load()?;
+    if !local {
+        config.load(service)?;
     }
     if let Some(port) = variable("SERVICE_PORT") && text::parse_int(&port).is_some_and(|p| p > 0) {
         config.set("RunSettings:Port", &port);

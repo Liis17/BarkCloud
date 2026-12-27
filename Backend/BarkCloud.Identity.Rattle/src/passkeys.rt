@@ -1,0 +1,146 @@
+use crate::{clock, crypto, id, log};
+use crate::failure::{Failure, Refusal};
+use crate::json::Json;
+use crate::pg::{Connection, Parameter};
+use crate::proto::{Arguments, Message};
+use crate::sessions::Sessions;
+
+pub const REQUIRED: Refusal = Refusal { code: "2C87D75D-F786-4BE8-B928-94C3EA4D7E72", message: "Требуется повторная аутентификация" };
+pub const EXPIRED: Refusal = Refusal { code: "B8E4D3F2-1C5A-4B7E-9F3D-2E6C4A8B0D15", message: "Сессия подтверждения ключа истекла, повторите попытку" };
+pub const INVALID: Refusal = Refusal { code: "C9F5E4A3-2D6B-4C8F-A04E-3F7D5B9C1E26", message: "Не удалось проверить ключ безопасности" };
+
+// Same transaction-scoped lock as IdentityOwnerLock in .NET. The worker rolls back on any error.
+#[unconfined]
+pub fn lock(pg: &mut Connection, user: i64) -> Result<(), Failure> {
+    pg.begin();
+    pg.query("SELECT pg_advisory_xact_lock($1)", &[Parameter::Long(user)])?;
+    Ok(())
+}
+
+#[unconfined]
+fn claim(pg: &mut Connection, user: i64, sid: i64, token: &str, credential: Option<i64>, challenge: Option<id::Id>) -> Result<(id::Id, i64), Failure> {
+    if token.is_empty() { return Err(Failure::Refused(REQUIRED)); }
+    let hash = crypto::sha256(token.as_bytes());
+    let rows = pg.query(r#"UPDATE "ReauthPermissions" SET "Status"=$7, "WebAuthnChallengeId"=$8
+        WHERE "PermissionTokenHash"=$1 AND "UserId"=$2 AND "SessionId"=$3 AND "Action"=$4
+        AND "CredentialId" IS NOT DISTINCT FROM $5 AND "Status"=2 AND "ExpiresAt">$6
+        AND "SecurityStateVersion"=coalesce((SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$2 LIMIT 1),0)
+        AND EXISTS(SELECT 1 FROM "RefreshTokens" WHERE "UserId"=$2 AND "Id"=$3 AND "ExpiresAt">$6)
+        RETURNING "Id","SecurityStateVersion""#,
+        &[Parameter::Bytes(&hash),Parameter::Long(user),Parameter::Long(sid),Parameter::Int(if credential.is_some() { 2 } else { 1 }),
+          Parameter::OptionalLong(credential),Parameter::Time(clock::now()),Parameter::Int(if challenge.is_some() { 3 } else { 4 }),
+          Parameter::OptionalId(challenge)])?;
+    if rows.len() != 1 { return Err(Failure::Refused(REQUIRED)); }
+    let mut row = rows.row(0);
+    Ok((row.id(), row.long()))
+}
+
+#[unconfined]
+pub fn run(pg: &mut Connection, sessions: &Sessions, method: &str, user: i64, sid: Option<i64>, args: &Arguments) -> Result<Message, Failure> {
+    if method == "identity.IdentityApi/CompleteWebAuthnRegistration" {
+        return complete(pg, sessions, user, sid.ok_or(Failure::Refused(EXPIRED))?, args);
+    }
+    let sid = sid.ok_or(Failure::Refused(REQUIRED))?;
+    if method == "identity.IdentityApi/CompleteReauthentication" { return crate::reauth::complete(pg,sessions,user,sid,args); }
+    if method == "identity.IdentityApi/RemoveWebAuthnCredential" {
+        let credential = args.text(1).trim().parse::<i64>().map_err(|_| Failure::Refused(REQUIRED))?;
+        lock(pg, user)?;
+        claim(pg, user, sid, args.text(2), Some(credential), None)?;
+        if pg.execute(r#"DELETE FROM "WebAuthnCredentials" WHERE "UserId"=$1 AND "Id"=$2"#,
+            &[Parameter::Long(user),Parameter::Long(credential)])? != 1 { return Err(Failure::Refused(REQUIRED)); }
+        pg.commit()?;
+        log::info("Identity", &format!("Removed passkey {credential} for user {user}"));
+        return Ok(Message::new());
+    }
+    let mut request = Message::new();
+    request.long(1, user);
+    let reply = sessions.request("GetById", request)?;
+    let info = Arguments::read(&reply).and_then(|a| a.nested(1)).ok_or(Failure::Other("Missing user".to_string()))?;
+    let display = format!("{} {}", info.text(2), info.text(3));
+    let display = if display.trim().is_empty() { info.text(4) } else { display.trim() };
+    lock(pg, user)?;
+    let challenge = id::new();
+    let (permission, version) = claim(pg, user, sid, args.text(1), None, Some(challenge))?;
+    let owner = [Parameter::Long(user)];
+    let rows = pg.query(r#"SELECT "WebAuthnUserHandle" FROM "AuthUserProperties" WHERE "UserId"=$1"#, &owner)?;
+    let mut handle = rows.row(0).bytes();
+    if handle.is_empty() {
+        handle = id::new().to_be_bytes().to_vec();
+        let saved = pg.query(r#"INSERT INTO "AuthUserProperties" AS a
+            ("UserId","WebAuthnUserHandle","EmailAuthCodeAttempts","EmailOtpEnabled","OtpEnabled",
+             "PendingOtpSecurityStateVersion","OtpSecretGeneration","ReauthPasswordAttempts","SelectedOtpType")
+            VALUES ($1,$2,0,false,false,0,0,0,0) ON CONFLICT ("UserId") DO UPDATE SET "WebAuthnUserHandle"=
+            CASE WHEN length(a."WebAuthnUserHandle")>0 THEN a."WebAuthnUserHandle" ELSE $2 END
+            RETURNING "WebAuthnUserHandle""#, &[Parameter::Long(user),Parameter::Bytes(&handle)])?;
+        handle = saved.row(0).bytes();
+    }
+    let existing = pg.query(r#"SELECT "CredentialId" FROM "WebAuthnCredentials" WHERE "UserId"=$1"#, &owner)?;
+    let mut exclude = Vec::new();
+    for index in 0..existing.len() { exclude.push(Json::Text(crypto::to_base64(&existing.row(index).bytes()))); }
+    let result = sessions.tokens.exchange("registration", vec![
+        ("handle", Json::Text(crypto::to_base64(&handle))), ("username",Json::Text(info.text(4).to_string())),
+        ("display",Json::Text(display.to_string())), ("exclude",Json::List(exclude))])?;
+    let options = result.get("options").optional_text().ok_or(Failure::Refused(INVALID))?;
+    let now = clock::now();
+    pg.execute(r#"DELETE FROM "ReauthPermissions" WHERE "ExpiresAt"<=$1"#, &[Parameter::Time(now)])?;
+    pg.execute(r#"DELETE FROM "WebAuthnChallenges" WHERE "ExpiresAt"<=$1"#, &[Parameter::Time(now)])?;
+    pg.execute(r#"INSERT INTO "WebAuthnChallenges" ("Id","UserId","SessionId","Type","OptionsJson","ExpiresAt","SecurityStateVersion","ReauthPermissionId")
+        VALUES ($1,$2,$3,0,$4,$5,$6,$7)"#, &[Parameter::Id(challenge),Parameter::Long(user),Parameter::Long(sid),
+        Parameter::Text(&options),Parameter::Time(now+5*clock::MINUTE),Parameter::Long(version),Parameter::Id(permission)])?;
+    pg.commit()?;
+    let mut response = Message::new();
+    response.text(1,&options);
+    response.text(2,&id::show(challenge));
+    Ok(response)
+}
+
+#[unconfined]
+fn complete(pg: &mut Connection, sessions: &Sessions, user: i64, sid: i64, args: &Arguments) -> Result<Message, Failure> {
+    let challenge = id::parse(args.text(1)).ok_or(Failure::Refused(EXPIRED))?;
+    let rows = pg.query(r#"SELECT "OptionsJson","ReauthPermissionId","SecurityStateVersion" FROM "WebAuthnChallenges"
+        WHERE "Id"=$1 AND "UserId"=$2 AND "SessionId"=$3 AND "Type"=0 AND "ExpiresAt">$4
+        AND "SecurityStateVersion"=coalesce((SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$2 LIMIT 1),0)"#,
+        &[Parameter::Id(challenge),Parameter::Long(user),Parameter::Long(sid),Parameter::Time(clock::now())])?;
+    let mut row = rows.first().ok_or(Failure::Refused(EXPIRED))?;
+    let options = row.text();
+    let permission = row.optional_id().ok_or(Failure::Refused(EXPIRED))?;
+    let version = row.long();
+    let result = sessions.tokens.exchange("attest", vec![("options",Json::Text(options.clone())),
+        ("attestation",Json::Text(args.text(2).to_string()))])?;
+    if result.get("valid").bool() != Some(true) {
+        log::warning("Identity", &format!("Passkey attestation rejected for user {user}"));
+        return Err(Failure::Refused(INVALID));
+    }
+    let credential = crypto::from_base64(result.get("id").text()).ok_or(Failure::Refused(INVALID))?;
+    let key = crypto::from_base64(result.get("key").text()).ok_or(Failure::Refused(INVALID))?;
+    let guid = id::parse(result.get("guid").text()).ok_or(Failure::Refused(INVALID))?;
+    let counter = result.get("counter").long().ok_or(Failure::Refused(INVALID))?;
+    let name = args.text(3).trim();
+    let name = if name.is_empty() { "Ключ безопасности" } else { name };
+    if args.text(4).is_empty() { return Err(Failure::Refused(REQUIRED)); }
+    let hash = crypto::sha256(args.text(4).as_bytes());
+    lock(pg,user)?;
+    let now = clock::now();
+    let consumed = pg.execute(r#"UPDATE "ReauthPermissions" SET "Status"=4 WHERE "Id"=$1
+        AND "UserId"=$2 AND "SessionId"=$3 AND "WebAuthnChallengeId"=$4 AND "PermissionTokenHash"=$5
+        AND "Action"=1 AND "Status"=3 AND "ExpiresAt">$6 AND "SecurityStateVersion"=$7
+        AND $7=coalesce((SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$2 LIMIT 1),0)
+        AND EXISTS(SELECT 1 FROM "RefreshTokens" WHERE "UserId"=$2 AND "Id"=$3 AND "ExpiresAt">$6)"#,
+        &[Parameter::Id(permission),Parameter::Long(user),Parameter::Long(sid),Parameter::Id(challenge),
+        Parameter::Bytes(&hash),Parameter::Time(now),Parameter::Long(version)])?;
+    if consumed != 1 { return Err(Failure::Refused(REQUIRED)); }
+    if pg.execute(r#"DELETE FROM "WebAuthnChallenges" WHERE "Id"=$1 AND "ReauthPermissionId"=$2
+        AND "UserId"=$3 AND "SessionId"=$4 AND "Type"=0 AND "ExpiresAt">$5 AND "SecurityStateVersion"=$6 AND "OptionsJson"=$7"#,
+        &[Parameter::Id(challenge),Parameter::Id(permission),Parameter::Long(user),Parameter::Long(sid),
+          Parameter::Time(now),Parameter::Long(version),Parameter::Text(&options)])? != 1 {
+        return Err(Failure::Refused(REQUIRED));
+    }
+    let added = pg.execute(r#"INSERT INTO "WebAuthnCredentials" ("UserId","CredentialId","PublicKey","SignatureCounter","AaGuid","CredType","Name","CreatedAt")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT ("CredentialId") DO NOTHING"#,
+        &[Parameter::Long(user),Parameter::Bytes(&credential),Parameter::Bytes(&key),Parameter::Long(counter),
+          Parameter::Id(guid),Parameter::Text(result.get("format").text()),Parameter::Text(name),Parameter::Time(now)])?;
+    if added != 1 { return Err(Failure::Refused(INVALID)); }
+    pg.commit()?;
+    log::info("Identity", &format!("Registered passkey for user {user}"));
+    Ok(Message::new())
+}

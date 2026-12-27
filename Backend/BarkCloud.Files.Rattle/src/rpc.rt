@@ -3,7 +3,7 @@
 use crate::bytes::Reader;
 use crate::failure::{Failure, Refusal};
 use crate::hpack::{self, Decoder, Request};
-use crate::http2::{self, HEADER_SIZE};
+use crate::frames::{self, HEADER_SIZE};
 use crate::proto::Message;
 use crate::uri::Uri;
 use std::io::{Read, Write};
@@ -70,14 +70,14 @@ pub fn call_with_errors(
     let _ = socket.set_write_timeout(Some(timeout));
 
     let mut out = Vec::new();
-    out.extend_from_slice(http2::PREFACE.as_bytes());
+    out.extend_from_slice(frames::PREFACE.as_bytes());
     // No push, and a window that any response fits in.
     let mut settings = Vec::new();
     settings.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 4]);
     settings.extend_from_slice(&WINDOW.to_be_bytes());
-    http2::put_frame_header(&mut out, settings.len(), http2::SETTINGS, 0, 0);
+    frames::put_frame_header(&mut out, settings.len(), frames::SETTINGS, 0, 0);
     out.extend_from_slice(&settings);
-    http2::put_frame_header(&mut out, 4, http2::WINDOW_UPDATE, 0, 0);
+    frames::put_frame_header(&mut out, 4, frames::WINDOW_UPDATE, 0, 0);
     out.extend_from_slice(&WINDOW.to_be_bytes());
 
     let mut block = Vec::new();
@@ -90,10 +90,10 @@ pub fn call_with_errors(
     for (name, value) in metadata {
         hpack::encode(&mut block, *name, *value);
     }
-    http2::put_frame_header(&mut out, block.len(), http2::HEADERS, http2::END_HEADERS, STREAM);
+    frames::put_frame_header(&mut out, block.len(), frames::HEADERS, frames::END_HEADERS, STREAM);
     out.extend_from_slice(&block);
     let body = message.into_framed();
-    http2::put_frame_header(&mut out, body.len(), http2::DATA, http2::END_STREAM, STREAM);
+    frames::put_frame_header(&mut out, body.len(), frames::DATA, frames::END_STREAM, STREAM);
     out.extend_from_slice(&body);
     if socket.write_all(&out).is_err() {
         return Err(failed(UNAVAILABLE, "Error sending the request."));
@@ -109,29 +109,29 @@ pub fn call_with_errors(
         while let Some((kind, flags, id, payload)) = frame_at(&input, read) {
             read = read.saturating_add(HEADER_SIZE).saturating_add(payload.len());
             let mut is_end = false;
-            if kind == http2::SETTINGS && flags & http2::ACK == 0 {
+            if kind == frames::SETTINGS && flags & frames::ACK == 0 {
                 let mut answer = Vec::new();
-                http2::put_frame_header(&mut answer, 0, http2::SETTINGS, http2::ACK, 0);
+                frames::put_frame_header(&mut answer, 0, frames::SETTINGS, frames::ACK, 0);
                 let _ = socket.write_all(&answer);
-            } else if kind == http2::PING && flags & http2::ACK == 0 {
+            } else if kind == frames::PING && flags & frames::ACK == 0 {
                 let mut answer = Vec::new();
-                http2::put_frame_header(&mut answer, payload.len(), http2::PING, http2::ACK, 0);
+                frames::put_frame_header(&mut answer, payload.len(), frames::PING, frames::ACK, 0);
                 answer.extend_from_slice(payload);
                 let _ = socket.write_all(&answer);
-            } else if kind == http2::GO_AWAY {
+            } else if kind == frames::GO_AWAY {
                 return Err(failed(UNAVAILABLE, "The server closed the connection."));
-            } else if id == STREAM && kind == http2::RESET {
+            } else if id == STREAM && kind == frames::RESET {
                 return Err(failed(UNAVAILABLE, "The server reset the stream."));
-            } else if id == STREAM && kind == http2::DATA {
-                if let Some(data) = http2::unpad(payload, flags, false) {
+            } else if id == STREAM && kind == frames::DATA {
+                if let Some(data) = frames::unpad(payload, flags, false) {
                     content.extend_from_slice(data);
                 }
-                is_end = flags & http2::END_STREAM != 0;
-            } else if id == STREAM && (kind == http2::HEADERS || kind == http2::CONTINUATION) {
-                if let Some(part) = http2::unpad(payload, if kind == http2::HEADERS { flags } else { 0 }, true) {
+                is_end = flags & frames::END_STREAM != 0;
+            } else if id == STREAM && (kind == frames::HEADERS || kind == frames::CONTINUATION) {
+                if let Some(part) = frames::unpad(payload, if kind == frames::HEADERS { flags } else { 0 }, true) {
                     block.extend_from_slice(part);
                 }
-                if flags & http2::END_HEADERS != 0 {
+                if flags & frames::END_HEADERS != 0 {
                     if decoder.decode(&block, &mut fields).is_none() {
                         return Err(failed(UNAVAILABLE, "The response is malformed."));
                     }

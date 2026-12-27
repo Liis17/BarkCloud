@@ -6,6 +6,8 @@ use crate::app::App;
 use crate::bytes::Reader;
 use crate::hpack::{self, Decoder, Request};
 use crate::service;
+use crate::frames::{ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, GO_AWAY, HEADER_SIZE, HEADERS,
+    PING, PREFACE, RESET, SETTINGS, WINDOW_UPDATE, put_frame_header, unpad};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -13,8 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub const PREFACE: &str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-pub const HEADER_SIZE: usize = 9;
 const READ_SIZE: usize = 65_536;
 /// The longest frame that we take, which is the protocol's default.
 const FRAME_SIZE: usize = 16_384;
@@ -34,22 +34,7 @@ const STACK_SIZE: usize = 524_288;
 const IDLE: Duration = Duration::from_secs(130);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub const DATA: u8 = 0;
-pub const HEADERS: u8 = 1;
-pub const RESET: u8 = 3;
-pub const SETTINGS: u8 = 4;
 const PUSH_PROMISE: u8 = 5;
-pub const PING: u8 = 6;
-pub const GO_AWAY: u8 = 7;
-pub const WINDOW_UPDATE: u8 = 8;
-pub const CONTINUATION: u8 = 9;
-
-pub const END_STREAM: u8 = 1;
-pub const ACK: u8 = 1;
-pub const END_HEADERS: u8 = 4;
-const PADDED: u8 = 8;
-const PRIORITY: u8 = 32;
-
 const PROTOCOL_ERROR: u32 = 1;
 const FLOW_CONTROL_ERROR: u32 = 3;
 const STREAM_CLOSED: u32 = 5;
@@ -88,12 +73,6 @@ struct Sending {
 pub struct Client {
     socket: TcpStream,
     sending: Mutex<Sending>,
-}
-
-pub fn put_frame_header(out: &mut Vec<u8>, length: usize, kind: u8, flags: u8, stream: u32) {
-    let [_, a, b, c] = u32::try_from(length).unwrap_or(0).to_be_bytes();
-    out.extend_from_slice(&[a, b, c, kind, flags]);
-    out.extend_from_slice(&stream.to_be_bytes());
 }
 
 fn put_headers(out: &mut Vec<u8>, block: &[u8], stream: u32, end: u8, frame_size: usize) {
@@ -149,6 +128,11 @@ impl Sending {
 }
 
 impl Client {
+    #[unconfined]
+    pub fn peer_ip(&self) -> Option<String> {
+        self.socket.peer_addr().ok().map(|address| address.ip().to_string())
+    }
+
     /// A streaming call can receive more requests before its response window opens.
     #[unconfined]
     fn send_part(&self, id: u32, first: bool, bytes: &[u8], end: bool) -> bool {
@@ -357,21 +341,6 @@ struct Connection {
     last_stream: u32,
     /// How much of the connection's window was used since we last extended it.
     used_window: u32,
-}
-
-/// The payload without its padding, and without the priority that it may start with.
-pub fn unpad(payload: &[u8], flags: u8, may_have_priority: bool) -> Option<&[u8]> {
-    let mut rest = payload;
-    let mut padding = 0usize;
-    if flags & PADDED != 0 {
-        let (first, after) = rest.split_first()?;
-        padding = usize::from(*first);
-        rest = after;
-    }
-    if may_have_priority && flags & PRIORITY != 0 {
-        rest = rest.get(5..)?;
-    }
-    rest.get(..rest.len().checked_sub(padding)?)
 }
 
 impl Connection {

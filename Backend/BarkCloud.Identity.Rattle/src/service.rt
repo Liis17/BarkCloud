@@ -1,0 +1,427 @@
+//! gRPC over the HTTP/2 connections: the queue of calls, the threads that answer them, and their statuses.
+
+use crate::failure::Failure;
+use crate::hpack::{self, Request};
+use crate::http2::{Client, Response};
+use crate::{log, web};
+use crate::metrics::Metrics;
+use crate::pg::{self, Connection};
+use crate::proto::Arguments;
+use std::collections::VecDeque;
+use crate::jwt::Verifier;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const PREFIX: &str = "/barkcloud.";
+const PREFIX_SIZE: usize = 5;
+const FEED: &str = "/barkcloud.session_revocation.SessionRevocationApi/GetRevokedSessions";
+/// User calls share this pool. A separate worker serves the revocation feed.
+const WORKERS: usize = 4;
+const STACK_SIZE: usize = 524_288;
+/// `BaseGrpcException`'s own code, which any unexpected failure gets.
+const UNEXPECTED: &str = "BDF4009D-24D0-4E0C-A10C-AEF33E0D0022";
+
+const UNKNOWN: u8 = 2;
+const RESOURCE_EXHAUSTED: u8 = 8;
+const UNIMPLEMENTED: u8 = 12;
+const INTERNAL: u8 = 13;
+
+/// A request that came whole.
+// nginx overwrites X-Real-IP. Never trust x-ip-address or X-Forwarded-For for limits.
+pub fn limit_ip(headers: &crate::hpack::Request, peer: &str) -> String {
+    use std::net::{IpAddr, Ipv6Addr};
+    let ip = headers.get("x-real-ip").unwrap_or("").trim().parse::<IpAddr>().ok()
+        .or_else(|| peer.parse::<IpAddr>().ok());
+    let Some(address) = ip else { return peer.to_string(); };
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => Ipv6Addr::from_bits((v6.to_bits() >> 64) << 64).to_string(),
+    }
+}
+
+#[derive(Drop)]
+pub struct Job {
+    pub client: Arc<Client>,
+    pub stream: u32,
+    pub request: Request,
+    pub body: Vec<u8>,
+    pub is_too_long: bool,
+}
+
+#[derive(Drop)]
+pub struct Service {
+    pub sessions: crate::sessions::Sessions,
+    verifier: Verifier,
+    pub metrics: Arc<Metrics>,
+    pub database: pg::Settings,
+    users: Queue,
+    feed: Queue,
+}
+
+#[derive(Drop)]
+struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+}
+
+/// A thread's connection to the database, which opens when it is first needed.
+#[derive(Drop)]
+pub struct Worker {
+    pub database: pg::Settings,
+    connection: Option<Connection>,
+}
+
+impl Worker {
+    #[unconfined]
+    pub fn connection(&mut self) -> Result<&mut Connection, Failure> {
+        if self.connection.is_none() {
+            self.connection = Some(Connection::open(&self.database)?);
+        }
+        match &mut self.connection {
+            Some(connection) => Ok(connection),
+            None => Err(Failure::Lost("Failed to connect".to_string())),
+        }
+    }
+
+    /// Ends what the last call left open.
+    #[unconfined]
+    fn reset(&mut self) {
+        let is_broken = match &mut self.connection {
+            Some(connection) => {
+                connection.reset();
+                connection.is_broken()
+            }
+            None => false,
+        };
+        if is_broken {
+            self.connection = None;
+        }
+    }
+}
+
+/// An error status, and whether `x-error-code` goes with it.
+#[derive(Drop)]
+struct Refusal {
+    status: u8,
+    message: String,
+    code: Option<&'static str>,
+    metadata: Vec<(&'static str, String)>,
+}
+
+fn refusal(status: u8, message: &str) -> Refusal {
+    Refusal { status, message: message.to_string(), metadata: Vec::new(), code: None }
+}
+
+/// `grpc-message` is ASCII, with the other bytes percent-encoded.
+fn percent_encode(message: &str) -> String {
+    let mut encoded = String::new();
+    for byte in message.as_bytes() {
+        if matches!(*byte, b' '..=b'~') && *byte != b'%' {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    encoded
+}
+
+fn respond_with_status(job: &Job, status: u16) {
+    let head = web::head(&job.request, status);
+    job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+}
+
+/// The bytes of the only message in a request.
+fn message_in(job: &Job) -> Result<&[u8], Refusal> {
+    if job.is_too_long {
+        let message = "Received message exceeds the maximum configured message size.";
+        return Err(refusal(RESOURCE_EXHAUSTED, message));
+    }
+    let Some((prefix, message)) = job.body.split_at_checked(PREFIX_SIZE) else {
+        return Err(refusal(INTERNAL, "Incomplete message."));
+    };
+    let [is_compressed, a, b, c, d] = prefix else { return Err(refusal(INTERNAL, "Incomplete message.")) };
+    if *is_compressed != 0 {
+        return Err(refusal(UNIMPLEMENTED, "Compressed messages are not supported."));
+    }
+    let length = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX);
+    match message.get(..length).filter(|_| message.len() == length) {
+        Some(message) => Ok(message),
+        None => Err(refusal(INTERNAL, "Incomplete message.")),
+    }
+}
+
+fn milliseconds_since(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_millis()).unwrap_or(0)
+}
+
+impl Queue {
+    fn new() -> Queue {
+        Queue { jobs: Mutex::new(VecDeque::new()), changed: Condvar::new() }
+    }
+
+    /// Takes a request from a connection's reader, which doesn't wait for the answer.
+    #[unconfined]
+    fn accept(&self, job: Job) {
+        self.jobs.lock().push_back(job);
+        self.changed.notify_one();
+    }
+
+    #[unconfined]
+    fn next_job(&self) -> Job {
+        loop {
+            let mut jobs = self.jobs.lock();
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            let listener = self.changed.listen();
+            jobs.unlock();
+            listener.wait();
+        }
+    }
+}
+
+impl Service {
+    pub fn new(sessions: crate::sessions::Sessions, verifier: Verifier, metrics: Arc<Metrics>, database: pg::Settings) -> Service {
+        Service { sessions, verifier, metrics, database, users: Queue::new(), feed: Queue::new() }
+    }
+
+    fn new_worker(&self) -> Worker {
+        Worker { database: self.database.clone(), connection: None }
+    }
+
+    #[unconfined]
+    fn work(&self, queue: &Queue) {
+        let mut worker = self.new_worker();
+        loop {
+            let mut job = queue.next_job();
+            self.answer(&mut job, &mut worker);
+            worker.reset();
+        }
+    }
+
+    #[unconfined]
+    fn answer(&self, job: &mut Job, worker: &mut Worker) {
+        if let Some(response) = web::preflight(&job.request) {
+            job.client.respond(job.stream, response);
+            return;
+        }
+        let path = job.request.path();
+        let Some(content) = web::response_type(&job.request) else {
+            respond_with_status(job, if path.starts_with(PREFIX) { 415 } else { 404 });
+            return;
+        };
+        if job.request.get(":method") != Some("POST") {
+            respond_with_status(job, 405);
+            return;
+        }
+        if !job.is_too_long && web::text_request(&job.request) {
+            // A malformed base64 envelope is an incomplete unary message.
+            job.body = web::decode(&job.body).unwrap_or_default();
+        }
+        let mut head = web::head(&job.request, 200);
+        hpack::encode(&mut head, "content-type", content);
+        match self.call(job, path, worker) {
+            Ok(body) => {
+                let body = web::success(body, content);
+                let mut tail = Vec::new();
+                hpack::encode(&mut tail, "grpc-status", "0");
+                job.client.respond(job.stream, Response { head, body, tail });
+            }
+            Err(refusal) if refusal.status == 16 && refusal.message.starts_with("Bearer") => {
+                let mut head = web::head(&job.request, 401);
+                hpack::encode(&mut head, "www-authenticate", &refusal.message);
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+            Err(refusal) if refusal.status == 7 => respond_with_status(job, 403),
+            Err(refusal) => {
+                hpack::encode(&mut head, "grpc-status", &refusal.status.to_string());
+                hpack::encode(&mut head, "grpc-message", &percent_encode(&refusal.message));
+                for (key, value) in refusal.metadata { hpack::encode(&mut head, key, &value); }
+                if let Some(code) = refusal.code {
+                    hpack::encode(&mut head, "x-error-code", code);
+                }
+                job.client.respond(job.stream, Response { head, body: Vec::new(), tail: Vec::new() });
+            }
+        }
+    }
+
+    /// Gives the response's message with its prefix.
+    #[unconfined]
+    fn call(&self, job: &Job, path: &str, worker: &mut Worker) -> Result<Vec<u8>, Refusal> {
+        let Some(name) = path.strip_prefix(PREFIX) else {
+            return Err(refusal(UNIMPLEMENTED, "Service is unimplemented."));
+        };
+        let feed = path == FEED;
+        let issue = name == "identity.ServiceCredentialsApi/GetServiceToken";
+        let refresh = name == "identity.IdentityApi/CreateToken";
+        let assertion = name == "identity.IdentityApi/BeginWebAuthnAssertion";
+        let login = name == "identity.IdentityApi/CompleteWebAuthnAssertion";
+        let reset = matches!(name,"identity.IdentityApi/ResetPassword" | "identity.IdentityApi/ConfirmResetPassword");
+        let account = matches!(name,"identity.IdentityApi/CreateAccount" | "identity.IdentityApi/ConfirmAccount"
+            | "identity.IdentityApi/CreateAccountWithPassword" | "identity.IdentityApi/ConfirmAccountWithPassword");
+        let otp = matches!(name,"identity.IdentityApi/EnableOtpVerification" | "identity.IdentityApi/ConfirmOtpVerification"
+            | "identity.IdentityApi/DisableOtpVerification");
+        let auth = name == "identity.IdentityApi/Auth";
+        let anonymous = auth || account || reset || issue || refresh || assertion || login;
+        let passkey = matches!(name, "identity.IdentityApi/BeginReauthentication" | "identity.IdentityApi/CompleteReauthentication" | "identity.IdentityApi/RemoveWebAuthnCredential"
+            | "identity.IdentityApi/BeginWebAuthnRegistration" | "identity.IdentityApi/CompleteWebAuthnRegistration");
+        if !anonymous && !otp && !feed && !passkey && !matches!(name, "identity.IdentityApi/SetPassword" | "identity.IdentityApi/ListOtpVerification" | "identity.IdentityApi/ListWebAuthnCredentials"
+            | "identity.IdentityApi/GetActiveSessions" | "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
+            return Err(refusal(UNIMPLEMENTED, "Method is unimplemented."));
+        }
+        let (user, device, sid) = if anonymous {
+            (0, String::new(), None)
+        } else {
+            let token = job.request.get("x-auth-token").or_else(|| {
+                job.request.get("authorization").and_then(|header| header.strip_prefix("Bearer "))
+            });
+            let Some(token) = token else { return Err(refusal(16, "Bearer")) };
+            let Some(claims) = self.verifier.verify(token.trim()) else {
+                return Err(refusal(16, r#"Bearer error="invalid_token""#));
+            };
+            let known = matches!(claims.service_id.as_str(),
+                "Identity" | "Users" | "Notification" | "Files" | "Web" | "Torrent" | "1" | "2" | "3" | "5" | "6" | "7");
+            let user = claims.user_id.unwrap_or(0);
+            if feed && (!claims.is_service || !known || claims.target_service.as_str() != "1"
+                || !claims.permissions.as_ref().is_some_and(|p| p.split(' ').any(|item| item == "revocation.read"))) {
+                return Err(refusal(7, "Permission denied"));
+            }
+            if !feed && (!claims.is_user || user <= 0) {
+                return Err(refusal(7, "Permission denied"));
+            }
+            if !feed {
+                let revoked = worker.connection().and_then(|pg| crate::revocations::revoked(pg, user, &claims))
+                    .map_err(|error| self.unexpected(error))?;
+                if revoked { return Err(refusal(16, r#"Bearer error="invalid_token""#)); }
+            }
+            (user, claims.device_id, claims.session_id)
+        };
+        for field in ["x-device-name", "x-os-name", "x-app-name", "x-app-version", "x-device-id", "x-ip-address"] {
+            let encoded = job.request.get(field).unwrap_or("");
+            if !encoded.is_empty() && (encoded.len() % 4 != 0 || crate::crypto::from_base64(encoded).is_none()) {
+                return Err(Refusal {
+                    status: UNKNOWN,
+                    message: "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.".to_string(),
+                    metadata: Vec::new(), code: Some(UNEXPECTED),
+                });
+            }
+        }
+        let Some(arguments) = Arguments::read(message_in(job)?) else {
+            return Err(refusal(UNKNOWN, "Exception was thrown by handler."));
+        };
+
+        self.metrics.increment("grpc_requests_total");
+        let start = Instant::now();
+        let result = if issue {
+            self.sessions.tokens.issue(&arguments)
+        } else {
+            worker.connection().and_then(|pg| {
+                if auth || account || otp {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if auth { return crate::auth::run(pg,&self.sessions,&arguments,&job.request,&ip); }
+                    if account { return crate::accounts::run(pg,&self.sessions,name,&arguments,&job.request,&ip); }
+                    return crate::otp::run(pg,&self.sessions,name,user,&arguments,&job.request,&ip);
+                }
+                if reset {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if name == "identity.IdentityApi/ConfirmResetPassword" {
+                        return crate::reset::confirm(pg,&self.sessions,&arguments,&job.request,&ip);
+                    }
+                    self.metrics.increment("password_reset_requests");
+                    return crate::reset::begin(pg,&self.sessions,&arguments,&job.request,&ip);
+                }
+                if name == "identity.IdentityApi/SetPassword" {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    return crate::password::set(pg,&self.sessions,user,sid,&arguments,&job.request,&ip);
+                }
+                if name == "identity.IdentityApi/BeginReauthentication" {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    return crate::reauth::begin(pg,&self.sessions,user,sid.ok_or(Failure::Refused(crate::passkeys::REQUIRED))?,&arguments,&job.request,&ip);
+                }
+                if passkey {
+                    return crate::passkeys::run(pg, &self.sessions, name, user, sid, &arguments);
+                }
+                if assertion || login {
+                    let ip = job.client.peer_ip().ok_or(Failure::Other("No peer address".to_string()))?;
+                    if login {
+                        self.metrics.increment("webauthn_login_attempts");
+                        return crate::webauthn::complete(pg, &self.sessions, &ip, &arguments, &job.request);
+                    }
+                    return crate::webauthn::begin(pg, &self.sessions.tokens, &limit_ip(&job.request,&ip));
+                }
+                if refresh {
+                    self.metrics.increment("tokens_refresh_attempts");
+                    return self.sessions.tokens.refresh(pg, arguments.text(1));
+                }
+                if feed { return crate::revocations::fetch(pg, &arguments); }
+                match name {
+                    "identity.IdentityApi/ListOtpVerification" => crate::profile::otp(pg, user),
+                    "identity.IdentityApi/ListWebAuthnCredentials" => crate::profile::credentials(pg, user),
+                    "identity.IdentityApi/GetActiveSessions" => self.sessions.list(pg, user),
+                    "identity.IdentityApi/RemoveActiveSession" => {
+                        self.metrics.increment("session_removal_attempts");
+                        self.sessions.remove(pg, user, arguments.text(1), true)
+                    }
+                    "identity.IdentityApi/Logout" => self.sessions.remove(pg, user, &device, false),
+                    _ => Err(Failure::Status(UNIMPLEMENTED, "Method is unimplemented.".to_string())),
+                }
+            })
+        };
+        self.metrics.add("grpc_request_duration_ms_total", milliseconds_since(start));
+        match result {
+            Ok(message) => {
+                if refresh || login { self.metrics.increment("tokens_refreshed"); }
+                if login {
+                    self.metrics.increment("webauthn_login_success");
+                    self.metrics.increment("auth_login_success");
+                    self.metrics.increment("sessions_created");
+                    if self.sessions.email_enabled { self.metrics.increment("notification_outbox_enqueued"); }
+                }
+                if name == "identity.IdentityApi/CompleteWebAuthnRegistration" { self.metrics.increment("webauthn_credentials_registered"); }
+                if name == "identity.IdentityApi/RemoveWebAuthnCredential" { self.metrics.increment("webauthn_credentials_removed"); }
+                if matches!(name, "identity.IdentityApi/RemoveActiveSession" | "identity.IdentityApi/Logout") {
+                    self.metrics.increment("sessions_revoked");
+                    self.metrics.increment(if name == "identity.IdentityApi/Logout" { "logouts" } else { "sessions_removed" });
+                }
+                Ok(message.into_framed())
+            }
+            Err(Failure::Refused(reason)) => {
+                self.metrics.increment("grpc_requests_failed");
+                if refresh { self.metrics.increment("tokens_refresh_invalid"); }
+                if name == "identity.IdentityApi/RemoveActiveSession" {
+                    self.metrics.increment("session_removal_failed_not_found");
+                }
+                Err(Refusal { status: 9, message: reason.message.to_string(), metadata: Vec::new(), code: Some(reason.code) })
+            }
+            Err(Failure::Detailed(code, message, metadata)) => {
+                self.metrics.increment("grpc_requests_failed");
+                Err(Refusal { status: 9, message, code: Some(code), metadata })
+            }
+            Err(Failure::Status(status, detail)) => Err(refusal(status, &detail)),
+            Err(error) => Err(self.unexpected(error)),
+        }
+    }
+
+    #[unconfined]
+    fn unexpected(&self, error: Failure) -> Refusal {
+        self.metrics.increment("grpc_requests_errors");
+        log::error("Identity", &error.message());
+        Refusal { status: UNKNOWN, message: "Identity request failed".to_string(), metadata: Vec::new(), code: Some(UNEXPECTED) }
+    }
+}
+
+#[unconfined]
+pub fn start_workers(service: &Arc<Service>) {
+    for _ in 0..WORKERS {
+        let service = service.clone();
+        thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.users));
+    }
+    let service = service.clone();
+    thread::spawn_detached_with_stack(STACK_SIZE, move || service.work(&service.feed));
+}
+
+#[unconfined]
+pub fn accept(service: &Service, job: Job) {
+    if job.request.path() == FEED { service.feed.accept(job); } else { service.users.accept(job); }
+}

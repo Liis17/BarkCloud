@@ -83,9 +83,23 @@ def rattle_service(name, extra=()):
     }
 
 
+IDENTITY_CRYPTO = ('Directory.Build.props', *project_patterns(
+    'Backend/BarkCloud.Identity.Rattle/Crypto/Identity.Crypto.csproj'))
+
+
 SERVICES = [
     rattle_service('configuration'),
     rattle_service('files'),
+    rattle_service('identity', extra=(
+        *IDENTITY_CRYPTO, 'Backend/BarkCloud.Users.Rattle/src/config.rt',
+        *(f'Backend/BarkCloud.Files.Rattle/src/{module}.rt' for module in (
+            'amqp', 'bytes', 'clock', 'crypto', 'failure', 'frames', 'hpack', 'http', 'http2', 'id', 'json', 'jwt',
+            'proto', 'rpc', 'text', 'uri', 'pg', 'log', 'metrics')),
+    )),
+    rattle_service('notification', extra=(
+        'Backend/BarkCloud.Notification/Templates/**', 'Backend/BarkCloud.Users.Rattle/src/config.rt',
+        'Backend/BarkCloud.Files.Rattle/src/**',
+    )),
     rattle_service('users', extra=('Backend/BarkCloud.Files.Rattle/src/**',)),
     rattle_service('transcoder', extra=tuple(
         f'Backend/BarkCloud.Files.Rattle/src/{module}.rt'

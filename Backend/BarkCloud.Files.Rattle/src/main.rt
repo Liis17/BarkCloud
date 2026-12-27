@@ -29,6 +29,7 @@ mod gallery;
 mod gate;
 mod hpack;
 mod http;
+mod frames;
 mod http2;
 mod id;
 mod inflate;

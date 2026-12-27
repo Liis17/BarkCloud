@@ -16,7 +16,7 @@ jobs:
         run: python3 -m unittest discover -s .github/tests -p 'test_*.py'
       - name: Проверка сборки образов Rattle без публикации
         run: |
-          for service in Configuration Files Users Transcoder; do
+          for service in Configuration Files Users Transcoder Notification Identity; do
             dir="Backend/BarkCloud.$service.Rattle"
             test_script=""
             if [[ "$service" == Files ]]; then test_script="$dir/tests/s3_tls.sh"; fi

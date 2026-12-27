@@ -1,0 +1,260 @@
+//! Registration. A failed confirmation must not discard the reserved attempt.
+use crate::{clock,crypto,id,passkeys,text,webauthn};
+use crate::failure::{Failure,Refusal};
+use crate::hpack::Request;
+use crate::json::Json;
+use crate::pg::{Connection,Parameter};
+use crate::proto::{Arguments,Message};
+use crate::sessions::{header,Notification,Sessions};
+
+const DRAFT: Refusal = Refusal { code:"91D75288-8314-4658-AA0E-EC1D01779D58", message:"Пользователь с такими параметрами есть, но он не подтвержден" };
+const MISSING: Refusal = Refusal { code:"56D9BB63-DA40-40DE-9C56-7487A1A437D0", message:"Код потверждения не найден" };
+const EXPIRED: Refusal = Refusal { code:"7AABF347-1210-4B14-A93B-2BA8574D74E7", message:"Код подтверждения больше недействителен" };
+const WRONG: Refusal = Refusal { code:"4396D597-D605-4040-AF0F-D9168F0CA034", message:"Неверный код подтверждения" };
+
+#[unconfined]
+pub fn run(pg: &mut Connection, sessions: &Sessions, name: &str, args: &Arguments, headers: &Request, ip: &str) -> Result<Message,Failure> {
+    let create = name.starts_with("identity.IdentityApi/CreateAccount");
+    if create { sessions.metrics.increment("account_creation_attempts"); }
+    let password = if name.ends_with("WithPassword") {
+        let value = args.text(if create { 5 } else { 3 });
+        if text::utf16_length(value)<6 {
+            return Err(Failure::Refused(Refusal {code:"575B756F-A928-4646-A1C9-0BB6C31BA0D5",message:"Неверный пароль"}));
+        }
+        Some(value)
+    } else { None };
+    if create && (args.text(3).trim().is_empty() || args.text(4).trim().is_empty()) {
+        return Err(Failure::Refused(Refusal {code:"84EC96DA-2A1A-499E-ACED-C1444E07E0E6",message:"Передан пустое имя пользователя или емайл"}));
+    }
+    if header(headers,"x-device-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"4E98408C-C969-4737-936B-A2AABB05B88D",message:"Этот запрос требует передачу x-device-name"}));
+    }
+    if create && header(headers,"x-os-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"575EBB8D-5687-40F5-BFBB-93CD46D7564B",message:"Этот запрос требует передачу x-os-name"}));
+    }
+    if create && (header(headers,"x-app-name").is_empty() || header(headers,"x-app-version").is_empty()) {
+        return Err(Failure::Refused(Refusal {code:"FFE79950-5668-4786-A834-6B490650FE62",message:"Этот запрос требует передачи x-app-name и x-app-version"}));
+    }
+    if !sessions.registration.enabled() {
+        return Err(Failure::Refused(Refusal {code:"C46C2E13-9838-4935-A88F-D6E0F62F4D23",message:"Регистрация новых аккаунтов отключена"}));
+    }
+    if create {
+        webauthn::window(pg,&format!("register-ip:ip:{}",crate::service::limit_ip(headers,ip)),10,60)?;
+        draft(pg,sessions,args,headers,ip,password)
+    } else {
+        webauthn::reserve(pg,&format!("register-confirm-ip:ip:{}",crate::service::limit_ip(headers,ip)),30)?;
+        confirm(pg,sessions,args,headers,ip,password)
+    }
+}
+
+fn draft_request(args: &Arguments) -> Message {
+    let mut request = Message::new();
+    for field in [1,2,3,4] { request.text(field,args.text(field).trim()); }
+    request
+}
+
+#[unconfined]
+fn reserve_mail(pg: &mut Connection, sessions: &Sessions, email: &str) -> Result<(),Failure> {
+    let mut recipient = String::new();
+    for byte in crypto::sha256(text::to_lower(email).as_bytes()) {
+        recipient.push_str(&format!("{byte:02X}"));
+    }
+    for (prefix,limit,minutes) in [("register-mail-cooldown",1,1),("register-mail-hourly",5,60)] {
+        match webauthn::window(pg,&format!("{prefix}:{recipient}"),limit,minutes) {
+            Err(Failure::Detailed(_,_,_)) => {
+                sessions.metrics.increment("account_confirmation_mail_throttled");
+                return Err(Failure::Refused(Refusal {code:"8F2B6D41-5A93-4C7E-B0D8-1E4A7C9F3B26",message:"Слишком много запросов. Повторите позже"}));
+            }
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn stored(pg: &mut Connection, owner: i64) -> Result<Option<String>,Failure> {
+    let rows = pg.query(r#"SELECT "PasswordHash" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&[Parameter::Long(owner)])?;
+    Ok(rows.first().and_then(|mut row| row.optional_text()).filter(|value| !value.is_empty()))
+}
+
+#[unconfined]
+fn hash(sessions: &Sessions, password: &str) -> Result<String,Failure> {
+    sessions.tokens.exchange("hash",vec![("password",Json::Text(password.to_string()))])?
+        .get("hash").optional_text().filter(|s| !s.is_empty()).ok_or(Failure::Other("Missing password hash".to_string()))
+}
+
+// Called under IdentityOwnerLock. UserPasswords.UserId has no unique index.
+#[unconfined]
+fn initialize(pg: &mut Connection, owner: i64, value: &str) -> Result<(),Failure> {
+    let params = [Parameter::Long(owner),Parameter::Text(value),Parameter::Time(clock::now())];
+    let rows = pg.query(r#"SELECT "Id" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&[Parameter::Long(owner)])?;
+    if let Some(mut row) = rows.first() {
+        if pg.execute(r#"UPDATE "UserPasswords" SET "PasswordHash"=$2,"ChangedAt"=$3,"SecurityStateVersion"="SecurityStateVersion"+1
+            WHERE "Id"=$1 AND coalesce("PasswordHash",'')=''"#,
+            &[Parameter::Long(row.long()),Parameter::Text(value),Parameter::Time(clock::now())])? != 1 {
+            return Err(Failure::Refused(DRAFT));
+        }
+    } else {
+        pg.execute(r#"INSERT INTO "UserPasswords" ("UserId","PasswordHash","ChangedAt","SecurityStateVersion") VALUES ($1,$2,$3,1)"#,&params)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn activate(sessions: &Sessions, owner: i64) -> Result<(),Failure> {
+    let mut request = Message::new();
+    request.long(1,owner);
+    sessions.request("ConfirmUser",request)?;
+    Ok(())
+}
+
+#[unconfined]
+fn refresh(pg: &mut Connection, sessions: &Sessions, headers: &Request, owner: i64, field: u64) -> Result<Message,Failure> {
+    let value = sessions.tokens.exchange("refresh",Vec::new())?.get("value").optional_text()
+        .filter(|s| !s.is_empty()).ok_or(Failure::Other("Missing refresh token".to_string()))?;
+    let device = if headers.get("x-device-id").is_some() { header(headers,"x-device-id") } else { header(headers,"x-device-name") };
+    let now = clock::now();
+    let expires = now + 9999 * 1440 * clock::MINUTE;
+    pg.execute(r#"INSERT INTO "RefreshTokens" ("UserId","DeviceId","Value","CreatedAt","ExpiresAt") VALUES ($1,$2,$3,$4,$5)"#,
+        &[Parameter::Long(owner),Parameter::Text(&device),Parameter::Text(&value),Parameter::Time(now),Parameter::Time(expires)])?;
+    let mut token = Message::new();
+    token.text(1,&value);
+    token.time(2,expires);
+    let mut response = Message::new();
+    response.message(field,&token);
+    Ok(response)
+}
+
+#[unconfined]
+fn recover(pg: &mut Connection, sessions: &Sessions, owner: i64, password: &str, existing_hash: String) -> Result<(),Failure> {
+    let key = format!("login:{owner}");
+    match webauthn::reserve(pg,&key,10) {
+        Err(Failure::Detailed(_,_,_)) => {
+            sessions.metrics.increment("auth_login_failed");
+            sessions.metrics.increment("auth_login_failed_locked");
+            pg.commit()?;
+            return Err(Failure::Refused(Refusal {code:"3C8E5A17-6D42-4B90-A1F3-7E2B9D0C4A58",message:"Слишком много неверных попыток ввода пароля. Повторите позже"}));
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
+    let reply = sessions.tokens.exchange("verify",vec![("password",Json::Text(password.to_string())),("hash",Json::Text(existing_hash))])?;
+    if reply.get("valid").bool()!=Some(true) {
+        pg.commit()?;
+        return Err(Failure::Refused(Refusal {code:"21BFB9B5-C377-45D1-9B15-6B7F3432B397",message:"Неверный логин или пароль"}));
+    }
+    if let Err(error) = activate(sessions,owner) {
+        pg.commit()?;
+        return Err(error);
+    }
+    pg.execute(r#"DELETE FROM "AuthAttemptCounters" WHERE "Key"=$1"#,&[Parameter::Text(&key)])?;
+    Ok(())
+}
+
+#[unconfined]
+fn draft(pg: &mut Connection, sessions: &Sessions, args: &Arguments, headers: &Request, ip: &str, password: Option<&str>) -> Result<Message,Failure> {
+    let email = args.text(4).trim();
+    let (owner,existing) = match sessions.request("AddDraftUser",draft_request(args)) {
+        Ok(response) => {
+            let reply = Arguments::read(&response).ok_or(Failure::Other("Invalid draft response".to_string()))?;
+            sessions.metrics.increment("accounts_drafted");
+            (reply.long(1),false)
+        }
+        Err(Failure::Refused(reason)) if reason.code==DRAFT.code => {
+            let mut lookup = Message::new();
+            lookup.text(2,email);
+            let response = sessions.request("FindByLogin",lookup)?;
+            let user = Arguments::read(&response).and_then(|r| r.nested(1)).ok_or(Failure::Other("Missing draft".to_string()))?;
+            (user.long(1),true)
+        }
+        Err(error) => return Err(error),
+    };
+    if owner<=0 { return Err(Failure::Other("Invalid draft owner".to_string())); }
+    let recovering = sessions.email_enabled && existing && stored(pg,owner)?.is_some();
+    if sessions.email_enabled && !recovering { reserve_mail(pg,sessions,email)?; }
+    passkeys::lock(pg,owner)?;
+    if let Some(existing_hash) = stored(pg,owner)? {
+        recover(pg,sessions,owner,password.ok_or(Failure::Refused(DRAFT))?,existing_hash)?;
+        let response = refresh(pg,sessions,headers,owner,2)?;
+        pg.commit()?;
+        sessions.metrics.increment("accounts_draft_recovered");
+        sessions.metrics.increment("accounts_confirmed");
+        sessions.metrics.increment("sessions_created");
+        return Ok(response);
+    }
+    if recovering { return Err(Failure::Refused(DRAFT)); }
+    if existing {
+        sessions.request("OverrideDraftUser",draft_request(args))?;
+        sessions.metrics.increment("accounts_draft_overridden");
+    }
+    if sessions.email_enabled {
+        let value = sessions.tokens.exchange("code",Vec::new())?.get("value").optional_text()
+            .filter(|s| s.len()==6).ok_or(Failure::Other("Missing registration code".to_string()))?;
+        let code = id::new();
+        let now = clock::now();
+        pg.execute(r#"INSERT INTO "ConfirmationCodes" ("Id","OwnerId","Type","Value","Expires","Attempts")
+            VALUES ($1,$2,1,$3,$4,0)"#,&[Parameter::Id(code),Parameter::Long(owner),Parameter::Text(&value),
+                Parameter::Time(now+360*clock::MINUTE)])?;
+        sessions.enqueue(pg,owner,headers,ip,Notification::Registration(args.text(3).trim().to_string(),value),now)?;
+        pg.commit()?;
+        sessions.metrics.increment("notification_outbox_enqueued");
+        let mut response = Message::new();
+        response.text(1,&id::show(code));
+        return Ok(response);
+    }
+    if let Some(secret) = password { initialize(pg,owner,&hash(sessions,secret)?)?; }
+    let response = refresh(pg,sessions,headers,owner,2)?;
+    // In password mode persist credentials before activation, allowing protected-draft recovery.
+    if password.is_none() { activate(sessions,owner)?; }
+    pg.commit()?;
+    if password.is_some() { activate(sessions,owner)?; }
+    sessions.metrics.increment("accounts_confirmed");
+    sessions.metrics.increment("sessions_created");
+    Ok(response)
+}
+
+fn rejected(sessions: &Sessions, metric: &'static str, reason: Refusal) -> Failure {
+    sessions.metrics.increment("account_confirmation_failed");
+    sessions.metrics.increment(metric);
+    Failure::Refused(reason)
+}
+
+#[unconfined]
+fn confirm(pg: &mut Connection, sessions: &Sessions, args: &Arguments, headers: &Request, ip: &str, password: Option<&str>) -> Result<Message,Failure> {
+    let code = id::parse(args.text(1)).ok_or(Failure::Other("Invalid confirmation id".to_string()))?;
+    let rows = pg.query(r#"SELECT "OwnerId","Expires","Value" FROM "ConfirmationCodes" WHERE "Id"=$1 AND "Type"=1"#,
+        &[Parameter::Id(code)])?;
+    let Some(mut row) = rows.first() else {
+        return Err(rejected(sessions,"account_confirmation_failed_not_found",MISSING));
+    };
+    let owner = row.optional_long().ok_or(Failure::Other("Missing registration owner".to_string()))?;
+    let expires = row.long();
+    let value = row.text();
+    if expires<clock::now() { return Err(rejected(sessions,"account_confirmation_failed_expired",EXPIRED)); }
+    if pg.execute(r#"UPDATE "ConfirmationCodes" SET "Attempts"="Attempts"+1
+        WHERE "Id"=$1 AND "Expires">$2 AND "Attempts"<5"#,&[Parameter::Id(code),Parameter::Time(clock::now())])? != 1 {
+        return Err(rejected(sessions,"account_confirmation_failed_attempts_exceeded",WRONG));
+    }
+    if !value.eq_ignore_ascii_case(args.text(2)) {
+        return Err(rejected(sessions,"account_confirmation_failed_incorrect",WRONG));
+    }
+    let initial = if let Some(secret) = password { Some(hash(sessions,secret)?) } else { None };
+    passkeys::lock(pg,owner)?;
+    if stored(pg,owner)?.is_some() { return Err(Failure::Refused(DRAFT)); }
+    activate(sessions,owner)?;
+    let now = clock::now();
+    if pg.execute(r#"DELETE FROM "ConfirmationCodes" WHERE "Id"=$1 AND "OwnerId"=$2 AND "Type"=1
+        AND "Value"=$3 AND "Expires"=$4 AND "Expires">$5 AND "Attempts"<=5"#,
+        &[Parameter::Id(code),Parameter::Long(owner),Parameter::Text(&value),Parameter::Time(expires),Parameter::Time(now)])? != 1 {
+        return Err(rejected(sessions,"account_confirmation_failed_incorrect",WRONG));
+    }
+    if let Some(value) = initial { initialize(pg,owner,&value)?; }
+    let response = refresh(pg,sessions,headers,owner,1)?;
+    if sessions.email_enabled { sessions.enqueue(pg,owner,headers,ip,Notification::Registered,now)?; }
+    pg.commit()?;
+    if sessions.email_enabled { sessions.metrics.increment("notification_outbox_enqueued"); }
+    sessions.metrics.increment("accounts_confirmed");
+    sessions.metrics.increment("sessions_created");
+    Ok(response)
+}

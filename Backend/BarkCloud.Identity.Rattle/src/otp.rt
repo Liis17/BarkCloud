@@ -1,0 +1,286 @@
+use crate::{clock,crypto,passkeys,password,webauthn};
+use crate::failure::{Failure,Refusal};
+use crate::json::Json;
+use crate::passkeys::REQUIRED;
+use crate::password::OTP;
+use crate::pg::{Connection,Parameter};
+use crate::proto::{Arguments,Message};
+use crate::sessions::{header,Notification,Sessions};
+
+const MISSING: Refusal = Refusal { code:"A0D92E59-DC33-4072-BFDE-12E7E26FAAD0", message:"Для вызова этого метода, необходимо создать otp" };
+const APP: &str = "Authenticator приложение";
+const OFF: &str = "Отключена";
+
+#[derive(Drop)]
+struct State {
+    version: i64, selected: Option<i32>, app: bool, email: bool,
+    secret: String, generation: i64, pending: String, expiry: i64, pending_version: i64,
+}
+
+#[unconfined]
+fn state(pg: &mut Connection, user: i64) -> Result<State,Failure> {
+    let rows = pg.query(r#"SELECT coalesce((SELECT "SecurityStateVersion" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1),0),
+        a."SelectedOtpType",a."OtpEnabled",a."EmailOtpEnabled",a."OtpSecret",a."OtpSecretGeneration",
+        a."PendingOtpSecret",a."PendingOtpSecretExpiresAt",a."PendingOtpSecurityStateVersion"
+        FROM (SELECT 1) seed LEFT JOIN "AuthUserProperties" a ON a."UserId"=$1"#,&[Parameter::Long(user)])?;
+    let mut row = rows.row(0);
+    Ok(State {version:row.long(),selected:row.optional_int(),app:row.bool(),email:row.bool(),
+        secret:row.text(),generation:row.long(),pending:row.text(),expiry:row.long(),pending_version:row.long()})
+}
+
+// Re-check the owner's state after the password and second factor were verified outside the lock.
+#[unconfined]
+fn lock_setup(pg: &mut Connection, user: i64, before: &State) -> Result<(),Failure> {
+    passkeys::lock(pg,user)?;
+    let after = state(pg,user)?;
+    if before.version!=after.version || before.selected!=after.selected || before.app!=after.app || before.email!=after.email {
+        return Err(Failure::Refused(REQUIRED));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn issue(pg: &mut Connection, sessions: &Sessions, user: i64, purpose: i32, old: &State,
+    headers: &crate::hpack::Request, peer: &str) -> Result<Message,Failure> {
+    let code = sessions.tokens.exchange("code",Vec::new())?.get("value").optional_text()
+        .filter(|value| value.len()==6).ok_or(Failure::Other("Invalid code reply".to_string()))?;
+    if purpose==5 {
+        passkeys::lock(pg,user)?;
+        if state(pg,user)?.version!=old.version { return Err(Failure::Refused(REQUIRED)); }
+    } else { lock_setup(pg,user,old)?; }
+    let now = clock::now();
+    let sent = pg.execute(r#"INSERT INTO "AuthUserProperties" AS a
+        ("UserId","EmailAuthCodeAttempts","EmailOtpEnabled","OtpEnabled","PendingOtpSecurityStateVersion",
+         "OtpSecretGeneration","ReauthPasswordAttempts","SelectedOtpType","LastEmailAuthCode","EmailAuthCodePurpose",
+         "EmailAuthCodeIssuedAt","EmailAuthCodeExpiresAt")
+        VALUES ($1,0,false,false,0,0,0,0,$2,$3,$4,$5) ON CONFLICT ("UserId") DO UPDATE SET
+        "LastEmailAuthCode"=$2,"EmailAuthCodePurpose"=$3,"EmailAuthCodeRequestId"=NULL,"EmailAuthCodeIssuedAt"=$4,
+        "EmailAuthCodeExpiresAt"=$5,"EmailAuthCodeAttempts"=0
+        WHERE a."EmailAuthCodePurpose" IS DISTINCT FROM $3 OR a."EmailAuthCodeRequestId" IS NOT NULL
+        OR a."EmailAuthCodeIssuedAt" IS NULL OR a."EmailAuthCodeIssuedAt"<=$6"#,
+        &[Parameter::Long(user),Parameter::Text(&code),Parameter::Int(purpose),Parameter::Time(now),
+          Parameter::Time(now+5*clock::MINUTE),Parameter::Time(now-clock::MINUTE)])? == 1;
+    if purpose==2 {
+        pg.execute(r#"UPDATE "AuthUserProperties" SET "SelectedOtpType"=2 WHERE "UserId"=$1"#,&[Parameter::Long(user)])?;
+    }
+    let issued = if sent || purpose==2 { now } else {
+        pg.query(r#"SELECT "EmailAuthCodeIssuedAt" FROM "AuthUserProperties" WHERE "UserId"=$1"#,
+            &[Parameter::Long(user)])?.scalar_long()
+    };
+    if sent && sessions.email_enabled {
+        let (kind,title) = match purpose {
+            2 => (2,"Код подтверждения для привязки"),
+            4 => (3,"Код подтверждения смены метода 2FA"),
+            _ => (3,"Код подтверждения отключения Email 2FA"),
+        };
+        sessions.enqueue(pg,user,headers,peer,Notification::OtpCode(kind,title.to_string(),code),now)?;
+    }
+    pg.commit()?;
+    if sent && sessions.email_enabled {
+        sessions.metrics.increment("notification_outbox_enqueued");
+        if purpose==2 { sessions.metrics.increment("otp_email_codes_sent"); }
+    }
+    if purpose==2 {
+        sessions.metrics.increment("otp_setup_email");
+        return Ok(Message::new());
+    }
+    let retry = ((issued+clock::MINUTE-clock::now()+999999)/1000000).max(1);
+    Err(Failure::Detailed("C1576884-12D8-4722-A7EE-9F9789AD1265","Необходимо 2FA ввести код".to_string(),
+        vec![("x-otp-method","email".to_string()),("x-otp-retry-after-seconds",retry.to_string()),
+            ("x-otp-mail-status",if sent { "sent".to_string() } else { "existing".to_string() })]))
+}
+
+// Attempts are recorded outside the mutation transaction, consumption inside it.
+#[unconfined]
+fn reserve_email(pg: &mut Connection, user: i64, purpose: i32, code: &str) -> Result<(i64,i64),Failure> {
+    if code.is_empty() { return Err(Failure::Refused(OTP)); }
+    let rows = pg.query(r#"UPDATE "AuthUserProperties" SET "EmailAuthCodeAttempts"="EmailAuthCodeAttempts"+1
+        WHERE "UserId"=$1 AND "EmailAuthCodeRequestId" IS NULL AND "EmailAuthCodePurpose"=$2
+        AND "LastEmailAuthCode" IS NOT NULL AND "EmailAuthCodeIssuedAt" IS NOT NULL
+        AND "EmailAuthCodeExpiresAt">$3 AND "EmailAuthCodeAttempts"<5
+        RETURNING "LastEmailAuthCode","EmailAuthCodeIssuedAt","EmailAuthCodeExpiresAt""#,
+        &[Parameter::Long(user),Parameter::Int(purpose),Parameter::Time(clock::now())])?;
+    let mut row = rows.first().ok_or(Failure::Refused(OTP))?;
+    if !crypto::are_equal(row.text().as_bytes(),code.as_bytes()) { return Err(Failure::Refused(OTP)); }
+    Ok((row.long(),row.long()))
+}
+
+#[unconfined]
+fn consume_email(pg: &mut Connection, user: i64, purpose: i32, code: &str, stamp: (i64,i64)) -> Result<(),Failure> {
+    if pg.execute(r#"UPDATE "AuthUserProperties" SET "LastEmailAuthCode"=NULL,"EmailAuthCodePurpose"=NULL,
+        "EmailAuthCodeIssuedAt"=NULL,"EmailAuthCodeExpiresAt"=NULL,"EmailAuthCodeAttempts"=0
+        WHERE "UserId"=$1 AND "EmailAuthCodeRequestId" IS NULL AND "EmailAuthCodePurpose"=$2 AND "LastEmailAuthCode"=$3
+        AND "EmailAuthCodeIssuedAt"=$4 AND "EmailAuthCodeExpiresAt"=$5 AND "EmailAuthCodeExpiresAt">$6 AND "EmailAuthCodeAttempts"<=5"#,
+        &[Parameter::Long(user),Parameter::Int(purpose),Parameter::Text(code),Parameter::Time(stamp.0),
+          Parameter::Time(stamp.1),Parameter::Time(clock::now())])? != 1 { return Err(Failure::Refused(OTP)); }
+    Ok(())
+}
+
+#[unconfined]
+fn verify_totp(sessions: &Sessions, user: i64, secret: &str, generation: i64, code: &str, metric: &'static str) -> Result<i64,Failure> {
+    let reply = sessions.tokens.exchange("totp",vec![("user",Json::Number(user.to_string())),
+        ("secret",Json::Text(secret.to_string())),("generation",Json::Number(generation.to_string())),
+        ("code",Json::Text(code.to_string()))])?;
+    reply.get("step").long().ok_or_else(|| {
+        sessions.metrics.increment("otp_authenticator_failed");
+        sessions.metrics.increment(metric);
+        Failure::Refused(OTP)
+    })
+}
+
+#[unconfined]
+fn consume_totp(pg: &mut Connection, user: i64, old: &State, step: i64) -> Result<(),Failure> {
+    password::consume(pg,user,password::Factor::Totp {secret:old.secret.clone(),generation:old.generation,step})
+        .map_err(|e| match e { Failure::Refused(_) => Failure::Refused(OTP), _ => e })
+}
+
+#[unconfined]
+fn check_password(pg: &mut Connection, sessions: &Sessions, user: i64, value: &str, metric: &'static str) -> Result<(),Failure> {
+    password::verify(pg,sessions,user,value).map_err(|error| {
+        if let Failure::Refused(_) = &error { sessions.metrics.increment(metric); }
+        error
+    })
+}
+
+#[unconfined]
+fn enable(pg: &mut Connection, sessions: &Sessions, user: i64, args: &Arguments, headers: &crate::hpack::Request, peer: &str) -> Result<Message,Failure> {
+    if header(headers,"x-device-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"4E98408C-C969-4737-936B-A2AABB05B88D",message:"Этот запрос требует передачу x-device-name"}));
+    }
+    if header(headers,"x-os-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"575EBB8D-5687-40F5-BFBB-93CD46D7564B",message:"Этот запрос требует передачу x-os-name"}));
+    }
+    if header(headers,"x-app-name").is_empty() || header(headers,"x-app-version").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"FFE79950-5668-4786-A834-6B490650FE62",message:"Этот запрос требует передачи x-app-name и x-app-version"}));
+    }
+    let mut request = Message::new();
+    request.long(1,user);
+    let info = sessions.request("GetById",request)?;
+    let kind = args.int(1);
+    if kind!=1 && kind!=2 { return Ok(Message::new()); }
+    if kind==2 && !sessions.email_enabled {
+        return Err(Failure::Refused(Refusal {code:"A1F0C3E2-5B47-4E8A-9C21-7D6F0B2E9A14",message:"Почта на сервере не настроена — операция недоступна"}));
+    }
+    let old = state(pg,user)?;
+    if kind==2 {
+        let mut contact = Message::new();
+        contact.long(1,user);
+        let result = sessions.request("GetUserContacts",contact)?;
+        let owner = Arguments::read(&result).and_then(|a| a.nested(1)).ok_or(Failure::Other("Missing user".to_string()))?;
+        if owner.long(1)!=user { return Err(Failure::Refused(REQUIRED)); }
+        return issue(pg,sessions,user,2,&old,headers,peer);
+    }
+    check_password(pg,sessions,user,args.text(2),"otp_setup_failed_invalid_password")?;
+    let mut email = None;
+    let mut step = None;
+    if old.app {
+        webauthn::reserve(pg,&format!("otp:{user}"),10)?;
+        step = Some(verify_totp(sessions,user,&old.secret,old.generation,args.text(3),"otp_setup_failed_invalid_otp")?);
+    } else if old.email {
+        if args.text(4).is_empty() { return issue(pg,sessions,user,4,&old,headers,peer); }
+        email = Some(reserve_email(pg,user,4,args.text(4))?);
+    }
+    let owner = Arguments::read(&info).and_then(|a| a.nested(1)).ok_or(Failure::Other("Missing user".to_string()))?;
+    if owner.long(1)!=user { return Err(Failure::Refused(REQUIRED)); }
+    let result = sessions.tokens.exchange("enrollTotp",vec![("username",Json::Text(owner.text(4).to_string()))])?;
+    let seed = result.get("seed").optional_text().filter(|v| v.len()==32).ok_or(Failure::Other("Invalid TOTP seed".to_string()))?;
+    let image = result.get("image").optional_text().filter(|v| !v.is_empty()).ok_or(Failure::Other("Missing TOTP image".to_string()))?;
+    lock_setup(pg,user,&old)?;
+    if let Some(stamp) = email { consume_email(pg,user,4,args.text(4),stamp)?; }
+    if let Some(value) = step { consume_totp(pg,user,&old,value)?; }
+    if pg.execute(r#"UPDATE "AuthUserProperties" SET "PendingOtpSecret"=$2,"PendingOtpSecretExpiresAt"=$3,
+        "PendingOtpSecurityStateVersion"=$4,"SelectedOtpType"=1 WHERE "UserId"=$1"#,
+        &[Parameter::Long(user),Parameter::Text(&seed),Parameter::Time(clock::now()+10*clock::MINUTE),Parameter::Long(old.version)])? != 1 {
+        return Err(Failure::Refused(REQUIRED));
+    }
+    pg.commit()?;
+    sessions.metrics.increment("otp_setup_authenticator");
+    let mut reply = Message::new();
+    reply.text(1,&image);
+    reply.text(2,&seed);
+    Ok(reply)
+}
+
+#[unconfined]
+fn confirm(pg: &mut Connection, sessions: &Sessions, user: i64, old: &State, code: &str) -> Result<&'static str,Failure> {
+    if old.selected==Some(1) {
+        if old.pending.is_empty() || old.expiry<=clock::now() { return Err(Failure::Refused(MISSING)); }
+        webauthn::reserve(pg,&format!("otp:{user}"),10)?;
+        if old.version!=old.pending_version { return Err(Failure::Refused(OTP)); }
+        let step = verify_totp(sessions,user,&old.pending,old.generation+1,code,"otp_confirmation_failed")?;
+        passkeys::lock(pg,user)?;
+        let current = state(pg,user)?;
+        if current.selected!=Some(1) || current.version!=old.pending_version { return Err(Failure::Refused(OTP)); }
+        if pg.execute(r#"UPDATE "AuthUserProperties" SET "OtpSecret"="PendingOtpSecret","OtpEnabled"=true,
+            "OtpSecretGeneration"="OtpSecretGeneration"+1,"LastAcceptedTotpStep"=$5,"PendingOtpSecret"=NULL,
+            "PendingOtpSecretExpiresAt"=NULL,"PendingOtpSecurityStateVersion"=0 WHERE "UserId"=$1 AND "SelectedOtpType"=1
+            AND "PendingOtpSecret"=$2 AND "PendingOtpSecurityStateVersion"=$3 AND "PendingOtpSecretExpiresAt">$4"#,
+            &[Parameter::Long(user),Parameter::Text(&old.pending),Parameter::Long(old.version),Parameter::Time(clock::now()),Parameter::Long(step)])? != 1 {
+            sessions.metrics.increment("otp_authenticator_failed");
+            sessions.metrics.increment("otp_confirmation_failed");
+            return Err(Failure::Refused(OTP));
+        }
+        return Ok(APP);
+    }
+    let stamp = reserve_email(pg,user,2,code).map_err(|error| {
+        if let Failure::Refused(_) = &error {
+            sessions.metrics.increment("otp_email_failed");
+            sessions.metrics.increment("otp_confirmation_failed");
+        }
+        error
+    })?;
+    passkeys::lock(pg,user)?;
+    if state(pg,user)?.selected!=Some(2) { return Err(Failure::Refused(OTP)); }
+    consume_email(pg,user,2,code,stamp)?;
+    pg.execute(r#"UPDATE "AuthUserProperties" SET "EmailOtpEnabled"=true WHERE "UserId"=$1"#,&[Parameter::Long(user)])?;
+    Ok("Email")
+}
+
+#[unconfined]
+pub fn run(pg: &mut Connection, sessions: &Sessions, method: &str, user: i64, args: &Arguments,
+    headers: &crate::hpack::Request, peer: &str) -> Result<Message,Failure> {
+    if method=="identity.IdentityApi/EnableOtpVerification" { return enable(pg,sessions,user,args,headers,peer); }
+    let old = state(pg,user)?;
+    if old.selected.is_none() { return Err(Failure::Refused(MISSING)); }
+    let confirming = method=="identity.IdentityApi/ConfirmOtpVerification";
+    let kind = args.int(1);
+    let (before,after) = if confirming {
+        if old.selected!=Some(1) && old.selected!=Some(2) { return Ok(Message::new()); }
+        let before = if old.app { APP } else if old.email { "Email" } else { OFF };
+        (before,confirm(pg,sessions,user,&old,args.text(1))?)
+    } else if kind==1 {
+        if !old.app { return Err(Failure::Refused(MISSING)); }
+        webauthn::reserve(pg,&format!("otp:{user}"),10)?;
+        let step = verify_totp(sessions,user,&old.secret,old.generation,args.text(2),"otp_disable_failed")?;
+        passkeys::lock(pg,user)?;
+        consume_totp(pg,user,&old,step)?;
+        pg.execute(r#"UPDATE "AuthUserProperties" SET "OtpEnabled"=false,"PendingOtpSecret"=NULL,"PendingOtpSecretExpiresAt"=NULL
+            WHERE "UserId"=$1"#,&[Parameter::Long(user)])?;
+        (APP,OFF)
+    } else if kind==2 {
+        check_password(pg,sessions,user,args.text(3),"otp_disable_failed")?;
+        if !old.email { return Err(Failure::Refused(REQUIRED)); }
+        if args.text(4).is_empty() { return issue(pg,sessions,user,5,&old,headers,peer); }
+        let stamp = reserve_email(pg,user,5,args.text(4))?;
+        passkeys::lock(pg,user)?;
+        let current = state(pg,user)?;
+        if !current.email || current.version!=old.version { return Err(Failure::Refused(REQUIRED)); }
+        consume_email(pg,user,5,args.text(4),stamp)?;
+        pg.execute(r#"UPDATE "AuthUserProperties" SET "EmailOtpEnabled"=false WHERE "UserId"=$1"#,&[Parameter::Long(user)])?;
+        ("Email",OFF)
+    } else {
+        passkeys::lock(pg,user)?;
+        ("Неизвестно",OFF)
+    };
+    if sessions.email_enabled {
+        sessions.enqueue(pg,user,headers,peer,Notification::OtpChanged(before.to_string(),after.to_string()),clock::now())?;
+    }
+    pg.commit()?;
+    if sessions.email_enabled { sessions.metrics.increment("notification_outbox_enqueued"); }
+    if confirming {
+        sessions.metrics.increment(if after==APP { "otp_authenticator_verified" } else { "otp_email_verified" });
+        sessions.metrics.increment(if after==APP { "otp_enabled_authenticator" } else { "otp_enabled_email" });
+    } else if kind==1 { sessions.metrics.increment("otp_disabled_authenticator"); }
+    else if kind==2 { sessions.metrics.increment("otp_disabled_email"); }
+    Ok(Message::new())
+}

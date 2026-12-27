@@ -1,0 +1,198 @@
+use crate::{clock,id,webauthn};
+use crate::failure::{Failure,Refusal};
+use crate::pg::{Connection,Parameter};
+use crate::proto::{Arguments,Message};
+use crate::sessions::{header,Notification,Sessions};
+
+// Use an independent target for all successful outcomes, including throttled requests.
+#[unconfined]
+fn reply(reset: id::Id, start: std::time::Instant) -> Message {
+    let delay = u64::from(id::new().to_be_bytes()[0]) * 200 / 256;
+    let target = std::time::Duration::from_millis(100+delay);
+    std::thread::sleep(target.saturating_sub(start.elapsed()));
+    let mut response = Message::new();
+    response.text(1,&id::show(reset));
+    response
+}
+
+#[unconfined]
+fn mail_slot(pg: &mut Connection, key: &str, limit: i32, minutes: i64) -> Result<bool,Failure> {
+    match webauthn::window(pg,key,limit,minutes) {
+        Ok(()) => Ok(true),
+        Err(Failure::Detailed(_,_,_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[unconfined]
+pub fn begin(pg: &mut Connection, sessions: &Sessions, args: &Arguments, headers: &crate::hpack::Request, peer: &str) -> Result<Message,Failure> {
+    let start = std::time::Instant::now();
+    let kind = args.int(3);
+    if kind==1 { return Err(Failure::Refused(crate::password::OTP)); }
+    let username = args.text(1).trim();
+    let email = args.text(2).trim();
+    if username.is_empty() && email.is_empty() {
+        return Err(Failure::Refused(Refusal {code:"55872FA3-4F77-4C5A-B471-C25699BA20C0",message:"Не передан ни логин ни email"}));
+    }
+    validate(headers)?;
+    if !sessions.email_enabled {
+        return Err(Failure::Refused(Refusal {code:"A1F0C3E2-5B47-4E8A-9C21-7D6F0B2E9A14",message:"Почта на сервере не настроена — операция недоступна"}));
+    }
+    webauthn::window(pg,&format!("reset-ip:ip:{}",crate::service::limit_ip(headers,peer)),10,60)?;
+    let mut lookup = Message::new();
+    if username.is_empty() { lookup.text(2,email); } else { lookup.text(1,username); }
+    let result = match sessions.request("FindByLogin",lookup) {
+        Ok(result) => result,
+        Err(Failure::Refused(reason)) if reason.code=="A4DAB334-1067-4838-A782-C4257DC838F7" => {
+            sessions.metrics.increment("password_reset_user_not_found");
+            return Ok(reply(id::new(),start));
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(info) = Arguments::read(&result).and_then(|a| a.nested(1)) else {
+        sessions.metrics.increment("password_reset_user_not_found");
+        return Ok(reply(id::new(),start));
+    };
+    let user = info.long(1);
+    if !mail_slot(pg,&format!("reset-mail-cooldown:{user}"),1,1)? ||
+       !mail_slot(pg,&format!("reset-mail-hourly:{user}"),5,60)? {
+        sessions.metrics.increment("password_reset_mail_throttled");
+        let rows = pg.query(r#"SELECT "Id" FROM "ResetPasswords" WHERE "UserId"=$1 AND "OtpType"=2
+            AND NOT "IsApproved" AND "ExpiresAt">$2 AND "OtpAttempts"<5 ORDER BY "CreatedAt" DESC LIMIT 1"#,
+            &[Parameter::Long(user),Parameter::Time(clock::now())])?;
+        if let Some(mut row) = rows.first() { return Ok(reply(row.id(),start)); }
+        return Ok(reply(id::new(),start));
+    }
+    let code = sessions.tokens.exchange("code",Vec::new())?.get("value").optional_text()
+        .filter(|value| value.len()==6).ok_or(Failure::Other("Invalid code reply".to_string()))?;
+    let reset = id::new();
+    let now = clock::now();
+    pg.begin();
+    pg.execute(r#"INSERT INTO "ResetPasswords" ("Id","UserId","CreatedAt","ExpiresAt","OtpCode","OtpType","OtpAttempts","IsApproved")
+        VALUES ($1,$2,$3,$4,$5,$6,0,false)"#,
+        &[Parameter::Id(reset),Parameter::Long(user),Parameter::Time(now),Parameter::Time(now+5*clock::MINUTE),
+          Parameter::Text(&code),Parameter::Int(kind)])?;
+    sessions.enqueue(pg,user,headers,peer,Notification::Reset(info.text(4).to_string(),code),now)?;
+    pg.commit()?;
+    sessions.metrics.increment("notification_outbox_enqueued");
+    sessions.metrics.increment("password_reset_initiated_email");
+    sessions.metrics.increment("otp_email_codes_sent");
+    Ok(reply(reset,start))
+}
+
+fn validate(headers: &crate::hpack::Request) -> Result<(),Failure> {
+    if header(headers,"x-device-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"4E98408C-C969-4737-936B-A2AABB05B88D",message:"Этот запрос требует передачу x-device-name"}));
+    }
+    if header(headers,"x-os-name").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"575EBB8D-5687-40F5-BFBB-93CD46D7564B",message:"Этот запрос требует передачу x-os-name"}));
+    }
+    if header(headers,"x-app-name").is_empty() || header(headers,"x-app-version").is_empty() {
+        return Err(Failure::Refused(Refusal {code:"FFE79950-5668-4786-A834-6B490650FE62",message:"Этот запрос требует передачи x-app-name и x-app-version"}));
+    }
+    Ok(())
+}
+
+const UNKNOWN_RESET: Refusal = Refusal { code:"5B9A8269-617E-4D4C-9696-A554C59E3A86",message:"Неверный идентификатор кода сброса пароля" };
+const USED: Refusal = Refusal { code:"BE708516-BF40-44F9-A6D1-A7F30AB02BED",message:"Невозможно повторно сбросить пароль по этому идентификатору сброса" };
+const EXPIRED: Refusal = Refusal { code:"9F3D1B82-8E55-4C71-BD2A-3D7FAC2E6AE1",message:"Срок действия идентификатора сброса пароля истёк" };
+
+#[unconfined]
+fn check(pg:&mut Connection,reset:id::Id,owner:Option<i64>) -> Result<(i64,String),Failure> {
+    let rows=pg.query(r#"SELECT "UserId","IsApproved","ExpiresAt","OtpType","OtpCode" FROM "ResetPasswords" WHERE "Id"=$1"#,&[Parameter::Id(reset)])?;
+    let mut row=rows.first().ok_or(Failure::Refused(UNKNOWN_RESET))?;
+    let user=row.long();
+    if owner.is_some() && owner!=Some(user) { return Err(Failure::Refused(UNKNOWN_RESET)); }
+    if row.bool() { return Err(Failure::Refused(USED)); }
+    if row.long()<=clock::now() { return Err(Failure::Refused(EXPIRED)); }
+    if row.int()!=2 { return Err(Failure::Refused(crate::password::OTP)); }
+    Ok((user,row.text()))
+}
+
+fn failed(sessions: &Sessions, metric: &'static str, reason: Refusal) -> Failure {
+    sessions.metrics.increment("password_reset_confirmation_failed");
+    sessions.metrics.increment(metric);
+    Failure::Refused(reason)
+}
+
+#[unconfined]
+pub fn confirm(pg:&mut Connection,sessions:&Sessions,args:&Arguments,headers:&crate::hpack::Request,peer:&str) -> Result<Message,Failure> {
+    use crate::password::{self,Factor,OTP};
+    use crate::json::Json;
+    let reset=id::parse(args.text(1)).ok_or(Failure::Other("Invalid reset ID".to_string()))?;
+    validate(headers)?;
+    webauthn::window(pg,&format!("reset-confirm-ip:ip:{}",crate::service::limit_ip(headers,peer)),30,15)?;
+    let (user,code)=check(pg,reset,None).map_err(|error| {
+        if error.is(UNKNOWN_RESET) { return failed(sessions,"password_reset_confirmation_failed_not_found",UNKNOWN_RESET); }
+        if error.is(USED) { return failed(sessions,"password_reset_confirmation_failed_already_used",USED); }
+        if error.is(EXPIRED) { return failed(sessions,"password_reset_confirmation_failed_expired",EXPIRED); }
+        error
+    })?;
+    let owner=[Parameter::Long(user)];
+    if pg.execute(r#"UPDATE "ResetPasswords" SET "OtpAttempts"="OtpAttempts"+1 WHERE "Id"=$1 AND NOT "IsApproved"
+        AND "ExpiresAt">$2 AND "OtpAttempts"<5"#,&[Parameter::Id(reset),Parameter::Time(clock::now())])?!=1 {
+        return Err(failed(sessions,"password_reset_confirmation_failed_attempts_exceeded",OTP));
+    }
+    if code.is_empty() || !crate::crypto::are_equal(code.as_bytes(),args.text(2).as_bytes()) {
+        return Err(failed(sessions,"otp_email_failed",OTP));
+    }
+    sessions.metrics.increment("otp_email_verified");
+    let factor=if pg.query(r#"SELECT 1 FROM "AuthUserProperties" WHERE "UserId"=$1 AND "OtpEnabled""#,&owner)?.is_empty() {
+        Factor::Plain
+    } else {
+        if args.text(5).is_empty() {
+            sessions.metrics.increment("auth_otp_required");
+            return Err(password::needed("authenticator"));
+        }
+        let verified=password::factor(pg,sessions,user,args.text(5)).map_err(|error| {
+            if error.is(OTP) { failed(sessions,"otp_authenticator_failed",OTP) } else { error }
+        })?;
+        if matches!(&verified,Factor::Totp {..}) { sessions.metrics.increment("otp_authenticator_verified"); }
+        verified
+    };
+    let new=args.text(3);
+    if new.is_empty() { return Err(Failure::Refused(Refusal {code:"C806D28E-4F95-4EE7-86A8-8CAB6125730A",message:"Укажите новый пароль"})); }
+    let current=pg.query(r#"SELECT "PasswordHash" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&owner)?;
+    if let Some(mut row)=current.first() {
+        let old=row.text();
+        if !old.is_empty() && sessions.tokens.exchange("verify",vec![("password",Json::Text(new.to_string())),("hash",Json::Text(old))])?.get("valid").bool()==Some(true) {
+            return Err(failed(sessions,"password_reset_confirmation_failed_same_as_old",password::SAME));
+        }
+    }
+    let hash=sessions.tokens.exchange("hash",vec![("password",Json::Text(new.to_string()))])?.get("hash").optional_text()
+        .filter(|h| !h.is_empty()).ok_or(Failure::Other("Missing password hash".to_string()))?;
+    let mut device=header(headers,"x-device-id");
+    if device.is_empty() { device=id::show(id::new()); }
+    crate::passkeys::lock(pg,user)?;
+    let (_,locked)=check(pg,reset,Some(user))?;
+    if !crate::crypto::are_equal(locked.as_bytes(),args.text(2).as_bytes()) { return Err(Failure::Refused(OTP)); }
+    if !pg.query(r#"SELECT 1 FROM "AuthUserProperties" WHERE "UserId"=$1 AND "OtpEnabled""#,&owner)?.is_empty() {
+        if !matches!(&factor,Factor::Totp {..}) { return Err(password::needed("authenticator")); }
+        password::consume(pg,user,factor).map_err(|e| match e {
+            Failure::Refused(_) => Failure::Refused(OTP), other => other,
+        })?;
+    }
+    let now=clock::now();
+    if pg.execute(r#"UPDATE "ResetPasswords" SET "IsApproved"=true WHERE "Id"=$1 AND "OtpType"=2
+        AND NOT "IsApproved" AND "ExpiresAt">$2"#,&[Parameter::Id(reset),Parameter::Time(now)])?!=1 { return Err(failed(sessions,"password_reset_confirmation_failed_already_used",USED)); }
+    let revoke=args.optional_bool(4).unwrap_or(true);
+    if revoke {
+        pg.execute(r#"DELETE FROM "RevokedSessions" WHERE "ExpiresAt"<=$1"#,&[Parameter::Time(now)])?;
+        pg.execute(r#"WITH removed AS (DELETE FROM "RefreshTokens" WHERE "UserId"=$1 RETURNING "DeviceId","Id")
+            INSERT INTO "RevokedSessions" ("UserId","DeviceId","RevokedAt","ExpiresAt","MaxSessionId")
+            SELECT $1,"DeviceId",$2,$3,max("Id") FROM removed GROUP BY "DeviceId""#,
+            &[Parameter::Long(user),Parameter::Time(now),Parameter::Time(now+sessions.lifetime)])?;
+    }
+    if args.optional_bool(6).unwrap_or(true) { pg.execute(r#"DELETE FROM "WebAuthnCredentials" WHERE "UserId"=$1"#,&owner)?; }
+    let record=pg.query(r#"SELECT "Id" FROM "UserPasswords" WHERE "UserId"=$1 LIMIT 1"#,&owner)?;
+    password::save(pg,user,record.first().map(|mut row| row.long()),&hash,now)?;
+    let response=sessions.create_pair(pg,user,&device)?;
+    if sessions.email_enabled { sessions.enqueue(pg,user,headers,peer,Notification::PasswordChanged,now)?; }
+    pg.commit()?;
+    if revoke { sessions.metrics.increment("sessions_revoked"); }
+    if sessions.email_enabled { sessions.metrics.increment("notification_outbox_enqueued"); }
+    sessions.metrics.increment("password_resets_confirmed");
+    sessions.metrics.increment("sessions_created");
+    sessions.metrics.increment("tokens_refreshed");
+    Ok(response)
+}

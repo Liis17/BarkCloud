@@ -1,0 +1,83 @@
+//! ASP.NET Core's IdentityCors and unary gRPC-Web transport.
+use crate::crypto;
+use crate::hpack::{self, Request};
+use crate::http2::{self, Response};
+
+const BINARY: &str = "application/grpc-web";
+const TEXT: &str = "application/grpc-web-text";
+const NATIVE: &str = "application/grpc";
+const EXPOSED: &str = "grpc-status,grpc-message,grpc-status-details-bin,x-error-code";
+
+fn media(value: &str) -> &str {
+    value.split([';', '+']).next().unwrap_or("").trim()
+}
+
+pub fn response_type(request: &Request) -> Option<&'static str> {
+    let content = media(request.get("content-type")?);
+    if content.eq_ignore_ascii_case(NATIVE) { return Some(NATIVE); }
+    if !request.path().starts_with("/barkcloud.identity.IdentityApi/") ||
+       !(content.eq_ignore_ascii_case(BINARY) || content.eq_ignore_ascii_case(TEXT)) { return None; }
+    // GrpcWebMiddleware negotiates output separately. The default response is binary.
+    if media(request.get("accept").unwrap_or("")).eq_ignore_ascii_case(TEXT) { Some(TEXT) } else { Some(BINARY) }
+}
+
+pub fn text_request(request: &Request) -> bool {
+    media(request.get("content-type").unwrap_or("")).eq_ignore_ascii_case(TEXT)
+}
+
+pub fn preflight(request: &Request) -> Option<Response> {
+    if request.get(":method") != Some("OPTIONS") || request.get("origin").is_none() { return None; }
+    let method = request.get("access-control-request-method")?;
+    let mut head = http2::response_head(204);
+    hpack::encode(&mut head, "access-control-allow-origin", "*");
+    hpack::encode(&mut head, "access-control-allow-methods", method);
+    if let Some(names) = request.get("access-control-request-headers") && !names.is_empty() {
+        hpack::encode(&mut head, "access-control-allow-headers", names);
+    }
+    Some(Response { head, body: Vec::new(), tail: Vec::new() })
+}
+
+pub fn head(request: &Request, status: u16) -> Vec<u8> {
+    let mut head = http2::response_head(status);
+    if request.get("origin").is_some() {
+        hpack::encode(&mut head, "access-control-allow-origin", "*");
+        hpack::encode(&mut head, "access-control-expose-headers", EXPOSED);
+    }
+    head
+}
+
+// A flush can end a padded base64 segment anywhere, even inside a gRPC frame.
+// from_base64 stops at the first padding byte, so decode the segments separately.
+pub fn decode(body: &[u8]) -> Option<Vec<u8>> {
+    let encoded = std::str::from_utf8(body).ok()?;
+    let mut bytes = Vec::new();
+    let mut rest = encoded;
+    while !rest.is_empty() {
+        let end = match rest.find('=') {
+            Some(index) if index % 4 == 2 => {
+                let end = index.saturating_add(2);
+                if rest.get(index..end) != Some("==") { return None; }
+                end
+            }
+            Some(index) if index % 4 == 3 => index.saturating_add(1),
+            Some(_) => return None,
+            None if rest.len() % 4 == 0 => rest.len(),
+            None => return None,
+        };
+        let (part, after) = rest.split_at_checked(end)?;
+        bytes.extend_from_slice(&crypto::from_base64(part)?);
+        rest = after;
+    }
+    Some(bytes)
+}
+
+pub fn success(mut body: Vec<u8>, content: &str) -> Vec<u8> {
+    if content == NATIVE { return body; }
+    // Errors are trailers-only responses in the initial headers. A successful unary
+    // response also carries a trailer frame readable by browser clients.
+    let trailer = b"grpc-status: 0\r\n";
+    body.push(0x80);
+    body.extend_from_slice(&u32::try_from(trailer.len()).unwrap_or(0).to_be_bytes());
+    body.extend_from_slice(trailer);
+    if content == TEXT { crypto::to_base64(&body).into_bytes() } else { body }
+}
