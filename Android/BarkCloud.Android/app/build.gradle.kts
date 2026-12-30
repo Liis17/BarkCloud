@@ -152,7 +152,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             if (releaseSigningConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -160,6 +161,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+    }
+
+    // Сжатый dex уменьшает скачиваемый APK ценой большего места на устройстве.
+    packaging {
+        dex {
+            useLegacyPackaging = true
         }
     }
 
