@@ -119,7 +119,11 @@ import com.barkfluff.BarkCloud.ui.components.RefreshContentSurface
 import com.barkfluff.BarkCloud.ui.components.RefreshIndicator
 import com.barkfluff.BarkCloud.ui.components.contentSurfaceTopPx
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
+import com.barkfluff.BarkCloud.ui.components.CloudSortMenu
 import com.barkfluff.BarkCloud.ui.components.mediaDateSections
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
+import com.barkfluff.BarkCloud.data.cloud.CloudSortField
+import com.barkfluff.BarkCloud.data.cloud.GallerySortStore
 import com.barkfluff.BarkCloud.ui.media.MediaCell
 import com.barkfluff.BarkCloud.ui.selection.SelectionAction
 import com.barkfluff.BarkCloud.ui.selection.SelectionActionBar
@@ -221,11 +225,16 @@ fun GalleryScreen(
     val sharer = rememberSelectionSharer()
     val offline = rememberOfflineActions()
 
-    val timeline = remember(cloudPhotos.items, cloudVideos.items) {
+    var chosenSort by remember { mutableStateOf(GallerySortStore.load(context)) }
+    val sortSupported = cloudPhotos.sortSupported && cloudVideos.sortSupported
+    val sort = if (sortSupported) chosenSort else CloudSort.GALLERY_DEFAULT
+    // Дата создания из EXIF — местное время съёмки без пояса, сервер отдаёт его как UTC.
+    val dateZone = if (sort.field == CloudSortField.TAKEN) ZoneOffset.UTC else ZoneId.systemDefault()
+    val timeline = remember(cloudPhotos.items, cloudVideos.items, sort) {
         (cloudPhotos.items + cloudVideos.items).distinctBy { it.id }.map { PhotoTimelineItem.Cloud(it) }
-            .sortedByDescending { it.dateMillis }
+            .let { items -> if (sort.descending) items.sortedByDescending { it.dateMillis } else items.sortedBy { it.dateMillis } }
     }
-    val dateSections = remember(timeline) { mediaDateSections(timeline) { it.dateMillis } }
+    val dateSections = remember(timeline, dateZone) { mediaDateSections(timeline, dateZone, sort.descending) { it.dateMillis } }
     val cloudAssets = remember(timeline) { timeline.mapNotNull { (it as? PhotoTimelineItem.Cloud)?.asset } }
     val selectedDeviceMediaKeys = state.selected
         .filter { it.startsWith(DEVICE_SELECTION_PREFIX) }
@@ -480,6 +489,15 @@ fun GalleryScreen(
                 height = headerHeight,
                 account = account,
                 onDates = if (dateSections.size > 1) ({ datesOpen = true }) else null,
+                sortMenu = {
+                    if (sortSupported) CloudSortMenu(sort, listOf(CloudSortField.UPLOADED, CloudSortField.TAKEN), enabled = !deletionState.isBusy) { next ->
+                        chosenSort = next
+                        GallerySortStore.save(context, next)
+                        photos.setSort(next)
+                        videos.setSort(next)
+                        scope.launch { gridState.scrollToItem(0) }
+                    }
+                },
                 selecting = state.selecting,
                 selectedCount = state.selected.size,
                 onClearSelection = viewModel::clearSelection,
@@ -820,11 +838,10 @@ fun GalleryScreen(
 
     if (datesOpen) {
         val headings = remember(dateSections) {
-            val zone = ZoneId.systemDefault()
             var index = 0
             dateSections.associate { section ->
                 // DatePicker кодирует локальный календарный день как полночь UTC.
-                val day = Instant.ofEpochMilli(section.items.first().dateMillis).atZone(zone).toLocalDate()
+                val day = Instant.ofEpochMilli(section.items.first().dateMillis).atZone(dateZone).toLocalDate()
                 val heading = index
                 index += 1 + section.items.size
                 day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() to heading
@@ -865,6 +882,7 @@ internal fun GalleryHeader(
     height: androidx.compose.ui.unit.Dp,
     account: @Composable () -> Unit,
     onDates: (() -> Unit)? = null,
+    sortMenu: @Composable () -> Unit = {},
     selecting: Boolean = false,
     selectedCount: Int = 0,
     onClearSelection: () -> Unit = {},
@@ -879,6 +897,7 @@ internal fun GalleryHeader(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (!selecting) sortMenu()
             if (!selecting && onDates != null) {
                 IconButton(onClick = onDates) {
                     Icon(Icons.Outlined.DateRange, contentDescription = stringResource(R.string.gallery_dates))

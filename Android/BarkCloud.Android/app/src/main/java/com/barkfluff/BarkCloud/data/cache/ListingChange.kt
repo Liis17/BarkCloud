@@ -27,6 +27,8 @@ internal data class ListingChange(
 
         fun directoryCreated(parentId: String) = ListingChange(setOf(ListingGroup.DIRECTORY.tag(parentId)))
 
+        fun directoryViewChanged(directoryId: String) = ListingChange(setOf(ListingGroup.DIRECTORY.tag(directoryId)))
+
         /** Переименование и перемещение файла; null среди [directoryIds] — папка неизвестна. */
         fun fileMoved(vararg directoryIds: String?) = ListingChange(
             directories(*directoryIds) +

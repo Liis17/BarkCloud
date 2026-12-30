@@ -10,6 +10,8 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
+import com.barkfluff.BarkCloud.data.cloud.FolderView
 import com.barkfluff.BarkCloud.data.cloud.PathCrumb
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.upload.UploadDestination
@@ -51,6 +53,9 @@ data class CloudBrowserUiState(
     val selected: Set<String> = emptySet(),
     /** Выполняется пакетное действие над выбором: панель и повторные действия заблокированы. */
     val isProcessing: Boolean = false,
+    /** Вид и сортировка папки; `null` — ещё не получены или сервер их не хранит. */
+    val view: FolderView? = null,
+    val isSavingView: Boolean = false,
 ) {
     val selecting: Boolean get() = selected.isNotEmpty()
 
@@ -70,9 +75,12 @@ class CloudBrowserViewModel(
     private var started = false
     private var cursorName: String? = null
     private var cursorEntryId = ""
+    private var cursor = ""
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var requestGeneration = 0L
+    /** Меняется вместе с видом: ответ, запрошенный до этого, несёт прежний вид. */
+    private var viewVersion = 0
     private var failedAppend = false
     private val observedCompleted = mutableSetOf<String>()
 
@@ -106,6 +114,7 @@ class CloudBrowserViewModel(
         if (!force && reloadJob?.isActive == true) return
         failedAppend = false
         val generation = ++requestGeneration
+        val startedViewVersion = viewVersion
         loadMoreJob?.cancel()
         loadMoreJob = null
         if (force) {
@@ -122,7 +131,7 @@ class CloudBrowserViewModel(
         }
         reloadJob = viewModelScope.launch {
             try {
-                val listing = cloudRepository.listDirectoryPage(directoryId, limit = DIRECTORY_PAGE_SIZE)
+                val listing = cloudRepository.listDirectoryPage(directoryId, limit = DIRECTORY_PAGE_SIZE, useSavedView = true)
                 val crumbs = if (directoryId.isEmpty()) emptyList() else try {
                     cloudRepository.path(directoryId)
                 } catch (e: CancellationException) {
@@ -133,6 +142,7 @@ class CloudBrowserViewModel(
                 if (generation != requestGeneration) return@launch
                 cursorName = listing.nextCursorName
                 cursorEntryId = listing.nextCursorEntryId
+                cursor = listing.nextCursor
                 _state.update {
                     if (generation != requestGeneration) it else it.copy(
                         isLoading = false,
@@ -143,6 +153,7 @@ class CloudBrowserViewModel(
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
+                        view = if (it.isSavingView || startedViewVersion != viewVersion) it.view else listing.view,
                         // Выбор сохраняется только для оставшихся элементов (удалённые и перемещённые выпадают).
                         selected = if (it.selected.isEmpty()) it.selected else it.selected intersect
                             (listing.subdirs.map { dir -> cloudDirKey(dir.id) } + listing.files.map { file -> cloudFileKey(file.id) }).toSet(),
@@ -156,6 +167,7 @@ class CloudBrowserViewModel(
                     if (denied) {
                         cursorName = null
                         cursorEntryId = ""
+                        cursor = ""
                     }
                     val errorRes = cloudErrorMessageRes(e, hasNetwork())
                     _state.update {
@@ -198,6 +210,7 @@ class CloudBrowserViewModel(
         val generation = requestGeneration
         val requestedCursorName = cursorName
         val requestedCursorEntryId = cursorEntryId
+        val requestedCursor = cursor
         _state.update { it.copy(isLoadingMore = true) }
         failedAppend = false
         loadMoreJob = viewModelScope.launch {
@@ -207,10 +220,12 @@ class CloudBrowserViewModel(
                     limit = DIRECTORY_PAGE_SIZE,
                     cursorName = requestedCursorName,
                     cursorEntryId = requestedCursorEntryId,
+                    cursor = requestedCursor,
                 )
                 if (generation != requestGeneration) return@launch
                 cursorName = page.nextCursorName
                 cursorEntryId = page.nextCursorEntryId
+                cursor = page.nextCursor
                 _state.update {
                     if (generation != requestGeneration) return@update it
                     val existingIds = it.files.mapTo(mutableSetOf()) { file -> file.id }
@@ -232,6 +247,7 @@ class CloudBrowserViewModel(
                     if (denied) {
                         cursorName = null
                         cursorEntryId = ""
+                        cursor = ""
                     }
                     _state.update {
                         it.copy(
@@ -247,6 +263,41 @@ class CloudBrowserViewModel(
                 }
             } finally {
                 if (generation == requestGeneration) _state.update { it.copy(isLoadingMore = false) }
+            }
+        }
+    }
+
+    fun setGridView(grid: Boolean) = saveView(reorder = false) { it.copy(grid = grid) }
+
+    fun setSort(sort: CloudSort) = saveView(reorder = true) { it.copy(sort = sort) }
+
+    /** Порядок считает сервер, поэтому после смены сортировки список читается заново с начала. */
+    private fun saveView(reorder: Boolean, change: (FolderView) -> FolderView) {
+        val previous = _state.value.view ?: return
+        if (_state.value.isSavingView) return
+        val next = change(previous)
+        viewVersion++
+        if (!reorder && hasNetwork() == false) {
+            // Без сети вид меняется только на экране, до следующего чтения папки.
+            _state.update { it.copy(view = next) }
+            return
+        }
+        _state.update { it.copy(view = next, isSavingView = true) }
+        viewModelScope.launch {
+            try {
+                cloudRepository.setDirectoryView(directoryId, next, reordered = reorder)
+                viewVersion++
+                _state.update {
+                    if (reorder) it.copy(isSavingView = false, subdirs = emptyList(), files = emptyList(), canLoadMore = false)
+                    else it.copy(isSavingView = false)
+                }
+                if (reorder) startReload(force = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(view = previous, isSavingView = false, snackbar = cloudErrorMessage(appContext, e, hasNetwork()))
+                }
             }
         }
     }
