@@ -8,6 +8,13 @@ import XCTest
 
 @MainActor
 final class UploadDeadlineTests: XCTestCase {
+    /// Срок операции и задержка токена внутри него. На CI паузы растягиваются на сотни миллисекунд, поэтому
+    /// запас с обеих сторон больше секунды: запрос успевает уйти, а отсчёт срока заново после токена
+    /// дал бы не меньше 4,5 с.
+    private static let operationDeadline: Duration = .seconds(3)
+    private static let tokenDelay: Duration = .milliseconds(1_500)
+    private static let maxElapsed: TimeInterval = 4.2
+
     func testBoundedCallerTimeoutDoesNotCancelSharedRefresh() async throws {
         let probe = DeadlineIntegrationProbe()
         let running = try await startServer(probe: probe)
@@ -141,7 +148,7 @@ final class UploadDeadlineTests: XCTestCase {
         let repository = UserRepository(
             grpc: grpc,
             transfer: transfer,
-            profilePictureDeadline: .milliseconds(600)
+            profilePictureDeadline: Self.operationDeadline
         )
         let startedAt = Date()
         let settingAvatar = Task {
@@ -149,7 +156,7 @@ final class UploadDeadlineTests: XCTestCase {
         }
 
         try await probe.waitForTokenCallCount(1)
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: Self.tokenDelay)
         await probe.releaseToken()
         try await probe.waitForProfilePictureCallCount(1)
         do {
@@ -159,7 +166,7 @@ final class UploadDeadlineTests: XCTestCase {
             XCTAssertEqual(rpc.code, .deadlineExceeded)
         }
 
-        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 0.9)
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), Self.maxElapsed)
         let snapshot = await probe.snapshot()
         XCTAssertEqual(snapshot.createTokenTimeouts, [nil])
         XCTAssertEqual(snapshot.profilePictureTimeouts.count, 1)
@@ -167,7 +174,7 @@ final class UploadDeadlineTests: XCTestCase {
         XCTAssertNotNil(profilePictureTimeout)
         if let profilePictureTimeout {
             XCTAssertGreaterThan(profilePictureTimeout, .zero)
-            XCTAssertLessThanOrEqual(profilePictureTimeout, .milliseconds(600))
+            XCTAssertLessThanOrEqual(profilePictureTimeout, Self.operationDeadline)
         }
         await probe.releaseProfilePicture()
         let refreshedToken = await grpc.validAccessToken()
@@ -195,7 +202,7 @@ final class UploadDeadlineTests: XCTestCase {
         let repository = CloudRepository(
             grpc: grpc,
             transfer: transfer,
-            uploadAttachDeadline: .milliseconds(600)
+            uploadAttachDeadline: Self.operationDeadline
         )
         let startedAt = Date()
         let uploading = Task {
@@ -203,7 +210,7 @@ final class UploadDeadlineTests: XCTestCase {
         }
 
         try await probe.waitForTokenCallCount(1)
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: Self.tokenDelay)
         await probe.releaseToken()
         try await probe.waitForAttachCallCount(1)
         do {
@@ -213,7 +220,7 @@ final class UploadDeadlineTests: XCTestCase {
             XCTAssertEqual(rpc.code, .deadlineExceeded)
         }
 
-        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 0.9)
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), Self.maxElapsed)
         let snapshot = await probe.snapshot()
         XCTAssertEqual(snapshot.createTokenTimeouts, [nil])
         XCTAssertEqual(snapshot.attachTimeouts.count, 1)
@@ -221,7 +228,7 @@ final class UploadDeadlineTests: XCTestCase {
         XCTAssertNotNil(attachTimeout)
         if let attachTimeout {
             XCTAssertGreaterThan(attachTimeout, .zero)
-            XCTAssertLessThanOrEqual(attachTimeout, .milliseconds(600))
+            XCTAssertLessThanOrEqual(attachTimeout, Self.operationDeadline)
         }
         await probe.releaseAttach()
         let refreshedToken = await grpc.validAccessToken()

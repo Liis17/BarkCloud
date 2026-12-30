@@ -4,7 +4,8 @@
 # и повторяет, всего до 6 попыток; потом шаг падает.
 #
 # Вход (env): DOCKERFILE, TAGS — теги через запятую, VERSION, REVISION — коммит
-#             исходников, REGISTRY_USERNAME, REGISTRY_PASSWORD.
+#             исходников, REGISTRY_USERNAME, REGISTRY_PASSWORD, GITHUB_TOKEN —
+#             секрет сборки для запросов к GitHub API, в образ не попадает.
 set -euo pipefail
 
 REGISTRY="docker.barkfluff.com"
@@ -37,5 +38,6 @@ for tag in "${TAG_LIST[@]}"; do
 done
 
 retry docker buildx build --push -f "$DOCKERFILE" "${TAG_ARGS[@]}" \
+  --secret id=github_token,env=GITHUB_TOKEN \
   --label "org.opencontainers.image.version=$VERSION" \
   --label "org.opencontainers.image.revision=$REVISION" .

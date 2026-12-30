@@ -291,6 +291,7 @@ jobs:
           VERSION: ${{ steps.vars.outputs.version }}
           TAGS: ${{ steps.vars.outputs.tags }}
           REVISION: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: bash .github/scripts/push-docker-image.sh
