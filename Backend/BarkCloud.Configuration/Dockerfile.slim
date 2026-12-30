@@ -4,13 +4,14 @@ ARG TARGETARCH
 ARG LOGNARA_AGENT_VERSION=latest
 WORKDIR /download
 RUN apk add --no-cache curl jq
-RUN set -eu; \
+# Токен необязателен: без него GitHub API даёт 60 запросов в час на IP, а у раннеров CI адреса общие.
+RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
     case "$TARGETARCH" in amd64|arm64) ;; *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1;; esac; \
     if [ "$LOGNARA_AGENT_VERSION" = "latest" ]; then \
       page=1; \
       tag=""; \
       while :; do \
-        releases="$(curl -fSL --retry 3 "https://api.github.com/repos/Liis17/Lognara/releases?per_page=100&page=$page")"; \
+        releases="$(curl -fSL --retry 3 ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "https://api.github.com/repos/Liis17/Lognara/releases?per_page=100&page=$page")"; \
         count="$(printf '%s' "$releases" | jq 'if type == "array" then length else 0 end')"; \
         [ "$count" -gt 0 ] || break; \
         tag="$(printf '%s' "$releases" | jq -r '[.[] | select(.draft == false and .prerelease == false) | select(.tag_name | test("^agent-[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$"))][0].tag_name // empty')"; \
