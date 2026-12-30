@@ -73,5 +73,22 @@ class MediaGridViewModelTest {
         coVerify { cloud.listUserMedia(any(), any(), null, "", taken, "next") }
     }
 
+    @Test fun `server without sorting is recognised by its cursor`() = runTest {
+        val cloud = mockk<CloudRepository> {
+            coEvery { listUserMedia(any(), any(), any(), any(), any(), any()) } returns MediaPage(listOf(asset("a")), 1L, "a")
+        }
+        val app = mockk<BarkCloudApplication>(relaxed = true) {
+            every { uploadQueue.recentJobs } returns MutableStateFlow(emptyList())
+        }
+        val viewModel = MediaGridViewModel(app, cloud, CloudMediaKind.PHOTO)
+        viewModel.reload()
+        runCurrent()
+        assertEquals(true, viewModel.state.value.sortSupported)
+
+        viewModel.setSort(CloudSort(CloudSortField.TAKEN))
+        runCurrent()
+        assertEquals(false, viewModel.state.value.sortSupported)
+    }
+
     private fun asset(id: String) = MediaAsset(id, "$id.jpg", 1, CloudMediaKind.PHOTO, emptyList(), 0)
 }

@@ -242,14 +242,14 @@ class CloudBrowserViewModelTest {
             page(file("newest")).copy(view = FolderView(true, sort), nextCursor = "next"),
             page(file("oldest")),
         )
-        coEvery { repository.setDirectoryView(any(), any()) } returns Unit
+        coEvery { repository.setDirectoryView(any(), any(), any()) } returns Unit
         val viewModel = viewModel()
         viewModel.start("folder")
         runCurrent()
 
         viewModel.setSort(sort)
         runCurrent()
-        coVerify { repository.setDirectoryView("folder", FolderView(true, sort)) }
+        coVerify { repository.setDirectoryView("folder", FolderView(true, sort), true) }
         assertEquals(listOf("newest"), viewModel.state.value.files.map { it.id })
         assertEquals(sort, viewModel.state.value.view?.sort)
 
@@ -263,7 +263,7 @@ class CloudBrowserViewModelTest {
     @Test
     fun `failed view change returns the previous view and keeps the list`() = runTest {
         coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } returns page(file("a")).copy(view = FolderView())
-        coEvery { repository.setDirectoryView(any(), any()) } throws IllegalStateException("offline")
+        coEvery { repository.setDirectoryView(any(), any(), any()) } throws IllegalStateException("offline")
         val viewModel = viewModel()
         viewModel.start("")
         runCurrent()
@@ -275,6 +275,47 @@ class CloudBrowserViewModelTest {
         assertEquals(FolderView(), viewModel.state.value.view)
         assertFalse(viewModel.state.value.isSavingView)
         assertEquals(listOf("a"), viewModel.state.value.files.map { it.id })
+    }
+
+    @Test
+    fun `reload requested before the view change does not bring the old view back`() = runTest {
+        val late = CompletableDeferred<CloudDirectoryPage>()
+        var requests = 0
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } coAnswers {
+            if (requests++ == 0) page(file("a")).copy(view = FolderView()) else late.await()
+        }
+        coEvery { repository.setDirectoryView(any(), any(), any()) } returns Unit
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+        viewModel.reload()
+        runCurrent()
+
+        viewModel.setGridView(true)
+        runCurrent()
+        late.complete(page(file("b")).copy(view = FolderView()))
+        runCurrent()
+
+        assertEquals(listOf("b"), viewModel.state.value.files.map { it.id })
+        assertEquals(true, viewModel.state.value.view?.grid)
+        coVerify { repository.setDirectoryView("", FolderView(grid = true), false) }
+    }
+
+    @Test
+    fun `without network the view changes only on screen`() = runTest {
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } returns page(file("a")).copy(view = FolderView())
+        val app = mockk<BarkCloudApplication>(relaxed = true) {
+            every { uploadQueue.recentJobs } returns MutableStateFlow(emptyList())
+        }
+        val viewModel = CloudBrowserViewModel(app, repository) { false }
+        viewModel.start("")
+        runCurrent()
+
+        viewModel.setGridView(true)
+        runCurrent()
+
+        assertEquals(true, viewModel.state.value.view?.grid)
+        coVerify(exactly = 0) { repository.setDirectoryView(any(), any(), any()) }
     }
 
     private fun viewModel(): CloudBrowserViewModel {

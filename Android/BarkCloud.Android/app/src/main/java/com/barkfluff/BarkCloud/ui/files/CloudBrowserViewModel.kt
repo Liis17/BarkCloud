@@ -79,6 +79,8 @@ class CloudBrowserViewModel(
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var requestGeneration = 0L
+    /** Меняется вместе с видом: ответ, запрошенный до этого, несёт прежний вид. */
+    private var viewVersion = 0
     private var failedAppend = false
     private val observedCompleted = mutableSetOf<String>()
 
@@ -112,6 +114,7 @@ class CloudBrowserViewModel(
         if (!force && reloadJob?.isActive == true) return
         failedAppend = false
         val generation = ++requestGeneration
+        val startedViewVersion = viewVersion
         loadMoreJob?.cancel()
         loadMoreJob = null
         if (force) {
@@ -150,8 +153,7 @@ class CloudBrowserViewModel(
                         subdirs = listing.subdirs,
                         files = listing.files,
                         crumbs = crumbs,
-                        // Пока вид сохраняется, на экране уже новый.
-                        view = if (it.isSavingView) it.view else listing.view,
+                        view = if (it.isSavingView || startedViewVersion != viewVersion) it.view else listing.view,
                         // Выбор сохраняется только для оставшихся элементов (удалённые и перемещённые выпадают).
                         selected = if (it.selected.isEmpty()) it.selected else it.selected intersect
                             (listing.subdirs.map { dir -> cloudDirKey(dir.id) } + listing.files.map { file -> cloudFileKey(file.id) }).toSet(),
@@ -274,10 +276,17 @@ class CloudBrowserViewModel(
         val previous = _state.value.view ?: return
         if (_state.value.isSavingView) return
         val next = change(previous)
+        viewVersion++
+        if (!reorder && hasNetwork() == false) {
+            // Без сети вид меняется только на экране, до следующего чтения папки.
+            _state.update { it.copy(view = next) }
+            return
+        }
         _state.update { it.copy(view = next, isSavingView = true) }
         viewModelScope.launch {
             try {
-                cloudRepository.setDirectoryView(directoryId, next)
+                cloudRepository.setDirectoryView(directoryId, next, reordered = reorder)
+                viewVersion++
                 _state.update {
                     if (reorder) it.copy(isSavingView = false, subdirs = emptyList(), files = emptyList(), canLoadMore = false)
                     else it.copy(isSavingView = false)

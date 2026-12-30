@@ -45,6 +45,8 @@ data class MediaGridUiState(
     val listErrorRes: Int? = null,
     val appendFailed: Boolean = false,
     val snackbar: String? = null,
+    /** `false` — сервер не знает о сортировке и отдаёт список от новых загрузок к старым. */
+    val sortSupported: Boolean = true,
 )
 
 class MediaGridViewModel(
@@ -121,6 +123,8 @@ class MediaGridViewModel(
                     canLoadMore = page.hasMore,
                     savedAtMillis = page.savedAtMillis,
                     listErrorRes = null,
+                    // Курсор по дате загрузки сервер отдаёт только для порядка по умолчанию.
+                    sortSupported = sort == CloudSort.GALLERY_DEFAULT || page.nextCursorCreatedAtMillis == null,
                 )
             }
         } catch (e: kotlinx.coroutines.CancellationException) {

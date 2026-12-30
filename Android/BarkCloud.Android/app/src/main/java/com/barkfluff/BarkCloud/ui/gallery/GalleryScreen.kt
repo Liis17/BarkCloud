@@ -121,6 +121,7 @@ import com.barkfluff.BarkCloud.ui.components.contentSurfaceTopPx
 import com.barkfluff.BarkCloud.ui.components.MediaThumb
 import com.barkfluff.BarkCloud.ui.components.CloudSortMenu
 import com.barkfluff.BarkCloud.ui.components.mediaDateSections
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
 import com.barkfluff.BarkCloud.data.cloud.CloudSortField
 import com.barkfluff.BarkCloud.data.cloud.GallerySortStore
 import com.barkfluff.BarkCloud.ui.media.MediaCell
@@ -224,7 +225,9 @@ fun GalleryScreen(
     val sharer = rememberSelectionSharer()
     val offline = rememberOfflineActions()
 
-    var sort by remember { mutableStateOf(GallerySortStore.load(context)) }
+    var chosenSort by remember { mutableStateOf(GallerySortStore.load(context)) }
+    val sortSupported = cloudPhotos.sortSupported && cloudVideos.sortSupported
+    val sort = if (sortSupported) chosenSort else CloudSort.GALLERY_DEFAULT
     // Дата создания из EXIF — местное время съёмки без пояса, сервер отдаёт его как UTC.
     val dateZone = if (sort.field == CloudSortField.TAKEN) ZoneOffset.UTC else ZoneId.systemDefault()
     val timeline = remember(cloudPhotos.items, cloudVideos.items, sort) {
@@ -487,8 +490,8 @@ fun GalleryScreen(
                 account = account,
                 onDates = if (dateSections.size > 1) ({ datesOpen = true }) else null,
                 sortMenu = {
-                    CloudSortMenu(sort, listOf(CloudSortField.UPLOADED, CloudSortField.TAKEN), enabled = !deletionState.isBusy) { next ->
-                        sort = next
+                    if (sortSupported) CloudSortMenu(sort, listOf(CloudSortField.UPLOADED, CloudSortField.TAKEN), enabled = !deletionState.isBusy) { next ->
+                        chosenSort = next
                         GallerySortStore.save(context, next)
                         photos.setSort(next)
                         videos.setSort(next)

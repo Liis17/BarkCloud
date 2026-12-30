@@ -189,13 +189,14 @@ class CloudRepository(
         )
     }
 
-    /** Запоминает вид и сортировку папки на сервере. */
-    suspend fun setDirectoryView(directoryId: String, view: FolderView) {
-        listings.applying(ListingChange.directoryViewChanged(directoryId)) {
-            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).setDirectoryView(
-                SetDirectoryViewRequest.newBuilder().setDirectoryId(directoryId).setView(view.toProto()).build(),
-            )
-        }
+    /**
+     * Запоминает вид и сортировку папки на сервере. Сохранённые страницы сбрасывает только новый порядок
+     * ([reordered]): при смене сетки и списка их состав остаётся верным.
+     */
+    suspend fun setDirectoryView(directoryId: String, view: FolderView, reordered: Boolean) {
+        val request = SetDirectoryViewRequest.newBuilder().setDirectoryId(directoryId).setView(view.toProto()).build()
+        val save = suspend { grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).setDirectoryView(request) }
+        if (reordered) listings.applying(ListingChange.directoryViewChanged(directoryId)) { save() } else save()
     }
 
     /** Содержимое папки целиком для системных потребителей, которым нужен полный обход. */
