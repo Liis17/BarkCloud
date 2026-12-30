@@ -37,6 +37,7 @@ service CloudApi {
   rpc SetDirectoryVisibility (SetDirectoryVisibilityRequest) returns (DirectoryProperties);  // Скрыть папку из галереи/поиска и изменить наследование
   rpc RenameDirectory      (RenameDirectoryRequest)      returns (CloudEmpty);               // Переименовать папку
   rpc SetDirectoryAppearance (SetDirectoryAppearanceRequest) returns (DirectoryInfo);       // Иконка и цвет подложки папки; пустые поля — сброс
+  rpc SetDirectoryView     (SetDirectoryViewRequest)     returns (DirectoryView);            // Запомнить вид и сортировку папки (или корня) владельца
   rpc MoveDirectory        (MoveDirectoryRequest)        returns (CloudEmpty);               // Переместить папку
   rpc DeleteDirectory      (DeleteDirectoryRequest)      returns (CloudEmpty);               // Удалить папку рекурсивно
   rpc ListDirectory        (ListDirectoryRequest)        returns (DirectoryListing);         // Листинг содержимого папки (только метаданные)
@@ -505,6 +506,34 @@ message SetDirectoryAppearanceRequest {
   string icon_color = 3; // #RRGGBB; пусто — сброс
 }
 
+// Порядок файлов в листингах. Поддерживаемые значения зависят от RPC, остальные отклоняются:
+// папки — все; ListUserMedia — UPLOADED_AT и TAKEN_AT; MusicApi.ListTracks — UPLOADED_AT и NAME.
+enum FileSort {
+  FILE_SORT_DEFAULT = 0;     // прежний порядок RPC, sort_descending не учитывается
+  FILE_SORT_NAME = 1;
+  FILE_SORT_UPLOADED_AT = 2; // дата загрузки (в папках — добавления записи)
+  FILE_SORT_TAKEN_AT = 3;    // дата создания содержимого (EXIF и т.п.); нет в метаданных — дата загрузки
+  FILE_SORT_TYPE = 4;        // категория (аудио, видео, документ, файл, фото), затем расширение и имя
+}
+
+enum DirectoryViewMode {
+  DIRECTORY_VIEW_DEFAULT = 0; // не выбран — вид по умолчанию клиента
+  DIRECTORY_VIEW_LIST = 1;
+  DIRECTORY_VIEW_GRID = 2;
+}
+
+// Личные настройки отображения папки; ненастроенная папка — значения по умолчанию.
+message DirectoryView {
+  DirectoryViewMode mode = 1;
+  FileSort sort = 2;
+  bool sort_descending = 3;
+}
+
+message SetDirectoryViewRequest {
+  string directory_id = 1; // Пустая строка — корень владельца
+  DirectoryView view = 2;  // Сохраняется целиком
+}
+
 message GetDirectoryPropertiesRequest { string directory_id = 1; }
 message SetDirectoryVisibilityRequest {
   string directory_id = 1;
@@ -560,6 +589,11 @@ message ListDirectoryRequest {
   // Только ListDirectoryDetailed: облегчённые страницы для полного обхода папки (Windows Drive) —
   // limit до 1000, без превью и ссылок, подпапки только на первой странице (без курсора).
   bool compact = 5;
+  // Поля ниже — только ListDirectoryDetailed без compact.
+  FileSort sort = 6;
+  bool sort_descending = 7;
+  bool use_saved_view = 8; // взять сохранённую сортировку папки вместо sort и вернуть её в DirectoryListingDetailed.view
+  string cursor = 9;       // next_cursor предыдущей страницы; хранит и порядок, поэтому sort и use_saved_view не нужны
 }
 
 message DirectoryListing {
@@ -624,13 +658,16 @@ message DeleteUserMediaRequest {
 message FileEntryDetailed {
   FileEntryInfo entry = 1; // id / directory_id / file_id / name / created_at
   UploadFileInfo file = 2; // полная информация о блобе (URL, размеры, превью)
+  google.protobuf.Timestamp taken_at = 3; // дата создания содержимого; только при сортировке TAKEN_AT и если известна
 }
 
 message DirectoryListingDetailed {
   repeated DirectoryInfo subdirs = 1;
   repeated FileEntryDetailed files = 2;
-  string next_cursor_name = 3; // пусто = больше страниц нет
+  string next_cursor_name = 3; // порядок по имени от А до Я: пусто = больше страниц нет
   string next_cursor_entry_id = 4;
+  string next_cursor = 5;      // остальные сортировки: курсор следующей страницы, пусто = больше страниц нет
+  DirectoryView view = 6;      // заполнено при use_saved_view
 }
 
 message ListUserImagesRequest {
@@ -646,6 +683,7 @@ message UserImageItem {
   repeated string entry_ids = 4;    // id записей каталога владельца (для rename/delete из галереи)
   string duplicate_group_key = 5;   // SHA256-группа для системных папок дубликатов; пусто для обычных листингов
   repeated string entry_dir_paths = 6; // путь папки каждой записи из entry_ids ("/" — корень, "/A/B"); только в папках дубликатов
+  google.protobuf.Timestamp taken_at = 7; // дата создания содержимого; только ListUserMedia с сортировкой TAKEN_AT и если известна
 }
 
 message ListUserImagesResponse {
@@ -659,12 +697,16 @@ message ListUserMediaRequest {
   int32 limit = 2;                                  // 1..200, default 50
   google.protobuf.Timestamp cursor_created_at = 3;  // exclusive; пусто = с самой свежей загрузки
   string cursor_file_id = 4;                        // tie-breaker для стабильной cursor-пагинации
+  FileSort sort = 5;                                // DEFAULT = от новых загрузок к старым
+  bool sort_descending = 6;
+  string cursor = 7;                                // next_cursor предыдущей страницы; хранит и порядок
 }
 
 message ListUserMediaResponse {
   repeated UserImageItem items = 1;
-  google.protobuf.Timestamp next_cursor_created_at = 2; // пусто = больше нет страниц
+  google.protobuf.Timestamp next_cursor_created_at = 2; // порядок DEFAULT: пусто = больше нет страниц
   string next_cursor_file_id = 3;
+  string next_cursor = 4;                               // явная сортировка: пусто = больше нет страниц
 }
 
 message GetUserMediaStatsRequest {
@@ -915,12 +957,16 @@ message ListMusicTracksRequest {
   int32 limit = 2;
   google.protobuf.Timestamp cursor_created_at = 3;
   string cursor_file_id = 4;
+  FileSort sort = 5;          // DEFAULT = от новых загрузок к старым; NAME = по title
+  bool sort_descending = 6;
+  string cursor = 7;          // next_cursor предыдущей страницы; хранит и порядок
 }
 
 message ListMusicTracksResponse {
   repeated MusicTrackInfo items = 1;
   google.protobuf.Timestamp next_cursor_created_at = 2;
   string next_cursor_file_id = 3;
+  string next_cursor = 4;     // явная сортировка: пусто = больше нет страниц
 }
 
 message GetTrackDownloadUrlRequest {

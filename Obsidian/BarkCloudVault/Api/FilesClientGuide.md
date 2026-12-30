@@ -47,6 +47,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 ### Галерея
 
 - Используйте `CloudApi.ListUserMedia` с `kind=PHOTO` или `VIDEO`; продолжайте выдачу парой `(next_cursor_created_at, next_cursor_file_id)`.
+- `sort` = `FILE_SORT_UPLOADED_AT` или `FILE_SORT_TAKEN_AT` с `sort_descending` меняет порядок; тогда продолжайте выдачу полем `cursor` из `next_cursor`. Без `sort` действует прежний порядок и пара курсора. `UserImageItem.taken_at` приходит при сортировке по дате создания: для фото из EXIF это местное время съёмки, помеченное как UTC, поэтому показывайте его без сдвига пояса; у видео и документов это настоящий UTC, отличить их можно по типу файла.
 - `ListUserImages` помечен deprecated.
 - Действие удаления из галереи — `DeleteUserMedia(file_id)`; API принимает ID блоба, а не ID записи папки.
 - `placeholder.colors` и `placeholder.aspect_ratio` можно передать карточке до декодирования превью — [[Backend/ImagePlaceholders]].
@@ -55,6 +56,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 ### Облачные папки и альбомы
 
 - Пустой `directory_id` в запросах дерева означает корень, если не задан `route_by_media_kind=true`. `ListDirectory` возвращает метаданные, `ListDirectoryDetailed` также содержит `UploadFileInfo`.
+- `ListDirectoryDetailed` с `use_saved_view=true` применяет сохранённую сортировку папки и возвращает `view` (вид и сортировка; `DEFAULT` значит «не настроено»). Изменяет их `SetDirectoryView`, пустой `directory_id` означает корень. Клиент должен поддерживать оба вида курсора: `next_cursor` и, для порядка по имени от А до Я, `next_cursor_name`/`next_cursor_entry_id`.
 - `file_id` обозначает загруженный блоб; `entry_id` — запись этого блоба в дереве. Для переименования, перемещения и удаления записи используйте `entry_id`; для `AttachFile` — `file_id`.
 - Для массового переноса используйте `MoveFileEntries` (до 100 записей в одну папку, результат по каждой записи); для полного обхода большой папки — `ListDirectoryDetailed` с `compact=true`.
 - `AttachFile` вызывайте только после статуса `READY`. Параметр `route_by_media_kind=true` позволяет серверу выбрать системную папку по типу файла.

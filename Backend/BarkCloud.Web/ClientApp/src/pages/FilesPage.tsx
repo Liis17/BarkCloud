@@ -19,6 +19,7 @@ import { EmptyState, Loading } from '../components/ui/EmptyState';
 import { FileDropOverlay } from '../components/ui/FileDropOverlay';
 import { useContextMenu, type ContextItem } from '../components/ui/ContextMenu';
 import { SelectionBar } from '../components/ui/SelectionBar';
+import { SortControl } from '../components/ui/SortControl';
 import { useToast } from '../hooks/useToast';
 import { useTextFileViewer } from '../hooks/useTextFileViewer';
 import { getTextFileKind, textContentUrl } from '../lib/textFiles';
@@ -37,8 +38,9 @@ import { DynamicFolderFormModal } from '../components/dynamic-folders/DynamicFol
 import { apiGet, apiPost, deleteEntriesBatch, downloadArchive, downloadFile, pickFiles } from '../lib/api';
 import { createShare, createFolderShare } from '../lib/share';
 import { GRID_SIZES } from '../lib/format';
-import { FILES_VIEW_KEY, FILES_VIEWS, useStoredChoice } from '../lib/viewPrefs';
-import type { Album, CardFile, DirInfo, DynamicFolder, Entry, Listing, MusicTrack } from '../lib/types';
+import type { Sort, SortField } from '../lib/sort';
+import { FILES_VIEW_KEY, FILES_VIEWS, useStoredChoice, type FilesView } from '../lib/viewPrefs';
+import type { Album, CardFile, DirInfo, DirView, DynamicFolder, Entry, Listing, MusicTrack } from '../lib/types';
 
 const ruDate = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
 function fmtDate(iso: string | null): string {
@@ -52,13 +54,22 @@ function kindLabel(k: string | undefined): string {
 }
 
 const DIRECTORY_PAGE_SIZE = 50;
-type DirectoryCursor = { name: string; id: string };
+const FILE_SORTS: readonly SortField[] = ['name', 'uploaded', 'taken', 'type'];
 
-function directoryCursorOf(listing: Listing): DirectoryCursor | null {
+/** Параметры запроса следующей страницы папки; пустая строка — страниц больше нет. */
+function directoryCursorOf(listing: Listing): string {
+  if (listing.nextCursor) return '&cursor=' + encodeURIComponent(listing.nextCursor);
   return listing.nextCursorName && listing.nextCursorId
-    ? { name: listing.nextCursorName, id: listing.nextCursorId }
-    : null;
+    ? `&cursorName=${encodeURIComponent(listing.nextCursorName)}&cursorId=${encodeURIComponent(listing.nextCursorId)}`
+    : '';
 }
+
+/** Колонка даты показывает ту дату, по которой отсортирована папка. */
+function dateColumn(sort: SortField): string {
+  return sort === 'taken' ? 'Создан' : sort === 'uploaded' ? 'Загружен' : 'Изменён';
+}
+// Дата создания из EXIF — местное время съёмки без пояса, поэтому показываем её без сдвига.
+const ruUtcDate = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
 type RenameTarget = { isDir: boolean; target: DirInfo | Entry };
 
@@ -76,8 +87,9 @@ type ItemNav = {
   onDragEnd: () => void;
 };
 
-function DirRow({ dir, nav, onOpen, onMenu, dropHandlers, active, checked, onToggle }: {
+function DirRow({ dir, date, nav, onOpen, onMenu, dropHandlers, active, checked, onToggle }: {
   dir: DirInfo;
+  date: string | null;
   nav: ItemNav;
   onOpen: (d: DirInfo) => void;
   onMenu: (e: React.MouseEvent, d: DirInfo) => void;
@@ -106,7 +118,7 @@ function DirRow({ dir, nav, onOpen, onMenu, dropHandlers, active, checked, onTog
         </div>
       </td>
       <td className="size">{dir.sizeLabel || '—'}</td>
-      <td className="modified">{fmtDate(dir.updatedAt)}</td>
+      <td className="modified">{fmtDate(date)}</td>
       <td />
     </tr>
   );
@@ -158,7 +170,7 @@ function FileRow({ entry, nav, selected, bulkChecked, onBulkToggle, onSelect, on
         </div>
       </td>
       <td className="size">{m?.sizeLabel || '—'}</td>
-      <td className="modified">{fmtDate(entry.createdAt)}</td>
+      <td className="modified">{entry.takenAt ? ruUtcDate.format(new Date(entry.takenAt)) : fmtDate(entry.createdAt)}</td>
       <td>
         <span className="row-actions">
           <button title="Скачать" onClick={(e) => { e.stopPropagation(); onDownload(entry); }}>
@@ -185,7 +197,7 @@ function TileSelbox({ checked, onToggle }: { checked: boolean; onToggle: (shift:
 }
 
 /** Плитка папки в режиме сетки: те же действия, что у DirRow. */
-function DirTile({ dir, nav, onOpen, onMenu, dropHandlers, active, checked, onToggle }: React.ComponentProps<typeof DirRow>) {
+function DirTile({ dir, nav, onOpen, onMenu, dropHandlers, active, checked, onToggle }: Omit<React.ComponentProps<typeof DirRow>, 'date'>) {
   return (
     <div
       {...nav}
@@ -336,7 +348,10 @@ export function FilesPage() {
   const pendingSelect = React.useRef<string | null>(navState.selectEntryId || null);
   const [listing, setListing] = React.useState<Listing | null>(null);
   const [sel, setSel] = React.useState<Entry | null>(null);
-  const [view, setView] = useStoredChoice(FILES_VIEW_KEY, FILES_VIEWS, 'list');
+  // Общий вид: для поиска и для папок, где свой вид ещё не выбран.
+  const [commonView, setCommonView] = useStoredChoice(FILES_VIEW_KEY, FILES_VIEWS, 'list');
+  const [dirView, setDirView] = React.useState<DirView | null>(null);
+  const [savingView, setSavingView] = React.useState(false);
   const [lightbox, setLightbox] = React.useState<CardFile | null>(null);
   const { openTextFile, textViewer } = useTextFileViewer();
   const [creating, setCreating] = React.useState(false);
@@ -360,10 +375,12 @@ export function FilesPage() {
   const [smartFoldersLoading, setSmartFoldersLoading] = React.useState(true);
   const [openSmart, setOpenSmart] = React.useState<DynamicFolder | null>(null);
   const [creatingSmart, setCreatingSmart] = React.useState(false);
-  const [directoryCursor, setDirectoryCursor] = React.useState<DirectoryCursor | null>(null);
+  const [directoryCursor, setDirectoryCursor] = React.useState('');
   const [directoryMore, setDirectoryMore] = React.useState(false);
   const directorySentinelRef = React.useRef<HTMLDivElement | null>(null);
   const loadMoreDirectoryRef = React.useRef<() => void>(() => {});
+  // Номер загрузки списка: ответы прежней папки или сортировки не должны попасть в новый список.
+  const loadIdRef = React.useRef(0);
   const [searchCursor, setSearchCursor] = React.useState<{ at: string; id: string } | null>(null);
   const [searchMore, setSearchMore] = React.useState(false);
   const [toastNode, toast] = useToast();
@@ -383,6 +400,14 @@ export function FilesPage() {
   const [moveOver, setMoveOver] = React.useState<string | null>(null);
 
   const currentDir = stack.length ? stack[stack.length - 1].id : '';
+  const currentDirRef = React.useRef(currentDir);
+  currentDirRef.current = currentDir;
+  const view = (!searchQuery && dirView?.mode) || commonView;
+  const savedSort = searchQuery ? null : dirView?.sort;
+  const sort: Sort = { field: savedSort || 'name', desc: !!savedSort && !!dirView?.desc };
+  // До ответа сервера в dirView ещё вид прежней папки: сохранять его в новую нельзя.
+  const viewLocked = !searchQuery && (savingView || listing === null);
+  const byDate = sort.field === 'uploaded' || sort.field === 'taken';
   const selectedIconUrl = pickDocumentIcon(sel?.media);
   const documentTitle = sel
     ? sel.name
@@ -396,11 +421,14 @@ export function FilesPage() {
   const documentIconUrl = sel ? selectedIconUrl : openSmart?.coverUrl || null;
 
   const load = React.useCallback(() => {
+    const loadId = ++loadIdRef.current;
+    const isCurrent = () => loadId === loadIdRef.current;
     setListing(null);
     setSel(null);
     fsel.clear();
-    setDirectoryCursor(null);
+    setDirectoryCursor('');
     setDirectoryMore(false);
+    setSearchMore(false);
     // Режим поиска: результаты по имени (по всему облаку), без подпапок; cursor-пагинация.
     if (searchQuery) {
       setSearchCursor(null);
@@ -408,20 +436,24 @@ export function FilesPage() {
         '/api/cloud/search?q=' + encodeURIComponent(searchQuery),
       )
         .then((d) => {
+          if (!isCurrent()) return;
           setListing({ dirs: [], files: d.files || [] });
           setSearchCursor(d.nextCursorAt && d.nextCursorId ? { at: d.nextCursorAt, id: d.nextCursorId } : null);
         })
         .catch((e) => {
+          if (!isCurrent()) return;
           toast((e as Error).message, 'err');
           setListing({ dirs: [], files: [] });
         });
       return;
     }
     apiGet<Listing>(
-      '/api/cloud/list?dir=' + encodeURIComponent(currentDir) + '&limit=' + DIRECTORY_PAGE_SIZE,
+      '/api/cloud/list?dir=' + encodeURIComponent(currentDir) + '&limit=' + DIRECTORY_PAGE_SIZE + '&savedView=true',
     )
       .then((d) => {
+        if (!isCurrent()) return;
         setListing(d);
+        setDirView(d.view || null);
         setDirectoryCursor(directoryCursorOf(d));
         if (pendingSelect.current) {
           const hit = d.files.find((e) => e.entryId === pendingSelect.current);
@@ -430,14 +462,38 @@ export function FilesPage() {
         }
       })
       .catch((e) => {
+        if (!isCurrent()) return;
         toast((e as Error).message, 'err');
         setListing({ dirs: [], files: [] });
+        setDirView(null);
       });
   }, [currentDir, searchQuery, toast, fsel.clear]);
   React.useEffect(load, [load]);
   const loadRef = React.useRef(load);
   loadRef.current = load;
   React.useEffect(() => { loadRef.current(); }, [attachVersion]);
+
+  /** Запоминает вид и сортировку открытой папки на сервере. Порядок считает сервер, поэтому после его смены список читаем заново. */
+  async function saveDirView(patch: Partial<DirView>) {
+    const dir = currentDir;
+    const previous = dirView;
+    const next: DirView = { mode: null, sort: null, desc: false, ...dirView, ...patch };
+    if (patch.mode) setDirView(next);
+    setSavingView(true);
+    try {
+      await apiPost('/api/cloud/dir/view', { id: dir, ...next });
+      if (patch.sort && currentDirRef.current === dir) loadRef.current();
+    } catch (e) {
+      if (patch.mode && currentDirRef.current === dir) setDirView(previous);
+      toast((e as Error).message, 'err');
+    } finally {
+      setSavingView(false);
+    }
+  }
+  const setView = (mode: FilesView) => {
+    if (searchQuery || !dirView) setCommonView(mode); // dirView нет, если сервер не хранит вид папок
+    else if (mode !== view) void saveDirView({ mode });
+  };
 
   const loadAlbums = React.useCallback(() => {
     apiGet<{ albums: Album[] }>('/api/albums')
@@ -470,36 +526,37 @@ export function FilesPage() {
 
   function loadMoreSearch() {
     if (!searchCursor || searchMore) return;
+    const loadId = loadIdRef.current;
     setSearchMore(true);
     apiGet<{ files: Entry[]; nextCursorAt: string | null; nextCursorId: string }>(
       `/api/cloud/search?q=${encodeURIComponent(searchQuery)}&cursorAt=${encodeURIComponent(searchCursor.at)}&cursorId=${encodeURIComponent(searchCursor.id)}`,
     )
       .then((d) => {
+        if (loadId !== loadIdRef.current) return;
         setListing((prev) => ({ dirs: prev?.dirs || [], files: [...(prev?.files || []), ...(d.files || [])] }));
         setSearchCursor(d.nextCursorAt && d.nextCursorId ? { at: d.nextCursorAt, id: d.nextCursorId } : null);
       })
       .catch((e) => toast((e as Error).message, 'err'))
-      .finally(() => setSearchMore(false));
+      .finally(() => { if (loadId === loadIdRef.current) setSearchMore(false); });
   }
 
   function loadMoreDirectory() {
     if (!directoryCursor || directoryMore || searchQuery) return;
+    const loadId = loadIdRef.current;
     setDirectoryMore(true);
     apiGet<Listing>(
-      `/api/cloud/list?dir=${encodeURIComponent(currentDir)}&limit=${DIRECTORY_PAGE_SIZE}`
-        + `&cursorName=${encodeURIComponent(directoryCursor.name)}&cursorId=${encodeURIComponent(directoryCursor.id)}`,
+      `/api/cloud/list?dir=${encodeURIComponent(currentDir)}&limit=${DIRECTORY_PAGE_SIZE}${directoryCursor}`,
     )
       .then((d) => {
+        if (loadId !== loadIdRef.current) return;
         setListing((prev) => ({
           dirs: prev?.dirs || d.dirs || [],
           files: [...(prev?.files || []), ...(d.files || [])],
-          nextCursorName: d.nextCursorName,
-          nextCursorId: d.nextCursorId,
         }));
         setDirectoryCursor(directoryCursorOf(d));
       })
       .catch((e) => toast((e as Error).message, 'err'))
-      .finally(() => setDirectoryMore(false));
+      .finally(() => { if (loadId === loadIdRef.current) setDirectoryMore(false); });
   }
 
   loadMoreDirectoryRef.current = loadMoreDirectory;
@@ -1116,15 +1173,23 @@ export function FilesPage() {
               )}
               {!openSmart && (
                 <div className="files-view">
+                  {!searchQuery && dirView && (
+                    <SortControl
+                      value={sort}
+                      fields={FILE_SORTS}
+                      onChange={({ field, desc }) => void saveDirView({ sort: field, desc })}
+                      disabled={viewLocked}
+                    />
+                  )}
                   {view === 'grid' && orderedKeys.length > 0 && (
                     <label className="files-select-all" title="Выбрать все">
                       <input type="checkbox" checked={allChecked} onChange={(e) => fsel.setAll(orderedKeys, e.target.checked)} />
                     </label>
                   )}
-                  <button className={'icon-btn' + (view === 'list' ? ' active' : '')} title="Списком" aria-pressed={view === 'list'} onClick={() => setView('list')}>
+                  <button className={'icon-btn' + (view === 'list' ? ' active' : '')} title="Списком" aria-pressed={view === 'list'} disabled={viewLocked} onClick={() => setView('list')}>
                     <Icon.list size={18} />
                   </button>
-                  <button className={'icon-btn' + (view === 'grid' ? ' active' : '')} title="Сеткой" aria-pressed={view === 'grid'} onClick={() => setView('grid')}>
+                  <button className={'icon-btn' + (view === 'grid' ? ' active' : '')} title="Сеткой" aria-pressed={view === 'grid'} disabled={viewLocked} onClick={() => setView('grid')}>
                     <Icon.grid size={18} />
                   </button>
                 </div>
@@ -1208,7 +1273,7 @@ export function FilesPage() {
                       </th>
                       <th>Имя</th>
                       <th style={{ width: 120 }}>Размер</th>
-                      <th style={{ width: 140 }}>Изменён</th>
+                      <th style={{ width: 140 }}>{dateColumn(sort.field)}</th>
                       <th style={{ width: 120 }}></th>
                     </tr>
                   </thead>
@@ -1217,6 +1282,7 @@ export function FilesPage() {
                       <DirRow
                         key={d.id}
                         dir={d}
+                        date={byDate ? d.createdAt : d.updatedAt}
                         nav={navOf(dirKey(d.id))}
                         active={dropTarget?.id === d.id || moveOver === d.id}
                         dropHandlers={moveTargetHandlers(d.id, getTargetHandlers({ id: d.id, label: d.name }))}

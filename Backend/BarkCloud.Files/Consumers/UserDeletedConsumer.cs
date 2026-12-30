@@ -41,6 +41,7 @@ public class UserDeletedConsumer(
         // Удаляем владельческие данные иерархии, альбомов и избранного.
         var entries = await context.CloudFileEntries.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var dirs = await context.CloudDirectories.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
+        await context.DirectoryViewSettings.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var albumItems = await context.AlbumItems.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var albums = await context.Albums.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();
         var musicItems = await context.MusicPlaylistItems.Where(x => x.OwnerId == userId).ExecuteDeleteAsync();

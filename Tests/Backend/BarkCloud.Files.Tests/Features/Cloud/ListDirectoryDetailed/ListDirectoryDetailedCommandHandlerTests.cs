@@ -132,4 +132,49 @@ public class ListDirectoryDetailedCommandHandlerTests
 
         response.Subdirs.Should().ContainSingle(d => d.Name == "Фото");
     }
+
+    [Fact]
+    public async Task Handle_SavedView_OrdersFilesAndFoldersAndReturnsSettings()
+    {
+        var now = DateTime.UtcNow;
+        var older = new CloudDirectory { Id = Guid.NewGuid(), OwnerId = OwnerId, Name = "a", CreatedAt = now.AddDays(-1) };
+        var newer = new CloudDirectory { Id = Guid.NewGuid(), OwnerId = OwnerId, Name = "b", CreatedAt = now };
+        var entry = new CloudFileEntry { Id = Guid.NewGuid(), OwnerId = OwnerId, FileId = Guid.NewGuid(), Name = "x.jpg" };
+        var takenAt = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        var next = FileSortCursor.ForDate(FileSort.TakenAt, true, takenAt, entry.Id);
+        _storage.Setup(s => s.GetDirectoryView(OwnerId, CloudHierarchyStorage.RootDirectoryId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DirectoryViewSettings { Mode = DirectoryViewMode.Grid, Sort = FileSort.TakenAt, SortDescending = true });
+        _storage.Setup(s => s.ListSubdirectories(OwnerId, null, It.IsAny<CancellationToken>())).ReturnsAsync([older, newer]);
+        _storage.Setup(s => s.ListFilesInDirectorySorted(
+                OwnerId, CloudHierarchyStorage.RootDirectoryId, FileSort.TakenAt, true, It.IsAny<FileSortCursor?>(), 50, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SortedPage<SortedFileEntry>([new SortedFileEntry(entry, takenAt)], next));
+        _files.Setup(s => s.GetFiles(It.IsAny<List<Guid>>()))
+            .ReturnsAsync([new UploadFileEntity { Id = entry.FileId, MediaKind = MediaKind.Photo }]);
+        _files.Setup(s => s.GetPreviewsForFiles(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<Guid, List<FilePreview>>());
+
+        var response = await CreateSut().Handle(new ListDirectoryDetailedCommand { UseSavedView = true }, default);
+
+        response.View.Mode.Should().Be(BarkCloud.Proto.Files.DirectoryViewMode.DirectoryViewGrid);
+        response.View.Sort.Should().Be(BarkCloud.Proto.Files.FileSort.TakenAt);
+        response.Subdirs.Select(x => x.Name).Should().Equal("b", "a");
+        response.Files.Single().TakenAt.ToDateTime().Should().Be(takenAt);
+        response.NextCursorName.Should().BeEmpty();
+
+        // Следующая страница: порядок берётся из курсора, даже если сохранённые настройки уже другие.
+        await CreateSut().Handle(new ListDirectoryDetailedCommand { Cursor = response.NextCursor }, default);
+        _storage.Verify(s => s.ListFilesInDirectorySorted(
+            OwnerId, CloudHierarchyStorage.RootDirectoryId, FileSort.TakenAt, true,
+            It.Is<FileSortCursor?>(c => c != null && c.Id == entry.Id && c.DateKey() == takenAt), 50, It.IsAny<CancellationToken>()));
+    }
+
+    [Theory]
+    [InlineData("не base64")]
+    [InlineData("e30")]
+    public async Task Handle_BrokenCursor_Throws(string cursor)
+    {
+        var act = () => CreateSut().Handle(new ListDirectoryDetailedCommand { Cursor = cursor }, default);
+
+        await act.Should().ThrowAsync<FileSortInvalidException>();
+    }
 }

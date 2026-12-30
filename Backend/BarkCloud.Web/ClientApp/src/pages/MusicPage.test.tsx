@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MusicPage } from './MusicPage';
@@ -64,5 +64,17 @@ describe('MusicPage drag-and-drop', () => {
       routeByMediaKind: true,
       playlistId: undefined,
     });
+  });
+});
+
+describe('MusicPage sorting', () => {
+  it('предлагает только дату загрузки и имя и перечитывает треки', async () => {
+    render(<MemoryRouter><MusicPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Сортировка' }));
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['По дате загрузки', 'По имени']);
+
+    fireEvent.click(screen.getByRole('option', { name: 'По имени' }));
+    await waitFor(() => expect(mocks.apiGet.mock.calls.some(([url]) =>
+      url.startsWith('/api/music/tracks') && url.endsWith('&sort=name&desc=false'))).toBe(true));
   });
 });

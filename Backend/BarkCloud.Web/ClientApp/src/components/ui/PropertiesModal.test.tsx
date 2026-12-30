@@ -33,6 +33,8 @@ describe('PropertiesModal', () => {
     expect(await screen.findByLabelText('Имя для поиска')).toBeTruthy();
     expect(screen.queryByRole('status', { name: 'Загрузка свойств' })).toBeNull();
     expect(document.querySelector('.skel')).toBeNull();
+    // Теги запрашивает эффект после отрисовки: без ожидания он срабатывал уже после сброса моков.
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/api/settings/tags'));
   });
 
   it('показывает имя один раз, однострочное поле и цветные бейджи', async () => {

@@ -10,6 +10,7 @@ using Google.Protobuf.WellKnownTypes;
 
 using MediatR;
 
+using FileSort = BarkCloud.Files.Domain.FileSort;
 using DirectoryInfo = BarkCloud.Proto.Files.DirectoryInfo;
 using DirectoryNotFoundException = BarkCloud.Shared.Exceptions.Files.DirectoryNotFoundException;
 
@@ -70,15 +71,46 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
         var limit = request.Limit <= 0
             ? DefaultLimit
             : Math.Min(request.Limit, request.Compact ? CompactMaxLimit : MaxLimit);
-        var entries = await _storage.ListFilesInDirectoryPage(
-            ownerId, fileDirectoryId, request.CursorName, request.CursorEntryId, limit, cancellationToken);
-        var hasMore = entries.Count > limit;
-        var page = hasMore ? entries.Take(limit).ToList() : entries;
+        var savedView = request is { UseSavedView: true, Compact: false }
+            ? await _storage.GetDirectoryView(ownerId, fileDirectoryId, cancellationToken)
+                ?? new Domain.DirectoryViewSettings()
+            : null;
+        var cursor = !request.Compact && !string.IsNullOrEmpty(request.Cursor)
+            ? FileSortCursor.Decode(request.Cursor, FileSort.Name, FileSort.UploadedAt, FileSort.TakenAt, FileSort.Type)
+            : null;
+        var (sort, descending) = request.Compact ? (FileSort.Default, false)
+            : cursor is not null ? (cursor.Sort, cursor.Descending)
+            : savedView is not null ? (savedView.Sort, savedView.SortDescending)
+            : (request.Sort, request.SortDescending);
+
+        // Порядок по имени от А до Я — прежний контракт с курсором (имя, id); остальные — с непрозрачным курсором.
+        var isNameAscending = cursor is null && (sort == FileSort.Default || (sort == FileSort.Name && !descending));
+        List<Domain.CloudFileEntry> page;
+        var hasMore = false;
+        string? nextCursor = null;
+        Dictionary<Guid, DateTime?>? takenAtByEntry = null;
+        if (isNameAscending)
+        {
+            var entries = await _storage.ListFilesInDirectoryPage(
+                ownerId, fileDirectoryId, request.CursorName, request.CursorEntryId, limit, cancellationToken);
+            hasMore = entries.Count > limit;
+            page = hasMore ? entries.Take(limit).ToList() : entries;
+        }
+        else
+        {
+            var sorted = await _storage.ListFilesInDirectorySorted(
+                ownerId, fileDirectoryId, sort, descending, cursor, limit, cancellationToken);
+            page = sorted.Items.Select(x => x.Entry).ToList();
+            nextCursor = sorted.Next?.Encode();
+            takenAtByEntry = sorted.Items.ToDictionary(x => x.Entry.Id, x => x.TakenAt);
+        }
+
         // Компактный обход берёт подпапки с первой страницы, поэтому на страницах с курсором их не читаем.
         var isContinuation = !string.IsNullOrEmpty(request.CursorName) && request.CursorEntryId.HasValue;
         var subdirs = request.Compact && isContinuation
             ? []
-            : await _storage.ListSubdirectories(ownerId, request.DirectoryId, cancellationToken);
+            : OrderSubdirectories(
+                await _storage.ListSubdirectories(ownerId, request.DirectoryId, cancellationToken), sort, descending);
 
         var fileIds = page.Select(e => e.FileId).Distinct().ToList();
         var files = fileIds.Count == 0
@@ -98,7 +130,9 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
             ? await _metadataStorage.GetForFiles(videoIds, cancellationToken)
             : null;
 
-        var response = new DirectoryListingDetailed();
+        var response = new DirectoryListingDetailed { NextCursor = nextCursor ?? string.Empty };
+        if (savedView is not null)
+            response.View = savedView.ToGrpc();
         foreach (var d in subdirs)
         {
             response.Subdirs.Add(new DirectoryInfo
@@ -131,11 +165,14 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
             Domain.FileMetadata? videoMeta = null;
             videoMetaByFileId?.TryGetValue(file.Id, out videoMeta);
 
-            response.Files.Add(new FileEntryDetailed
+            var detailed = new FileEntryDetailed
             {
                 Entry = entryInfo,
                 File = file.ToGrpc(baseUrl, previews, videoMeta)
-            });
+            };
+            if (takenAtByEntry?.GetValueOrDefault(e.Id) is { } takenAt)
+                detailed.TakenAt = Timestamp.FromDateTime(DateTime.SpecifyKind(takenAt, DateTimeKind.Utc));
+            response.Files.Add(detailed);
         }
 
         if (hasMore && page.Count > 0)
@@ -151,4 +188,17 @@ public class ListDirectoryDetailedCommandHandler : IRequestHandler<ListDirectory
 
         return response;
     }
+
+    /// <summary>
+    /// Папки идут перед файлами в том же порядке; даты содержимого и типа у папок нет, поэтому
+    /// для обеих дат берётся дата создания папки, а для типа — имя от А до Я. На входе — по имени.
+    /// </summary>
+    private static List<Domain.CloudDirectory> OrderSubdirectories(
+        List<Domain.CloudDirectory> subdirs, FileSort sort, bool descending) => (sort, descending) switch
+        {
+            (FileSort.Name, true) => subdirs.AsEnumerable().Reverse().ToList(),
+            (FileSort.UploadedAt or FileSort.TakenAt, true) => subdirs.OrderByDescending(x => x.CreatedAt).ToList(),
+            (FileSort.UploadedAt or FileSort.TakenAt, false) => subdirs.OrderBy(x => x.CreatedAt).ToList(),
+            _ => subdirs
+        };
 }

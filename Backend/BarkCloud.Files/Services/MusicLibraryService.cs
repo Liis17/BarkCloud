@@ -12,6 +12,7 @@ using Google.Protobuf.WellKnownTypes;
 
 using Microsoft.EntityFrameworkCore;
 
+using FileSort = BarkCloud.Files.Domain.FileSort;
 using DomainMediaKind = BarkCloud.Files.Domain.MediaKind;
 using DomainUploadFileType = BarkCloud.Files.Domain.UploadFileType;
 
@@ -50,7 +51,10 @@ public class MusicLibraryService
         int requestedLimit,
         DateTime? cursorCreatedAt,
         Guid? cursorFileId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FileSort sort = FileSort.Default,
+        bool sortDescending = false,
+        string? cursor = null)
     {
         var ownerId = _userContext.UserId;
         var limit = ClampLimit(requestedLimit);
@@ -66,6 +70,9 @@ public class MusicLibraryService
                         || (m.AudioArtist != null && m.AudioArtist.ToLower().Contains(q))
                         || (m.AudioAlbum != null && m.AudioAlbum.ToLower().Contains(q)))));
         }
+
+        if (sort != FileSort.Default || !string.IsNullOrEmpty(cursor))
+            return await ListTracksSorted(query, ownerId, limit, sort, sortDescending, cursor, cancellationToken);
 
         if (cursorCreatedAt.HasValue && cursorFileId.HasValue)
         {
@@ -98,6 +105,99 @@ public class MusicLibraryService
         }
 
         return response;
+    }
+
+    // Имя до последней точки; без точки шаблон не подходит, и берётся имя целиком.
+    private const string NameWithoutExtensionPattern = @"^(.*)\.[^.]*$";
+
+    private async Task<ListMusicTracksResponse> ListTracksSorted(
+        IQueryable<UploadFile> query,
+        long ownerId,
+        int limit,
+        FileSort sort,
+        bool descending,
+        string? encodedCursor,
+        CancellationToken cancellationToken)
+    {
+        var cursor = string.IsNullOrEmpty(encodedCursor)
+            ? null
+            : FileSortCursor.Decode(encodedCursor, FileSort.UploadedAt, FileSort.Name);
+        if (cursor is not null)
+            (sort, descending) = (cursor.Sort, cursor.Descending);
+
+        // Название — то же, что показывает BuildTracks: тег, иначе имя первой живой записи или блоба без расширения.
+        var rows = sort switch
+        {
+            FileSort.UploadedAt => query.Select(file => new TrackRow { File = file }),
+            FileSort.Name =>
+                from file in query
+                join metadata in _context.FileMetadata on file.Id equals metadata.FileId into found
+                from metadata in found.DefaultIfEmpty()
+                let name = _context.CloudFileEntries
+                    .Where(entry => entry.OwnerId == ownerId && entry.FileId == file.Id && !entry.IsDeleted)
+                    .OrderBy(entry => entry.CreatedAt)
+                    .Select(entry => entry.Name)
+                    .FirstOrDefault() ?? file.Filename ?? ""
+                select new TrackRow
+                {
+                    File = file,
+                    Title = metadata!.AudioTitle != null && metadata!.AudioTitle.Trim() != ""
+                        ? metadata!.AudioTitle
+                        : FilesContext.RegexSubstring(name, NameWithoutExtensionPattern) ?? name
+                },
+            _ => throw new FileSortInvalidException()
+        };
+
+        if (cursor is not null)
+        {
+            var id = cursor.Id.ToString();
+            if (sort == FileSort.Name)
+            {
+                var title = cursor.Keys[0];
+                rows = descending
+                    ? rows.Where(x => x.Title.CompareTo(title) < 0
+                        || (x.Title == title && x.File.Id.ToString().CompareTo(id) < 0))
+                    : rows.Where(x => x.Title.CompareTo(title) > 0
+                        || (x.Title == title && x.File.Id.ToString().CompareTo(id) > 0));
+            }
+            else
+            {
+                var at = cursor.DateKey();
+                rows = descending
+                    ? rows.Where(x => x.File.CreatedAt < at
+                        || (x.File.CreatedAt == at && x.File.Id.ToString().CompareTo(id) < 0))
+                    : rows.Where(x => x.File.CreatedAt > at
+                        || (x.File.CreatedAt == at && x.File.Id.ToString().CompareTo(id) > 0));
+            }
+        }
+
+        rows = (sort, descending) switch
+        {
+            (FileSort.Name, false) => rows.OrderBy(x => x.Title).ThenBy(x => x.File.Id),
+            (FileSort.Name, true) => rows.OrderByDescending(x => x.Title).ThenByDescending(x => x.File.Id),
+            (_, false) => rows.OrderBy(x => x.File.CreatedAt).ThenBy(x => x.File.Id),
+            (_, true) => rows.OrderByDescending(x => x.File.CreatedAt).ThenByDescending(x => x.File.Id)
+        };
+
+        var page = await rows.Take(limit + 1).ToListAsync(cancellationToken);
+        var response = new ListMusicTracksResponse();
+        if (page.Count > limit)
+        {
+            page.RemoveAt(page.Count - 1);
+            var last = page[^1];
+            response.NextCursor = (sort == FileSort.Name
+                ? new FileSortCursor(sort, descending, [last.Title], last.File.Id)
+                : FileSortCursor.ForDate(sort, descending, last.File.CreatedAt, last.File.Id)).Encode();
+        }
+
+        response.Items.AddRange(await BuildTracks(page.Select(x => x.File).ToList(), ownerId, cancellationToken));
+        return response;
+    }
+
+    private sealed class TrackRow
+    {
+        public required UploadFile File { get; init; }
+        public string Title { get; init; } = "";
     }
 
     public async Task<GetTrackDownloadUrlResponse> GetTrackDownloadUrl(Guid fileId, CancellationToken cancellationToken)

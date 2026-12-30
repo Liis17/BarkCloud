@@ -30,11 +30,25 @@ export interface DateGroup<T> {
   items: T[];
 }
 
-export function groupByDate<T extends { createdAt?: string | null }>(items: T[]): DateGroup<T>[] {
+type Dated = { createdAt?: string | null; takenAt?: string | null };
+
+/**
+ * День элемента галереи. По дате создания — календарный день UTC: EXIF хранит местное время съёмки
+ * без пояса, сервер отдаёт его как UTC. Файлы без этой даты сервер ставит по дате загрузки в той же шкале,
+ * поэтому день считается одинаково для всех, иначе группы шли бы не по порядку.
+ */
+export function mediaDay(m: Dated, byTaken: boolean): Date | null {
+  const iso = byTaken ? m.takenAt || m.createdAt : m.createdAt;
+  if (!iso) return null;
+  const d = new Date(iso);
+  return byTaken ? new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) : d;
+}
+
+export function groupByDate<T extends Dated>(items: T[], byTaken = false): DateGroup<T>[] {
   const groups: DateGroup<T>[] = [];
   const byKey = new Map<string, DateGroup<T>>();
   for (const m of items) {
-    const d = m.createdAt ? new Date(m.createdAt) : null;
+    const d = mediaDay(m, byTaken);
     const key = d ? d.toDateString() : 'unknown';
     let g = byKey.get(key);
     if (!g) {

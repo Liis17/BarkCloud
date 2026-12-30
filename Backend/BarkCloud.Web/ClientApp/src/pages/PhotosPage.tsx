@@ -5,11 +5,12 @@ import { PhotoTile } from '../components/media/PhotoTile';
 import { Lightbox } from '../components/media/Lightbox';
 import { EmptyState, Loading } from '../components/ui/EmptyState';
 import { FileDropOverlay } from '../components/ui/FileDropOverlay';
+import { SortControl } from '../components/ui/SortControl';
 import { MemoriesStrip } from '../components/memories/MemoriesStrip';
 import { MediaSearchResults } from '../components/search/MediaSearchResults';
 import { useToast } from '../hooks/useToast';
 import { useInfiniteMedia } from '../hooks/useInfiniteMedia';
-import { useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
+import { resetMediaGalleryScroll, useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
 import { useMediaStats } from '../hooks/useMediaStats';
 import { useMediaActions } from '../hooks/useMediaActions';
 import { useFileDrop } from '../hooks/useFileDrop';
@@ -19,6 +20,8 @@ import { useUploadActions } from '../hooks/useUploadManager';
 import { apiGet, pickFiles } from '../lib/api';
 import { plural, groupByDate } from '../lib/format';
 import { searchHitToCardFile, type SearchHit } from '../lib/search';
+import { DEFAULT_SORT, MEDIA_SORTS, parseSort, PHOTO_SORT_KEY, sortChoice } from '../lib/sort';
+import { useStoredChoice } from '../lib/viewPrefs';
 import type { Album, MediaItem } from '../lib/types';
 
 let lastPhotoAttachVersion: number | null = null;
@@ -37,7 +40,10 @@ export function PhotosPage() {
   const [toastNode, toast] = useToast();
   const { enqueue, attachVersion } = useUploadActions();
 
-  const { items: photos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('photo');
+  const [sortValue, setSortValue] = useStoredChoice(PHOTO_SORT_KEY, MEDIA_SORTS, DEFAULT_SORT);
+  const sort = parseSort(sortValue);
+  const byTaken = sort.field === 'taken';
+  const { items: photos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('photo', sortValue);
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('photo', attachVersion, toast);
   const preserveVisibleItem = useMediaGalleryScroll('photo', !searchQuery && !openFileId, photos);
   const attachVersionRef = React.useRef(attachVersion);
@@ -104,7 +110,7 @@ export function PhotosPage() {
     onReloadAlbums: loadAlbums,
   });
 
-  const groups = React.useMemo(() => groupByDate(photos), [photos]);
+  const groups = React.useMemo(() => groupByDate(photos, byTaken), [photos, byTaken]);
 
   React.useEffect(() => {
     if (lastPhotoAttachVersion === null) {
@@ -166,6 +172,13 @@ export function PhotosPage() {
               {mediaStats ? mediaStats.totalCount : '—'}
             </span>
           </span>
+        </div>
+        <div className="right">
+          <SortControl
+            value={sort}
+            fields={['uploaded', 'taken']}
+            onChange={(next) => { resetMediaGalleryScroll('photo'); setSortValue(sortChoice(next)); }}
+          />
         </div>
       </div>
 

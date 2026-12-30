@@ -139,19 +139,22 @@ public static class CloudApiEndpoints
 
         api.MapGet("/cloud/list", async (HttpContext http, AuthGateway auth, CloudApi.CloudApiClient cloud,
             DirectorySizeApi.DirectorySizeApiClient directorySizes, ILoggerFactory loggerFactory,
-            string? dir, int? limit, string? cursorName, string? cursorId) =>
+            string? dir, int? limit, string? cursorName, string? cursorId, string? cursor, bool? savedView) =>
             await Guarded(http, auth, async token =>
             {
                 var req = new ListDirectoryRequest
                 {
-                    Limit = limit is > 0 ? Math.Min(limit.Value, 200) : 50
+                    Limit = limit is > 0 ? Math.Min(limit.Value, 200) : 50,
+                    // Сортировку папки хранит Files; без savedView порядок прежний, по имени.
+                    UseSavedView = savedView == true,
+                    Cursor = cursor ?? ""
                 };
                 if (!string.IsNullOrEmpty(dir)) req.DirectoryId = dir;
                 if (!string.IsNullOrWhiteSpace(cursorName)) req.CursorName = cursorName;
                 if (!string.IsNullOrWhiteSpace(cursorId)) req.CursorEntryId = cursorId;
 
                 // Листинг и размеры подпапок — параллельно; размеры берутся из кеша Files-сервиса.
-                var listingTask = cloud.ListDirectoryDetailedAsync(req, token).ResponseAsync;
+                var listingTask = cloud.ListDirectoryDetailedAsync(req, token, cancellationToken: http.RequestAborted).ResponseAsync;
                 var sizesTask = FetchSubdirectorySizesAsync(directorySizes, loggerFactory, dir, token, http.RequestAborted);
                 await Task.WhenAll(listingTask, sizesTask);
                 var listing = listingTask.Result;
@@ -164,7 +167,9 @@ public static class CloudApiEndpoints
                         .ToArray(),
                     files = listing.Files.Select(CloudJson.Entry).ToArray(),
                     nextCursorName = listing.NextCursorName,
-                    nextCursorId = listing.NextCursorEntryId
+                    nextCursorId = listing.NextCursorEntryId,
+                    nextCursor = listing.NextCursor,
+                    view = CloudJson.DirView(listing.View)
                 }, Json);
             }));
 
@@ -231,6 +236,28 @@ public static class CloudApiEndpoints
                     IconColor = body.IconColor ?? ""
                 }, token);
                 return Results.Json(CloudJson.Dir(info), Json);
+            }));
+
+        // Вид (list|grid) и сортировка одной папки; пустой id — корень.
+        api.MapPost("/cloud/dir/view", async (HttpContext http, AuthGateway auth, CloudApi.CloudApiClient cloud, DirViewReq body) =>
+            await Guarded(http, auth, async token =>
+            {
+                var view = await cloud.SetDirectoryViewAsync(new SetDirectoryViewRequest
+                {
+                    DirectoryId = body.Id ?? "",
+                    View = new DirectoryView
+                    {
+                        Mode = body.Mode switch
+                        {
+                            "list" => DirectoryViewMode.DirectoryViewList,
+                            "grid" => DirectoryViewMode.DirectoryViewGrid,
+                            _ => DirectoryViewMode.DirectoryViewDefault
+                        },
+                        Sort = CloudJson.ParseSort(body.Sort),
+                        SortDescending = body.Desc
+                    }
+                }, token);
+                return Results.Json(CloudJson.DirView(view), Json);
             }));
 
         api.MapPost("/cloud/dir/rename", async (HttpContext http, AuthGateway auth, CloudApi.CloudApiClient cloud, RenameReq body) =>
@@ -432,25 +459,29 @@ public static class CloudApiEndpoints
         // ───────────────────────── Галерея (фото / видео) ─────────────────────────
 
         api.MapGet("/cloud/media", async (HttpContext http, AuthGateway auth, CloudApi.CloudApiClient cloud,
-            string? kind, int? limit, string? cursorAt, string? cursorId) =>
+            string? kind, int? limit, string? cursorAt, string? cursorId, string? sort, bool? desc, string? cursor) =>
             await Guarded(http, auth, async token =>
             {
                 var req = new ListUserMediaRequest
                 {
                     Kind = kind == "video" ? MediaKind.Video : MediaKind.Photo,
-                    Limit = limit is > 0 and <= 200 ? limit.Value : 60
+                    Limit = limit is > 0 and <= 200 ? limit.Value : 60,
+                    Sort = CloudJson.ParseSort(sort),
+                    SortDescending = desc == true,
+                    Cursor = cursor ?? ""
                 };
                 if (DateTimeOffset.TryParse(cursorAt, out var dt))
                     req.CursorCreatedAt = Timestamp.FromDateTimeOffset(dt.ToUniversalTime());
                 if (!string.IsNullOrEmpty(cursorId))
                     req.CursorFileId = cursorId;
 
-                var resp = await cloud.ListUserMediaAsync(req, token);
+                var resp = await cloud.ListUserMediaAsync(req, token, cancellationToken: http.RequestAborted);
                 return Results.Json(new
                 {
                     items = resp.Items.Where(i => i.File is not null).Select(CloudJson.MediaItem).ToArray(),
                     nextCursorAt = resp.NextCursorCreatedAt?.ToDateTimeOffset(),
-                    nextCursorId = resp.NextCursorFileId
+                    nextCursorId = resp.NextCursorFileId,
+                    nextCursor = resp.NextCursor
                 }, Json);
             }));
 
@@ -488,13 +519,16 @@ public static class CloudApiEndpoints
         // ───────────────────────── Музыка ─────────────────────────
 
         api.MapGet("/music/tracks", async (HttpContext http, AuthGateway auth, MusicApi.MusicApiClient music,
-            string? q, int? limit, string? cursorAt, string? cursorId) =>
+            string? q, int? limit, string? cursorAt, string? cursorId, string? sort, bool? desc, string? cursor) =>
             await Guarded(http, auth, async token =>
             {
                 var req = new ListMusicTracksRequest
                 {
                     Query = q ?? "",
-                    Limit = limit is > 0 and <= 200 ? limit.Value : 60
+                    Limit = limit is > 0 and <= 200 ? limit.Value : 60,
+                    Sort = CloudJson.ParseSort(sort),
+                    SortDescending = desc == true,
+                    Cursor = cursor ?? ""
                 };
                 if (DateTimeOffset.TryParse(cursorAt, out var dt))
                     req.CursorCreatedAt = Timestamp.FromDateTimeOffset(dt.ToUniversalTime());
@@ -506,7 +540,8 @@ public static class CloudApiEndpoints
                 {
                     items = resp.Items.Select(i => MusicTrackJson(i, includeEntries: true)).ToArray(),
                     nextCursorAt = resp.NextCursorCreatedAt?.ToDateTimeOffset(),
-                    nextCursorId = resp.NextCursorFileId
+                    nextCursorId = resp.NextCursorFileId,
+                    nextCursor = resp.NextCursor
                 }, Json);
             }));
 
@@ -1944,6 +1979,7 @@ public static class CloudApiEndpoints
     private sealed record VisibilityReq(string Id, bool Inherit, bool HideFromGallery, bool HideFromSearch);
     private sealed record RenameReq(string Id, string Name);
     private sealed record AppearanceReq(string Id, string? IconKey, string? IconColor);
+    private sealed record DirViewReq(string? Id, string? Mode, string? Sort, bool Desc);
     private sealed record MoveReq(string Id, string? ParentId);
     private sealed record IdReq(string Id);
     private sealed record AttachReq(

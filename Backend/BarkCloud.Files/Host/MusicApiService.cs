@@ -28,7 +28,8 @@ public class MusicApiService : MusicApi.MusicApiBase
             cursorId = Guid.Parse(request.CursorFileId);
         }
 
-        return _music.ListTracks(request.Query, request.Limit, cursorAt, cursorId, context.CancellationToken);
+        return _music.ListTracks(request.Query, request.Limit, cursorAt, cursorId, context.CancellationToken,
+            (BarkCloud.Files.Domain.FileSort)(int)request.Sort, request.SortDescending, request.Cursor);
     }
 
     public override Task<GetTrackDownloadUrlResponse> GetTrackDownloadUrl(GetTrackDownloadUrlRequest request, ServerCallContext context)

@@ -9,6 +9,7 @@ using Google.Protobuf.WellKnownTypes;
 
 using MediatR;
 
+using FileSort = BarkCloud.Files.Domain.FileSort;
 using DomainMediaKind = BarkCloud.Files.Domain.MediaKind;
 
 namespace BarkCloud.Files.Features.Cloud.ListUserMedia;
@@ -56,14 +57,32 @@ public class ListUserMediaCommandHandler : IRequestHandler<ListUserMediaCommand,
         var limit = request.Limit <= 0 ? DefaultLimit : Math.Min(request.Limit, MaxLimit);
         var kind = request.Kind;
 
-        var page = await _uploadedFiles.ListUserMediaPage(
-            ownerId, kind, request.CursorCreatedAt, request.CursorFileId, limit, cancellationToken);
+        List<BarkCloud.Files.Domain.UploadFile> page;
+        var hasMore = false;
+        string? nextCursor = null;
+        Dictionary<Guid, DateTime?>? takenAtByFile = null;
+        if (request.Sort == FileSort.Default && string.IsNullOrEmpty(request.Cursor))
+        {
+            page = await _uploadedFiles.ListUserMediaPage(
+                ownerId, kind, request.CursorCreatedAt, request.CursorFileId, limit, cancellationToken);
+            hasMore = page.Count > limit;
+            if (hasMore)
+                page.RemoveAt(page.Count - 1);
+        }
+        else
+        {
+            var cursor = string.IsNullOrEmpty(request.Cursor)
+                ? null
+                : FileSortCursor.Decode(request.Cursor, FileSort.UploadedAt, FileSort.TakenAt);
+            var sorted = await _uploadedFiles.ListUserMediaSorted(
+                ownerId, kind, cursor?.Sort ?? request.Sort, cursor?.Descending ?? request.SortDescending,
+                cursor, limit, cancellationToken);
+            page = sorted.Items.Select(x => x.File).ToList();
+            nextCursor = sorted.Next?.Encode();
+            takenAtByFile = sorted.Items.ToDictionary(x => x.File.Id, x => x.TakenAt);
+        }
 
-        var hasMore = page.Count > limit;
-        if (hasMore)
-            page.RemoveAt(page.Count - 1);
-
-        var response = new ListUserMediaResponse();
+        var response = new ListUserMediaResponse { NextCursor = nextCursor ?? string.Empty };
         if (page.Count == 0)
             return response;
 
@@ -106,6 +125,9 @@ public class ListUserMediaCommandHandler : IRequestHandler<ListUserMediaCommand,
                 File = file.ToGrpc(baseUrl, previews, videoMeta, placeholders.GetValueOrDefault(file.Id))
             };
 
+            if (takenAtByFile?.GetValueOrDefault(file.Id) is { } takenAt)
+                item.TakenAt = Timestamp.FromDateTime(DateTime.SpecifyKind(takenAt, DateTimeKind.Utc));
+
             if (entriesByFileId.TryGetValue(file.Id, out var meta))
             {
                 item.EntriesCount = meta.Count;
@@ -125,7 +147,7 @@ public class ListUserMediaCommandHandler : IRequestHandler<ListUserMediaCommand,
 
         _logger.LogDebug(
             "ListUserMedia: owner={Owner} kind={Kind} returned={Count} hasMore={HasMore}",
-            ownerId, kind, page.Count, hasMore);
+            ownerId, kind, page.Count, hasMore || nextCursor is not null);
 
         return response;
     }

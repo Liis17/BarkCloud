@@ -48,6 +48,7 @@ using BarkCloud.Files.Features.Cloud.ListSharedWithMe;
 using BarkCloud.Files.Features.Cloud.GetSharedFileDownloadUrl;
 using BarkCloud.Files.Features.Cloud.SetVideoThumbnail;
 using BarkCloud.Files.Features.Cloud.SetDirectoryAppearance;
+using BarkCloud.Files.Features.Cloud.SetDirectoryView;
 using BarkCloud.Files.Features.Cloud.SetDirectoryVisibility;
 using BarkCloud.Files.Features.Cloud.GetMemories;
 using BarkCloud.Files.Features.Cloud.GetUserMediaStats;
@@ -110,6 +111,15 @@ public class CloudApiService : CloudApi.CloudApiBase
             IconColor = request.IconColor
         });
 
+    public override Task<DirectoryView> SetDirectoryView(SetDirectoryViewRequest request, ServerCallContext context) =>
+        _mediator.Send(new SetDirectoryViewCommand
+        {
+            DirectoryId = ParseOptionalGuid(request.DirectoryId),
+            Mode = (BarkCloud.Files.Domain.DirectoryViewMode)(int)(request.View?.Mode ?? default),
+            Sort = (BarkCloud.Files.Domain.FileSort)(int)(request.View?.Sort ?? default),
+            SortDescending = request.View?.SortDescending ?? false
+        }, context.CancellationToken);
+
     public override Task<CloudEmpty> RenameDirectory(RenameDirectoryRequest request, ServerCallContext context)
     {
         var command = new RenameDirectoryCommand
@@ -171,10 +181,14 @@ public class CloudApiService : CloudApi.CloudApiBase
             Limit = request.Limit,
             CursorName = request.HasCursorName ? request.CursorName : null,
             CursorEntryId = cursorEntryId,
-            Compact = request.Compact
+            Compact = request.Compact,
+            Sort = (BarkCloud.Files.Domain.FileSort)(int)request.Sort,
+            SortDescending = request.SortDescending,
+            UseSavedView = request.UseSavedView,
+            Cursor = request.Cursor
         };
 
-        return _mediator.Send(command);
+        return _mediator.Send(command, context.CancellationToken);
     }
 
     public override Task<SearchFilesResponse> SearchFiles(SearchFilesRequest request, ServerCallContext context)
@@ -333,10 +347,13 @@ public class CloudApiService : CloudApi.CloudApiBase
             Kind = (BarkCloud.Files.Domain.MediaKind)(int)request.Kind,
             Limit = request.Limit,
             CursorCreatedAt = cursorCreatedAt,
-            CursorFileId = cursorFileId
+            CursorFileId = cursorFileId,
+            Sort = (BarkCloud.Files.Domain.FileSort)(int)request.Sort,
+            SortDescending = request.SortDescending,
+            Cursor = request.Cursor
         };
 
-        return _mediator.Send(command);
+        return _mediator.Send(command, context.CancellationToken);
     }
 
     public override Task<GetUserMediaStatsResponse> GetUserMediaStats(GetUserMediaStatsRequest request, ServerCallContext context)

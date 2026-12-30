@@ -3,6 +3,13 @@ import type { MediaItem } from '../lib/types';
 
 const scrollPositions = new Map<'photo' | 'video', number>();
 
+/** Новый порядок галереи показываем с начала. */
+export function resetMediaGalleryScroll(kind: 'photo' | 'video') {
+  scrollPositions.set(kind, 0);
+  const container = document.querySelector<HTMLElement>('.content');
+  if (container) container.scrollTop = 0;
+}
+
 export function useMediaGalleryScroll(kind: 'photo' | 'video', active: boolean, items: MediaItem[]) {
   const pendingAnchorRef = React.useRef<{ id: string; top: number } | null>(null);
   const activeRef = React.useRef(active);
