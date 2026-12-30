@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SortChoice } from '../lib/sort';
 import type { MediaItem, Page } from '../lib/types';
 import { clearInfiniteMediaCache, useInfiniteMedia } from './useInfiniteMedia';
 
@@ -44,8 +45,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function Harness({ kind = 'photo' }: { kind?: 'photo' | 'video' }) {
-  const media = useInfiniteMedia(kind);
+function Harness({ kind = 'photo', sort }: { kind?: 'photo' | 'video'; sort?: SortChoice }) {
+  const media = useInfiniteMedia(kind, sort);
   const refreshHead = (media as typeof media & { refreshHead?: () => Promise<void> }).refreshHead;
   return (
     <>
@@ -313,5 +314,42 @@ describe('useInfiniteMedia', () => {
     view.unmount();
     expect(signal.aborted).toBe(true);
     await act(async () => pending.resolve(page([item('stale-after-unmount')])));
+  });
+});
+
+describe('useInfiniteMedia sorting', () => {
+  const sorted = (items: MediaItem[], nextCursor?: string) => ({ ...page(items), nextCursor }) as Page<MediaItem>;
+
+  it('листает по курсору сортировки и не показывает кеш другого порядка', async () => {
+    mocks.apiGet
+      .mockResolvedValueOnce(page([item('new')]))
+      .mockResolvedValueOnce(sorted([item('old-1')], 'c+1'))
+      .mockResolvedValueOnce(sorted([item('old-2')]));
+    const view = render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('new'));
+
+    view.rerender(<Harness sort="taken-asc" />);
+    expect(screen.getByTestId('ids').textContent).toBe('');
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('old-1'));
+    act(() => observers[observers.length - 1].trigger());
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('old-1,old-2'));
+
+    expect(mocks.apiGet.mock.calls.map(([url]) => url)).toEqual([
+      '/api/cloud/media?kind=photo&limit=60',
+      '/api/cloud/media?kind=photo&sort=taken&desc=false&limit=60',
+      '/api/cloud/media?kind=photo&sort=taken&desc=false&limit=60&cursor=c%2B1',
+    ]);
+  });
+
+  it('после загрузки ставит новый файл на его место в отсортированном списке', async () => {
+    mocks.apiGet
+      .mockResolvedValueOnce(sorted([item('a'), item('c')]))
+      .mockResolvedValueOnce(sorted([item('a'), item('b'), item('c')]));
+    render(<Harness sort="taken-desc" />);
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,c'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить начало' }));
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,b,c'));
+    expect(screen.getByTestId('done').textContent).toBe('true');
   });
 });

@@ -1,11 +1,12 @@
 import React from 'react';
 import { apiGet } from '../lib/api';
+import { cursorQuery, DEFAULT_SORT, sortQuery, type SortChoice } from '../lib/sort';
 import type { MediaItem, Page } from '../lib/types';
 
-interface Cursor { at: string; id: string }
-interface CacheEntry { items: MediaItem[]; cursor: Cursor | null; done: boolean; loaded: boolean }
+/** cursor — параметры запроса следующей страницы. */
+interface CacheEntry { sort: SortChoice; items: MediaItem[]; cursor: string; done: boolean; loaded: boolean }
 interface GalleryState {
-  kind: 'photo' | 'video';
+  key: string;
   items: MediaItem[];
   loading: boolean;
   hasLoadedPage: boolean;
@@ -19,6 +20,12 @@ export function clearInfiniteMediaCache() {
   cache.clear();
 }
 
+/** Галерея хранит в кеше один порядок: после загрузок обновляется только открытый список. */
+function restore(kind: 'photo' | 'video', sort: SortChoice): CacheEntry | null {
+  const entry = cache.get(kind);
+  return entry?.sort === sort ? entry : null;
+}
+
 function mergeItems(first: MediaItem[], second: MediaItem[]): MediaItem[] {
   const seen = new Set<string>();
   return [...first, ...second].filter((item) => {
@@ -29,26 +36,28 @@ function mergeItems(first: MediaItem[], second: MediaItem[]): MediaItem[] {
 }
 
 /** Бесконечная прокрутка галереи: cursor-пагинация /api/cloud/media + IntersectionObserver. */
-export function useInfiniteMedia(kind: 'photo' | 'video') {
+export function useInfiniteMedia(kind: 'photo' | 'video', sort: SortChoice = DEFAULT_SORT) {
+  const key = `${kind}:${sort}`;
+  const listUrl = '/api/cloud/media?kind=' + encodeURIComponent(kind) + sortQuery(sort);
   const initial = React.useRef<CacheEntry | null>(null);
   const initialized = React.useRef(false);
   if (!initialized.current) {
-    initial.current = cache.get(kind) || null;
+    initial.current = restore(kind, sort);
     initialized.current = true;
   }
 
   const [state, setState] = React.useState<GalleryState>(() => ({
-    kind,
+    key,
     items: initial.current?.items || [],
     loading: !initial.current?.loaded,
     hasLoadedPage: initial.current?.loaded || false,
     done: initial.current?.done || false,
     error: null,
   }));
-  const currentKindRef = React.useRef(kind);
-  currentKindRef.current = kind;
+  const currentKeyRef = React.useRef(key);
+  currentKeyRef.current = key;
   const itemsRef = React.useRef(initial.current?.items || []);
-  const cursorRef = React.useRef<Cursor | null>(initial.current?.cursor || null);
+  const cursorRef = React.useRef(initial.current?.cursor || '');
   const doneRef = React.useRef(initial.current?.done || false);
   const loadedRef = React.useRef(initial.current?.loaded || false);
   const errorRef = React.useRef<Error | null>(null);
@@ -61,8 +70,8 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
   const sentinelNodeRef = React.useRef<HTMLDivElement | null>(null);
 
   const loadMore = React.useCallback(async (force = false, generation = generationRef.current) => {
-    if (currentKindRef.current !== kind || busyRef.current || doneRef.current || (errorRef.current && !force)) return;
-    const requestKind = kind;
+    if (currentKeyRef.current !== key || busyRef.current || doneRef.current || (errorRef.current && !force)) return;
+    const requestKey = key;
     const cursor = cursorRef.current;
     const requestId = ++requestIdRef.current;
     const controller = new AbortController();
@@ -70,15 +79,14 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     requestControllerRef.current = controller;
     busyRef.current = true;
     errorRef.current = null;
-    setState((previous) => previous.kind === requestKind
+    setState((previous) => previous.key === requestKey
       ? { ...previous, loading: true, error: null }
       : previous);
 
-    let url = '/api/cloud/media?kind=' + encodeURIComponent(requestKind) + '&limit=60';
-    if (cursor) url += '&cursorAt=' + encodeURIComponent(cursor.at) + '&cursorId=' + encodeURIComponent(cursor.id);
+    const url = listUrl + '&limit=60' + cursor;
     const isCurrent = () => generation === generationRef.current
       && requestId === requestIdRef.current
-      && requestKind === currentKindRef.current
+      && requestKey === currentKeyRef.current
       && !controller.signal.aborted;
 
     try {
@@ -86,30 +94,28 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
       if (!isCurrent()) return;
 
       const nextItems = mergeItems(itemsRef.current, data.items || []);
-      const nextCursor = data.nextCursorAt && data.nextCursorId
-        ? { at: data.nextCursorAt, id: data.nextCursorId }
-        : null;
+      const nextCursor = cursorQuery(data);
       itemsRef.current = nextItems;
       cursorRef.current = nextCursor;
       doneRef.current = !nextCursor;
       loadedRef.current = true;
-      cache.set(requestKind, { items: nextItems, cursor: nextCursor, done: doneRef.current, loaded: true });
-      setState((previous) => previous.kind === requestKind
+      cache.set(kind, { sort, items: nextItems, cursor: nextCursor, done: doneRef.current, loaded: true });
+      setState((previous) => previous.key === requestKey
         ? { ...previous, items: nextItems, done: doneRef.current, hasLoadedPage: true, error: null }
         : previous);
     } catch (cause) {
       if (!isCurrent()) return;
       const error = cause instanceof Error ? cause : new Error(String(cause));
       errorRef.current = error;
-      setState((previous) => previous.kind === requestKind ? { ...previous, error } : previous);
+      setState((previous) => previous.key === requestKey ? { ...previous, error } : previous);
     } finally {
       if (isCurrent()) {
         busyRef.current = false;
         requestControllerRef.current = null;
-        setState((previous) => previous.kind === requestKind ? { ...previous, loading: false } : previous);
+        setState((previous) => previous.key === requestKey ? { ...previous, loading: false } : previous);
       }
     }
-  }, [kind]);
+  }, [kind, sort, key, listUrl]);
 
   React.useEffect(() => {
     const generation = ++generationRef.current;
@@ -118,14 +124,14 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     headControllerRef.current?.abort();
     busyRef.current = false;
 
-    const restored = cache.get(kind) || null;
+    const restored = restore(kind, sort);
     itemsRef.current = restored?.items || [];
-    cursorRef.current = restored?.cursor || null;
+    cursorRef.current = restored?.cursor || '';
     doneRef.current = restored?.done || false;
     loadedRef.current = restored?.loaded || false;
     errorRef.current = null;
     setState({
-      kind,
+      key,
       items: itemsRef.current,
       loading: !loadedRef.current,
       hasLoadedPage: loadedRef.current,
@@ -143,6 +149,7 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
       busyRef.current = false;
       if (loadedRef.current || itemsRef.current.length || cache.has(kind)) {
         cache.set(kind, {
+          sort,
           items: itemsRef.current,
           cursor: cursorRef.current,
           done: doneRef.current,
@@ -150,7 +157,7 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
         });
       }
     };
-  }, [kind, loadMore]);
+  }, [kind, sort, key, loadMore]);
 
   const retry = React.useCallback(() => {
     if (!errorRef.current) return;
@@ -167,35 +174,62 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     headControllerRef.current = null;
     busyRef.current = false;
     itemsRef.current = [];
-    cursorRef.current = null;
+    cursorRef.current = '';
     doneRef.current = false;
     loadedRef.current = false;
     errorRef.current = null;
-    cache.set(kind, { items: [], cursor: null, done: false, loaded: false });
-    setState({ kind, items: [], loading: true, hasLoadedPage: false, done: false, error: null });
+    cache.set(kind, { sort, items: [], cursor: '', done: false, loaded: false });
+    setState({ key, items: [], loading: true, hasLoadedPage: false, done: false, error: null });
     void loadMore(true, generation);
-  }, [kind, loadMore]);
+  }, [kind, sort, key, loadMore]);
 
   const prependItems = React.useCallback((fresh: MediaItem[]) => {
-    if (currentKindRef.current !== kind || fresh.length === 0) return;
+    if (currentKeyRef.current !== key || fresh.length === 0) return;
     const nextItems = mergeItems(fresh, itemsRef.current);
     itemsRef.current = nextItems;
-    cache.set(kind, { items: nextItems, cursor: cursorRef.current, done: doneRef.current, loaded: loadedRef.current });
-    setState((previous) => previous.kind === kind ? { ...previous, items: nextItems } : previous);
-  }, [kind]);
+    cache.set(kind, { sort, items: nextItems, cursor: cursorRef.current, done: doneRef.current, loaded: loadedRef.current });
+    setState((previous) => previous.key === key ? { ...previous, items: nextItems } : previous);
+  }, [kind, sort, key]);
 
   const refreshHead = React.useCallback(async (beforeApply?: () => void, isCurrent?: () => boolean): Promise<boolean> => {
-    if (currentKindRef.current !== kind) return false;
+    if (currentKeyRef.current !== key) return false;
     const generation = generationRef.current;
     headControllerRef.current?.abort();
     const controller = new AbortController();
     headControllerRef.current = controller;
+    const isStale = () => generation !== generationRef.current || key !== currentKeyRef.current
+      || controller.signal.aborted || isCurrent?.() === false;
     try {
-      const data = await apiGet<Page<MediaItem>>(
-        '/api/cloud/media?kind=' + encodeURIComponent(kind) + '&limit=60',
-        { signal: controller.signal },
-      );
-      if (generation !== generationRef.current || kind !== currentKindRef.current || controller.signal.aborted || isCurrent?.() === false) return false;
+      if (sort !== DEFAULT_SORT) {
+        // Новый файл может встать в любое место списка: перечитываем столько же, сколько уже загружено.
+        let items: MediaItem[] = [];
+        let cursor = '';
+        do {
+          const data = await apiGet<Page<MediaItem>>(listUrl + '&limit=200' + cursor, { signal: controller.signal });
+          if (isStale()) return false;
+          items = mergeItems(items, data.items || []);
+          cursor = cursorQuery(data);
+        } while (cursor && items.length < itemsRef.current.length);
+
+        // Страница по прежнему курсору больше не подходит: продолжаем с нового.
+        const resume = busyRef.current || doneRef.current;
+        requestIdRef.current++;
+        requestControllerRef.current?.abort();
+        requestControllerRef.current = null;
+        busyRef.current = false;
+        beforeApply?.();
+        itemsRef.current = items;
+        cursorRef.current = cursor;
+        doneRef.current = !cursor;
+        loadedRef.current = true;
+        errorRef.current = null;
+        cache.set(kind, { sort, items, cursor, done: !cursor, loaded: true });
+        setState({ key, items, loading: false, hasLoadedPage: true, done: !cursor, error: null });
+        if (resume) void loadMore();
+        return true;
+      }
+      const data = await apiGet<Page<MediaItem>>(listUrl + '&limit=60', { signal: controller.signal });
+      if (isStale()) return false;
       const fresh = data.items || [];
       if (fresh.length === 0) return true;
       beforeApply?.();
@@ -207,7 +241,7 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
     } finally {
       if (headControllerRef.current === controller) headControllerRef.current = null;
     }
-  }, [kind, prependItems]);
+  }, [kind, sort, key, listUrl, loadMore, prependItems]);
 
   const loadMoreRef = React.useRef(loadMore);
   loadMoreRef.current = loadMore;
@@ -235,19 +269,19 @@ export function useInfiniteMedia(kind: 'photo' | 'video') {
   }, [observeSentinel]);
 
   const updateItems = React.useCallback((update: (items: MediaItem[]) => MediaItem[]) => {
-    if (currentKindRef.current !== kind) return;
+    if (currentKeyRef.current !== key) return;
     const nextItems = update(itemsRef.current);
     itemsRef.current = nextItems;
-    cache.set(kind, { items: nextItems, cursor: cursorRef.current, done: doneRef.current, loaded: loadedRef.current });
-    setState((previous) => previous.kind === kind ? { ...previous, items: nextItems } : previous);
-  }, [kind]);
+    cache.set(kind, { sort, items: nextItems, cursor: cursorRef.current, done: doneRef.current, loaded: loadedRef.current });
+    setState((previous) => previous.key === key ? { ...previous, items: nextItems } : previous);
+  }, [kind, sort, key]);
 
   const removeItem = React.useCallback((id: string) => updateItems((items) => items.filter((item) => item.id !== id)), [updateItems]);
   const updateItem = React.useCallback((id: string, patch: Partial<MediaItem>) => {
     updateItems((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
   }, [updateItems]);
 
-  const activeState = state.kind === kind ? state : null;
+  const activeState = state.key === key ? state : null;
   return {
     items: activeState?.items || [],
     loading: activeState?.loading ?? true,

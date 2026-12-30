@@ -186,12 +186,12 @@ describe('FilesPage folder history', () => {
       search: '',
       state: { stack: [{ id: 'dir-d', name: 'Папка' }, { id: 'dir-child', name: 'Дочерняя' }] },
     });
-    expect(mocks.apiGet).toHaveBeenCalledWith('/api/cloud/list?dir=dir-child&limit=50');
+    expect(mocks.apiGet).toHaveBeenCalledWith('/api/cloud/list?dir=dir-child&limit=50&savedView=true');
 
     fireEvent.click(screen.getByRole('button', { name: 'Browser Back' }));
     expect(await screen.findByText('Папка')).toBeTruthy();
     expect(currentRoute()).toMatchObject({ pathname: '/files', search: '?dir=dir-d' });
-    expect(mocks.apiGet).toHaveBeenCalledWith('/api/cloud/list?dir=dir-d&limit=50');
+    expect(mocks.apiGet).toHaveBeenCalledWith('/api/cloud/list?dir=dir-d&limit=50&savedView=true');
   });
 
   it('uses incoming stack and initial selection without copying selectEntryId into child navigation', async () => {
@@ -311,7 +311,7 @@ describe('FilesPage directory pagination', () => {
     fireEvent.click(await screen.findByText('Документы'));
 
     expect(await screen.findByText('inside.txt')).toBeTruthy();
-    expect(listUrls).toContain('/api/cloud/list?dir=dir-1&limit=50');
+    expect(listUrls).toContain('/api/cloud/list?dir=dir-1&limit=50&savedView=true');
     expect(screen.queryByRole('button', { name: 'Показать ещё' })).toBeNull();
   });
 });
@@ -639,5 +639,108 @@ describe('FilesPage paste upload', () => {
 
     expect(paste(document.body, [shot]).defaultPrevented).toBe(true);
     expect(mocks.enqueue).toHaveBeenCalledWith([shot], { dir: 'dir-1' });
+  });
+});
+
+describe('FilesPage saved folder view', () => {
+  type View = { mode: 'list' | 'grid' | null; sort: 'name' | 'uploaded' | 'taken' | 'type' | null; desc: boolean };
+  const folder = { id: 'dir-1', name: 'Документы', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' };
+  let views: Record<string, View>;
+  let listUrls: string[];
+
+  /** Сервер, который помнит вид каждой папки и отдаёт вторую страницу по курсору. */
+  function mockServer(more?: (url: string) => Promise<unknown>) {
+    listUrls = [];
+    mocks.apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/cloud/list')) {
+        listUrls.push(url);
+        const params = new URLSearchParams(url.split('?')[1]);
+        if (params.get('cursor')) return more!(url);
+        const dir = params.get('dir') || '';
+        const view = views[dir] || { mode: null, sort: null, desc: false };
+        return Promise.resolve({
+          dirs: dir ? [] : [folder],
+          files: [{ ...fileEntry('e-' + dir, `${dir || 'root'}-${view.sort || 'name'}.txt`), takenAt: view.sort === 'taken' ? '2020-05-06T23:30:00Z' : null }],
+          nextCursor: more ? 'курсор+1' : null,
+          view,
+        });
+      }
+      if (url === '/api/albums') return Promise.resolve({ albums: [] });
+      if (url === '/api/dynamic-folders') return Promise.resolve({ folders: [] });
+      return Promise.resolve({});
+    });
+    mocks.apiPost.mockImplementation((_url: string, { id, ...view }: View & { id: string }) => {
+      views[id] = view;
+      return Promise.resolve(view);
+    });
+  }
+
+  function pickSort(label: string) {
+    fireEvent.click(screen.getByRole('combobox', { name: 'Сортировка' }));
+    fireEvent.click(screen.getByRole('option', { name: label }));
+  }
+
+  beforeEach(() => { views = {}; });
+
+  it('хранит вид и сортировку отдельно для каждой папки', async () => {
+    mockServer();
+    const { container } = render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+    await screen.findByText('root-name.txt');
+
+    fireEvent.click(screen.getByTitle('Сеткой'));
+    await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/dir/view', { id: '', mode: 'grid', sort: 'name', desc: false }));
+    expect(container.querySelector('.files-grid')).not.toBeNull();
+    await waitFor(() => expect((screen.getByTitle('Сеткой') as HTMLButtonElement).disabled).toBe(false));
+
+    pickSort('По типу');
+    expect(await screen.findByText('root-type.txt')).toBeTruthy();
+    expect(views['']).toEqual({ mode: 'grid', sort: 'type', desc: false });
+
+    fireEvent.click(screen.getByText('Документы'));
+    expect(await screen.findByText('dir-1-name.txt')).toBeTruthy();
+    expect(container.querySelector('.ftable')).not.toBeNull();
+    expect(screen.getByRole('combobox', { name: 'Сортировка' }).textContent).toContain('По имени');
+  });
+
+  it('для даты создания выбирает порядок от новых к старым и показывает её в колонке', async () => {
+    mockServer();
+    render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+    await screen.findByText('root-name.txt');
+
+    pickSort('По дате создания');
+    expect(await screen.findByText('root-taken.txt')).toBeTruthy();
+    expect(views['']).toEqual({ mode: 'list', sort: 'taken', desc: true });
+    expect(screen.getByRole('columnheader', { name: 'Создан' })).toBeTruthy();
+    expect(screen.getByText(/6 мая 2020/)).toBeTruthy();
+
+    fireEvent.click(screen.getByTitle('По убыванию'));
+    await waitFor(() => expect(views['']).toEqual({ mode: 'list', sort: 'taken', desc: false }));
+  });
+
+  it('листает по курсору сортировки и отбрасывает страницу прежнего порядка', async () => {
+    let resolveMore!: (value: unknown) => void;
+    views[''] = { mode: 'list', sort: 'uploaded', desc: true };
+    mockServer(() => new Promise((resolve) => { resolveMore = resolve; }));
+    render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+    await screen.findByText('root-uploaded.txt');
+
+    await act(async () => triggerDirectoryEnd());
+    expect(listUrls[listUrls.length - 1]).toBe('/api/cloud/list?dir=&limit=50&cursor=' + encodeURIComponent('курсор+1'));
+
+    pickSort('По типу');
+    await screen.findByText('root-type.txt');
+    await act(async () => resolveMore({ dirs: [], files: [fileEntry('old', 'stale.txt')] }));
+    expect(screen.queryByText('stale.txt')).toBeNull();
+  });
+
+  it('возвращает прежний вид, если сохранить не удалось', async () => {
+    mockServer();
+    mocks.apiPost.mockRejectedValue(new Error('Нет связи'));
+    const { container } = render(<MemoryRouter initialEntries={['/files']}><FilesPage /></MemoryRouter>);
+    await screen.findByText('root-name.txt');
+
+    fireEvent.click(screen.getByTitle('Сеткой'));
+    await waitFor(() => expect(container.querySelector('.ftable')).not.toBeNull());
+    expect(container.querySelector('.files-grid')).toBeNull();
   });
 });

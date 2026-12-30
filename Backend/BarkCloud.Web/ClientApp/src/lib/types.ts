@@ -1,5 +1,8 @@
 // Типы JSON-карточек, которые отдаёт бэкенд (см. Rendering/CloudJson.cs и PageDataBuilder.cs).
 
+import type { SortField } from './sort';
+import type { FilesView } from './viewPrefs';
+
 export type MediaKind = 'photo' | 'video' | 'document' | 'audio' | 'other';
 
 export interface Preview {
@@ -51,6 +54,8 @@ export interface MediaItem extends CardFile {
   entryNames: string[];
   entryIds: string[];
   duplicateGroupKey?: string;
+  /** Дата создания содержимого; приходит только при сортировке по ней. */
+  takenAt?: string | null;
   /** Путь папки каждой записи из entryIds ("/" — корень, "/A/B"); только в папках дубликатов. */
   entryPaths?: string[];
 }
@@ -108,7 +113,16 @@ export interface Entry {
   directoryId: string;
   name: string;
   createdAt: string | null;
+  /** Дата создания содержимого; приходит только при сортировке по ней. */
+  takenAt?: string | null;
   media: CardFile | null;
+}
+
+/** Сохранённые вид и сортировка папки; null — не настроено. */
+export interface DirView {
+  mode: FilesView | null;
+  sort: SortField | null;
+  desc: boolean;
 }
 
 /** Содержимое папки (GET /api/cloud/list). */
@@ -117,6 +131,9 @@ export interface Listing {
   files: Entry[];
   nextCursorName?: string | null;
   nextCursorId?: string | null;
+  /** Курсор сортировки, отличной от «по имени от А до Я». */
+  nextCursor?: string | null;
+  view?: DirView | null;
 }
 
 /** Запись в корзине (CloudJson.Trash). */
@@ -261,6 +278,8 @@ export interface Page<T> {
   items: T[];
   nextCursorAt: string | null;
   nextCursorId: string | null;
+  /** Курсор явной сортировки; при порядке по умолчанию пуст. */
+  nextCursor?: string | null;
 }
 
 export interface MusicTrack {

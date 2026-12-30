@@ -89,6 +89,25 @@ public class CloudJsonTests
     }
 
     [Fact]
+    public void DirView_MapsConfiguredAndUnsetValues()
+    {
+        CloudJson.DirView(null).Should().BeNull();
+        CloudJson.DirView(new DirectoryView()).Should().BeEquivalentTo(new { mode = (string?)null, sort = (string?)null, desc = false });
+        CloudJson.DirView(new DirectoryView { Mode = DirectoryViewMode.DirectoryViewGrid, Sort = FileSort.TakenAt, SortDescending = true })
+            .Should().BeEquivalentTo(new { mode = "grid", sort = "taken", desc = true });
+    }
+
+    [Theory]
+    [InlineData("name", FileSort.Name)]
+    [InlineData("uploaded", FileSort.UploadedAt)]
+    [InlineData("taken", FileSort.TakenAt)]
+    [InlineData("type", FileSort.Type)]
+    [InlineData(null, FileSort.Default)]
+    [InlineData("прочее", FileSort.Default)]
+    public void ParseSort_MapsQueryValue(string? value, FileSort expected) =>
+        CloudJson.ParseSort(value).Should().Be(expected);
+
+    [Fact]
     public void Dir_WithSize_AddsFormattedSizeLabel()
     {
         var directory = new DirectoryInfo { Id = "dir-1", Name = "Фильмы", CreatedAt = Timestamp.FromDateTime(DateTime.UtcNow), UpdatedAt = Timestamp.FromDateTime(DateTime.UtcNow) };

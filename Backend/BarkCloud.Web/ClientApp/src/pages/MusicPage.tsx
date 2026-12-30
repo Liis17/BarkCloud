@@ -9,6 +9,7 @@ import { Modal } from '../components/ui/Modal';
 import { SearchField, TextField } from '../components/ui/TextField';
 import { PropertiesModal } from '../components/ui/PropertiesModal';
 import { RenameModal } from '../components/ui/RenameModal';
+import { SortControl } from '../components/ui/SortControl';
 import { ShareWithUserModal } from '../components/ui/ShareWithUserModal';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { usePageHeader } from '../hooks/usePageHeader';
@@ -20,6 +21,8 @@ import { uploadFile } from '../lib/uploadSessions';
 import { formatDuration } from '../lib/format';
 import { createMusicPlaylistShare, createShare } from '../lib/share';
 import type { SearchHit } from '../lib/search';
+import { cursorQuery, DEFAULT_SORT, MUSIC_SORT_KEY, MUSIC_SORTS, parseSort, sortChoice, sortQuery } from '../lib/sort';
+import { useStoredChoice } from '../lib/viewPrefs';
 import type { MediaItem, MusicPlaylist, MusicPlaylistTrack, MusicTrack, Page, SharedMusicPlaylist } from '../lib/types';
 
 type Tab = 'tracks' | 'playlists';
@@ -48,8 +51,8 @@ export function MusicPage() {
   const [sharedPlaylists, setSharedPlaylists] = React.useState<SharedMusicPlaylist[]>([]);
   const [detail, setDetail] = React.useState<{ playlist: MusicPlaylist; items: MusicPlaylistTrack[] } | null>(null);
   const [query, setQuery] = React.useState('');
-  const [nextCursorAt, setNextCursorAt] = React.useState<string | null>(null);
-  const [nextCursorId, setNextCursorId] = React.useState<string | null>(null);
+  const [sortValue, setSortValue] = useStoredChoice(MUSIC_SORT_KEY, MUSIC_SORTS, DEFAULT_SORT);
+  const [hasMore, setHasMore] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [loadingMore, setLoadingMore] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
@@ -74,7 +77,8 @@ export function MusicPage() {
         : undefined,
     });
   });
-  const trackCursorRef = React.useRef<{ at: string; id: string } | null>(null);
+  // Параметры запроса следующей страницы; пусто — страниц больше нет.
+  const trackCursorRef = React.useRef('');
   const trackBusyRef = React.useRef(false);
   const trackRequestRef = React.useRef(0);
   const trackObserverRef = React.useRef<IntersectionObserver | null>(null);
@@ -97,7 +101,7 @@ export function MusicPage() {
 
   const loadTracks = React.useCallback(async (append: boolean) => {
     if (append && trackBusyRef.current) return;
-    const cursor = append ? trackCursorRef.current : null;
+    const cursor = append ? trackCursorRef.current : '';
     if (append && !cursor) return;
 
     const requestId = append ? trackRequestRef.current : trackRequestRef.current + 1;
@@ -105,32 +109,25 @@ export function MusicPage() {
     else trackBusyRef.current = true;
 
     if (!append) {
-      trackCursorRef.current = null;
-      setNextCursorAt(null);
-      setNextCursorId(null);
+      trackCursorRef.current = '';
+      setHasMore(false);
     }
     append ? setLoadingMore(true) : setLoading(true);
     try {
       const params = new URLSearchParams();
       if (query.trim()) params.set('q', query.trim());
       params.set('limit', '60');
-      if (cursor) {
-        params.set('cursorAt', cursor.at);
-        params.set('cursorId', cursor.id);
-      }
-      const resp = await apiGet<Page<MusicTrack>>('/api/music/tracks?' + params.toString());
+      const resp = await apiGet<Page<MusicTrack>>('/api/music/tracks?' + params.toString() + sortQuery(sortValue) + cursor);
       if (requestId !== trackRequestRef.current) return;
       setTracks((prev) => append ? [...prev, ...resp.items] : resp.items);
-      const next = resp.nextCursorAt && resp.nextCursorId ? { at: resp.nextCursorAt, id: resp.nextCursorId } : null;
-      trackCursorRef.current = next;
-      setNextCursorAt(next?.at ?? null);
-      setNextCursorId(next?.id ?? null);
+      trackCursorRef.current = cursorQuery(resp);
+      setHasMore(!!trackCursorRef.current);
     } finally {
       if (append) trackBusyRef.current = false;
       if (append) setLoadingMore(false);
       else if (requestId === trackRequestRef.current) setLoading(false);
     }
-  }, [query]);
+  }, [query, sortValue]);
 
   const loadPlaylists = React.useCallback(async () => {
     const [own, shared] = await Promise.all([
@@ -470,9 +467,18 @@ export function MusicPage() {
             : 'Файлы будут распределены по стандартным папкам по формату'}
         />
       )}
-      <div className="music-tabs">
-        <button className={tab === 'tracks' ? 'active' : ''} onClick={() => setTab('tracks')}>Треки</button>
-        <button className={tab === 'playlists' ? 'active' : ''} onClick={() => setTab('playlists')}>Плейлисты</button>
+      <div className="music-bar">
+        <div className="music-tabs">
+          <button className={tab === 'tracks' ? 'active' : ''} onClick={() => setTab('tracks')}>Треки</button>
+          <button className={tab === 'playlists' ? 'active' : ''} onClick={() => setTab('playlists')}>Плейлисты</button>
+        </div>
+        {tab === 'tracks' && (
+          <SortControl
+            value={parseSort(sortValue)}
+            fields={['uploaded', 'name']}
+            onChange={(next) => setSortValue(sortChoice(next))}
+          />
+        )}
       </div>
 
       {tab === 'tracks' ? (
@@ -485,7 +491,7 @@ export function MusicPage() {
           onPlay={(track) => play(track)}
           onAdd={setAddTrack}
           onMenu={(e, track) => openAt(e, trackMenu(track))}
-          hasMore={!!nextCursorAt && !!nextCursorId}
+          hasMore={hasMore}
           loadingMore={loadingMore}
           sentinelRef={trackSentinelRef}
         />

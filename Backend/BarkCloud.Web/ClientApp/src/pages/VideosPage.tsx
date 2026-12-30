@@ -6,10 +6,11 @@ import { PhotoTile } from '../components/media/PhotoTile';
 import { Lightbox } from '../components/media/Lightbox';
 import { EmptyState, Loading } from '../components/ui/EmptyState';
 import { FileDropOverlay } from '../components/ui/FileDropOverlay';
+import { SortControl } from '../components/ui/SortControl';
 import { MediaSearchResults } from '../components/search/MediaSearchResults';
 import { useToast } from '../hooks/useToast';
 import { useInfiniteMedia } from '../hooks/useInfiniteMedia';
-import { useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
+import { resetMediaGalleryScroll, useMediaGalleryScroll } from '../hooks/useMediaGalleryScroll';
 import { useMediaStats } from '../hooks/useMediaStats';
 import { useMediaActions } from '../hooks/useMediaActions';
 import { useFileDrop } from '../hooks/useFileDrop';
@@ -17,8 +18,9 @@ import { useBulkMedia } from '../hooks/useBulkMedia';
 import { usePageHeader } from '../hooks/usePageHeader';
 import { useUploadActions } from '../hooks/useUploadManager';
 import { apiGet, pickFiles } from '../lib/api';
-import { plural, dateLabel, groupByDate } from '../lib/format';
+import { plural, dateLabel, groupByDate, mediaDay } from '../lib/format';
 import { searchHitToCardFile, type SearchHit } from '../lib/search';
+import { DEFAULT_SORT, MEDIA_SORTS, parseSort, VIDEO_SORT_KEY, sortChoice } from '../lib/sort';
 import { useStoredChoice, VIDEO_LAYOUT_KEY, VIDEO_LAYOUTS } from '../lib/viewPrefs';
 import type { Album, MediaItem, VideoMeta } from '../lib/types';
 
@@ -47,8 +49,9 @@ function resLabel(m: MediaItem): string {
   if (lines > 0) return 'SD';
   return '';
 }
-function shortDate(iso: string | null): string {
-  return iso ? dateLabel(new Date(iso)) : '';
+function shortDate(m: MediaItem, byTaken: boolean): string {
+  const day = mediaDay(m, byTaken);
+  return day ? dateLabel(day) : '';
 }
 function fmtDuration(seconds: number): string {
   const s = Math.round(seconds);
@@ -79,8 +82,9 @@ function fmtMbps(bps: number): string {
   return Math.round(bps / 1_000_000) + ' Мбит/с';
 }
 
-function VideoCard({ m, selecting, checked, onToggle, onOpen, onMenu }: {
+function VideoCard({ m, byTaken, selecting, checked, onToggle, onOpen, onMenu }: {
   m: MediaItem;
+  byTaken: boolean;
   selecting: boolean;
   checked: boolean;
   onToggle: (shift: boolean) => void;
@@ -131,7 +135,7 @@ function VideoCard({ m, selecting, checked, onToggle, onOpen, onMenu }: {
       </div>
       <div className="vt">{m.name}</div>
       <div className="vmeta">
-        <span>{shortDate(m.createdAt)}</span>
+        <span>{shortDate(m, byTaken)}</span>
         <span className="dot">·</span>
         <span>{m.sizeLabel || fmtSize(m.size)}</span>
       </div>
@@ -153,7 +157,10 @@ export function VideosPage() {
   const [toastNode, toast] = useToast();
   const { enqueue, attachVersion } = useUploadActions();
 
-  const { items: videos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('video');
+  const [sortValue, setSortValue] = useStoredChoice(VIDEO_SORT_KEY, MEDIA_SORTS, DEFAULT_SORT);
+  const sort = parseSort(sortValue);
+  const byTaken = sort.field === 'taken';
+  const { items: videos, loading, hasLoadedPage, error, retry, sentinelRef, removeItem, updateItem, refreshHead } = useInfiniteMedia('video', sortValue);
   const { stats: mediaStats, refresh: refreshMediaStats } = useMediaStats('video', attachVersion, toast);
   const preserveVisibleItem = useMediaGalleryScroll('video', !searchQuery && !openFileId, videos);
   const attachVersionRef = React.useRef(attachVersion);
@@ -216,8 +223,9 @@ export function VideosPage() {
     onReloadAlbums: loadAlbums,
   });
 
-  const featured = videos.length ? videos[0] : null;
-  const groups = React.useMemo(() => groupByDate(videos), [videos]);
+  // «Последнее» верно только для порядка от новых к старым.
+  const featured = sort.desc && videos.length ? videos[0] : null;
+  const groups = React.useMemo(() => groupByDate(videos, byTaken), [videos, byTaken]);
 
   React.useEffect(() => {
     if (lastVideoAttachVersion === null) {
@@ -293,6 +301,11 @@ export function VideosPage() {
           </span>
         </div>
         <div className="right">
+          <SortControl
+            value={sort}
+            fields={['uploaded', 'taken']}
+            onChange={(next) => { resetMediaGalleryScroll('video'); setSortValue(sortChoice(next)); }}
+          />
           <button className={'icon-btn' + (layout === 'cards' ? ' active' : '')} title="Карточками" aria-pressed={layout === 'cards'} onClick={() => setLayout('cards')}>
             <Icon.list size={18} />
           </button>
@@ -333,7 +346,7 @@ export function VideosPage() {
                 <div className="overlay">
                   <div className="kicker">
                     <span className="pin">★ Последнее</span>
-                    <span>{shortDate(featured.createdAt)}</span>
+                    <span>{shortDate(featured, byTaken)}</span>
                   </div>
                   <div className="title">{featured.name}</div>
                   <div className="meta-row">
@@ -381,7 +394,7 @@ export function VideosPage() {
                     };
                     return layout === 'grid'
                       ? <PhotoTile key={m.id} {...props} />
-                      : <VideoCard key={m.id} {...props} />;
+                      : <VideoCard key={m.id} byTaken={byTaken} {...props} />;
                   })}
                 </div>
               </div>

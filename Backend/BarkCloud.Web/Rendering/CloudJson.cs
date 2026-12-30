@@ -30,6 +30,9 @@ public static class CloudJson
         // Пути папок записей (параллельно entryIds) приходят только в папках дубликатов.
         if (i.EntryDirPaths.Count > 0)
             card["entryPaths"] = i.EntryDirPaths.ToArray();
+        // Дата создания содержимого приходит только при сортировке по ней.
+        if (i.TakenAt is not null)
+            card["takenAt"] = Iso(i.TakenAt);
         return card;
     }
 
@@ -98,6 +101,37 @@ public static class CloudJson
         iconColor = string.IsNullOrEmpty(d.IconColor) ? null : d.IconColor
     };
 
+    /// <summary>Сохранённые вид и сортировка папки; null в полях — не настроено.</summary>
+    public static object? DirView(DirectoryView? view) => view is null ? null : new
+    {
+        mode = view.Mode switch
+        {
+            DirectoryViewMode.DirectoryViewList => "list",
+            DirectoryViewMode.DirectoryViewGrid => "grid",
+            _ => null
+        },
+        sort = SortName(view.Sort),
+        desc = view.SortDescending
+    };
+
+    public static string? SortName(FileSort sort) => sort switch
+    {
+        FileSort.Name => "name",
+        FileSort.UploadedAt => "uploaded",
+        FileSort.TakenAt => "taken",
+        FileSort.Type => "type",
+        _ => null
+    };
+
+    public static FileSort ParseSort(string? sort) => sort switch
+    {
+        "name" => FileSort.Name,
+        "uploaded" => FileSort.UploadedAt,
+        "taken" => FileSort.TakenAt,
+        "type" => FileSort.Type,
+        _ => FileSort.Default
+    };
+
     public static object DirProperties(DirectoryProperties p) => new
     {
         id = p.Directory.Id,
@@ -159,6 +193,7 @@ public static class CloudJson
         directoryId = e.Entry.DirectoryId,
         name = e.Entry.Name,
         createdAt = Iso(e.Entry.CreatedAt),
+        takenAt = Iso(e.TakenAt), // только при сортировке по дате создания
         media = e.File is null ? null : Media(e.File)
     };
 

@@ -435,6 +435,9 @@
   background: color-mix(in srgb, var(--md-primary) 12%, transparent);
 }
 
+.music-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.music-bar .sort-control { margin-bottom: 20px; }
+
 .music-tabs {
   display: inline-flex;
   gap: 6px;
@@ -763,6 +766,8 @@ tr.selected .row-actions { opacity: 1; }
 .files-main .ftable tbody tr:focus-visible { outline: 2px solid var(--md-primary); outline-offset: -2px; }
 
 /* Файлы сеткой: колонки как у .photo-grid, квадратное превью и подпись под ним. */
+.sort-control { display: flex; align-items: center; gap: 4px; }
+.sort-control .m3-select { min-width: 184px; }
 .files-view { margin-left: auto; display: flex; align-items: center; gap: 4px; }
 .files-select-all { display: inline-flex; align-items: center; padding: 0 8px; cursor: pointer; }
 .files-grid { padding: 16px 24px 24px; gap: 12px; }
