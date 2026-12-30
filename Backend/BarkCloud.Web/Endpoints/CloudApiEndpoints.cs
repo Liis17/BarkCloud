@@ -154,7 +154,7 @@ public static class CloudApiEndpoints
                 if (!string.IsNullOrWhiteSpace(cursorId)) req.CursorEntryId = cursorId;
 
                 // Листинг и размеры подпапок — параллельно; размеры берутся из кеша Files-сервиса.
-                var listingTask = cloud.ListDirectoryDetailedAsync(req, token).ResponseAsync;
+                var listingTask = cloud.ListDirectoryDetailedAsync(req, token, cancellationToken: http.RequestAborted).ResponseAsync;
                 var sizesTask = FetchSubdirectorySizesAsync(directorySizes, loggerFactory, dir, token, http.RequestAborted);
                 await Task.WhenAll(listingTask, sizesTask);
                 var listing = listingTask.Result;
@@ -475,7 +475,7 @@ public static class CloudApiEndpoints
                 if (!string.IsNullOrEmpty(cursorId))
                     req.CursorFileId = cursorId;
 
-                var resp = await cloud.ListUserMediaAsync(req, token);
+                var resp = await cloud.ListUserMediaAsync(req, token, cancellationToken: http.RequestAborted);
                 return Results.Json(new
                 {
                     items = resp.Items.Where(i => i.File is not null).Select(CloudJson.MediaItem).ToArray(),
