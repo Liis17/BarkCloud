@@ -57,7 +57,7 @@ class SavedListingAgeTest {
     }
 
     @Test fun folder() = runTest {
-        coEvery { cloud.listDirectoryPage(any(), any(), any(), any()) }
+        coEvery { cloud.listDirectoryPage(any(), any(), any(), any(), any(), any()) }
             .answersPages { CloudDirectoryPage(emptyList(), emptyList(), "next", "next", it) }
         val vm = CloudBrowserViewModel(app, cloud)
         checkAge(vm::reload, vm::loadMore) { vm.state.value.savedAtMillis }

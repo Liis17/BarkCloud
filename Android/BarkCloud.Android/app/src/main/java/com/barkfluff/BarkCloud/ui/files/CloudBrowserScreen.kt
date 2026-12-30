@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +85,8 @@ import com.barkfluff.BarkCloud.R
 import com.barkfluff.BarkCloud.data.cloud.AlbumCard
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
+import com.barkfluff.BarkCloud.data.cloud.CloudSortField
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.cloud.PlaylistCard
 import com.barkfluff.BarkCloud.data.offline.OfflineRootKind
@@ -91,6 +94,7 @@ import com.barkfluff.BarkCloud.ui.common.CloudRetryMessage
 import com.barkfluff.BarkCloud.ui.common.cloudErrorMessage
 import com.barkfluff.BarkCloud.ui.components.CloudAlbumPickerDialog
 import com.barkfluff.BarkCloud.ui.components.CloudMediaViewer
+import com.barkfluff.BarkCloud.ui.components.CloudSortMenu
 import com.barkfluff.BarkCloud.ui.components.FolderTile
 import com.barkfluff.BarkCloud.ui.components.RefreshableContentSurface
 import com.barkfluff.BarkCloud.ui.components.SavedAtLabel
@@ -154,7 +158,9 @@ fun CloudBrowserScreen(
     val localCopies = rememberLocalCopyDeleter()
     val context = LocalContext.current
     val app = context.applicationContext as BarkCloudApplication
-    var gridView by remember { mutableStateOf(cloudBrowserGridView(context)) }
+    // Общий вид: для папок, где свой ещё не выбран.
+    var commonGridView by remember { mutableStateOf(cloudBrowserGridView(context)) }
+    val gridView by rememberUpdatedState(state.view?.grid ?: commonGridView)
 
     var fabMenu by remember { mutableStateOf(false) }
     var showCreate by remember { mutableStateOf(false) }
@@ -354,9 +360,22 @@ fun CloudBrowserScreen(
                                         Icon(Icons.Outlined.SelectAll, contentDescription = stringResource(R.string.files_action_select_all))
                                     }
                                 } else {
-                                    IconButton(onClick = {
-                                        gridView = !gridView
-                                        setCloudBrowserGridView(context, gridView)
+                                    state.view?.let { view ->
+                                        CloudSortMenu(
+                                            sort = view.sort ?: CloudSort.FOLDER_DEFAULT,
+                                            fields = CloudSortField.entries,
+                                            enabled = !state.isSavingView,
+                                            onChange = viewModel::setSort,
+                                        )
+                                    }
+                                    IconButton(enabled = !state.isLoading && !state.isSavingView, onClick = {
+                                        val grid = !gridView
+                                        if (state.view != null) {
+                                            viewModel.setGridView(grid)
+                                        } else {
+                                            commonGridView = grid
+                                            setCloudBrowserGridView(context, grid)
+                                        }
                                     }) {
                                         Icon(
                                             if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
@@ -702,7 +721,7 @@ private fun Breadcrumbs(crumbs: List<Pair<String, String>>, onOpen: (String, Str
 private const val CLOUD_BROWSER_PREFS = "barkcloud_cloud_browser"
 private const val KEY_GRID_VIEW = "grid_view"
 
-/** Вид облачных папок (сетка или список) — общий для всех папок и сохраняется между запусками. */
+/** Общий вид облачных папок (сетка или список) для папок без своего вида; сохраняется между запусками. */
 private fun cloudBrowserGridView(context: Context): Boolean =
     context.getSharedPreferences(CLOUD_BROWSER_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_GRID_VIEW, false)
 

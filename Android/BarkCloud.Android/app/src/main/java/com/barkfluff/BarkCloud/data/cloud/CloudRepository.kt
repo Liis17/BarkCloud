@@ -41,6 +41,7 @@ import barkcloud.files.FilesApiOuterClass.RemoveFavoriteRequest
 import barkcloud.files.FilesApiOuterClass.RenameDirectoryRequest
 import barkcloud.files.FilesApiOuterClass.RenameFileEntryRequest
 import barkcloud.files.FilesApiOuterClass.RestoreFromTrashRequest
+import barkcloud.files.FilesApiOuterClass.SetDirectoryViewRequest
 import com.google.protobuf.Empty
 import com.barkfluff.BarkCloud.grpc.GrpcManager
 import com.google.protobuf.Timestamp
@@ -100,21 +101,28 @@ class CloudRepository(
         limit: Int = 50,
         cursorCreatedAtMillis: Long? = null,
         cursorFileId: String = "",
+        sort: CloudSort = CloudSort.GALLERY_DEFAULT,
+        cursor: String = "",
     ): MediaPage {
         val req = ListUserMediaRequest.newBuilder()
             .setKind(if (kind == CloudMediaKind.VIDEO) MediaKind.MEDIA_KIND_VIDEO else MediaKind.MEDIA_KIND_PHOTO)
             .setLimit(limit)
             .setCursorFileId(cursorFileId)
+            .setCursor(cursor)
+        if (sort != CloudSort.GALLERY_DEFAULT) req.setSort(sort.field.proto).setSortDescending(sort.descending)
         if (cursorCreatedAtMillis != null) req.setCursorCreatedAt(cursorCreatedAtMillis.toTimestamp())
         val request = req.build()
         val (resp, savedAtMillis) = listings.readPage(ListingGroup.MEDIA, null, request, ListUserMediaResponse::parseFrom, ListUserMediaResponse::without) {
             grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).listUserMedia(request)
         }
         return MediaPage(
-            items = resp.itemsList.map { MediaAsset.from(it.file) },
+            items = resp.itemsList.map {
+                MediaAsset.from(it.file).copy(takenAtMillis = if (it.hasTakenAt()) it.takenAt.toEpochMillis() else null)
+            },
             nextCursorCreatedAtMillis = if (resp.hasNextCursorCreatedAt()) resp.nextCursorCreatedAt.toEpochMillis() else null,
             nextCursorFileId = resp.nextCursorFileId,
             savedAtMillis = savedAtMillis,
+            nextCursor = resp.nextCursor,
         )
     }
 
@@ -146,17 +154,24 @@ class CloudRepository(
 
     // MARK: Каталоги
 
-    /** Одна страница содержимого папки. `""` = корень. */
+    /**
+     * Одна страница содержимого папки. `""` = корень. [useSavedView] применяет сохранённую сортировку папки;
+     * следующие страницы продолжает [cursor] или, при порядке по имени, пара [cursorName] и [cursorEntryId].
+     */
     suspend fun listDirectoryPage(
         directoryId: String,
         limit: Int = 50,
         cursorName: String? = null,
         cursorEntryId: String = "",
+        cursor: String = "",
+        useSavedView: Boolean = false,
     ): CloudDirectoryPage {
         val req = ListDirectoryRequest.newBuilder()
             .setDirectoryId(directoryId)
             .setLimit(limit)
             .setCursorEntryId(cursorEntryId)
+            .setCursor(cursor)
+            .setUseSavedView(useSavedView)
         if (!cursorName.isNullOrEmpty()) req.setCursorName(cursorName)
 
         val request = req.build()
@@ -169,7 +184,18 @@ class CloudRepository(
             nextCursorName = resp.nextCursorName.takeIf { it.isNotEmpty() },
             nextCursorEntryId = resp.nextCursorEntryId,
             savedAtMillis = savedAtMillis,
+            nextCursor = resp.nextCursor,
+            view = if (resp.hasView()) FolderView.from(resp.view) else null,
         )
+    }
+
+    /** Запоминает вид и сортировку папки на сервере. */
+    suspend fun setDirectoryView(directoryId: String, view: FolderView) {
+        listings.applying(ListingChange.directoryViewChanged(directoryId)) {
+            grpc.cloudStub().withDeadlineAfter(10, TimeUnit.SECONDS).setDirectoryView(
+                SetDirectoryViewRequest.newBuilder().setDirectoryId(directoryId).setView(view.toProto()).build(),
+            )
+        }
     }
 
     /** Содержимое папки целиком для системных потребителей, которым нужен полный обход. */

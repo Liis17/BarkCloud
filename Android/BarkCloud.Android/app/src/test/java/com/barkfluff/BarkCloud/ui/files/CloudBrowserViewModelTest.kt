@@ -5,6 +5,9 @@ import com.barkfluff.BarkCloud.data.cloud.CloudDirectoryPage
 import com.barkfluff.BarkCloud.data.cloud.CloudDirectory
 import com.barkfluff.BarkCloud.data.cloud.CloudFileEntry
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
+import com.barkfluff.BarkCloud.data.cloud.CloudSortField
+import com.barkfluff.BarkCloud.data.cloud.FolderView
 import com.barkfluff.BarkCloud.data.upload.UploadQueueStore
 import com.barkfluff.BarkCloud.support.MainDispatcherRule
 import io.mockk.coEvery
@@ -37,7 +40,7 @@ class CloudBrowserViewModelTest {
         val refreshed = page(file("fresh"))
         val oldAppend = CompletableDeferred<CloudDirectoryPage>()
         var rootRequests = 0
-        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+        coEvery { repository.listDirectoryPage("", any(), any(), any(), any(), any()) } coAnswers {
             if (arg<String?>(2) != null) withContext(NonCancellable) { oldAppend.await() }
             else if (rootRequests++ == 0) initial else refreshed
         }
@@ -61,7 +64,7 @@ class CloudBrowserViewModelTest {
     @Test
     fun `overlapping refreshes share one request`() = runTest {
         val response = CompletableDeferred<CloudDirectoryPage>()
-        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } coAnswers { response.await() }
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } coAnswers { response.await() }
 
         val viewModel = viewModel()
         viewModel.start("")
@@ -69,7 +72,7 @@ class CloudBrowserViewModelTest {
         viewModel.reload()
         runCurrent()
 
-        coVerify(exactly = 1) { repository.listDirectoryPage("", any(), null, "") }
+        coVerify(exactly = 1) { repository.listDirectoryPage("", any(), null, "", "", true) }
         response.complete(page(file("current")))
         runCurrent()
 
@@ -82,7 +85,7 @@ class CloudBrowserViewModelTest {
         val initial = page(file("old"), nextName = "old-next", nextEntryId = "old-cursor")
         val refreshing = CompletableDeferred<CloudDirectoryPage>()
         var requests = 0
-        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+        coEvery { repository.listDirectoryPage("", any(), any(), any(), any(), any()) } coAnswers {
             when (requests++) {
                 0 -> initial
                 1 -> refreshing.await()
@@ -98,7 +101,7 @@ class CloudBrowserViewModelTest {
         viewModel.loadMore()
         runCurrent()
 
-        coVerify(exactly = 2) { repository.listDirectoryPage("", any(), any(), any()) }
+        coVerify(exactly = 2) { repository.listDirectoryPage("", any(), any(), any(), any(), any()) }
         assertFalse(viewModel.state.value.isLoadingMore)
 
         refreshing.complete(page(file("fresh")))
@@ -112,7 +115,7 @@ class CloudBrowserViewModelTest {
         val requestedCursors = mutableListOf<String?>()
         val requestedEntryIds = mutableListOf<String>()
         var rootRequests = 0
-        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+        coEvery { repository.listDirectoryPage("", any(), any(), any(), any(), any()) } coAnswers {
             requestedCursors += arg<String?>(2)
             requestedEntryIds += arg<String>(3)
             if (arg<String?>(2) == null) {
@@ -149,7 +152,7 @@ class CloudBrowserViewModelTest {
         val initial = page(file("entry-1", "blob"), nextName = "first", nextEntryId = "cursor-1")
         val retryPage = page(file("entry-1", "blob"), file("entry-2", "blob"))
         val requestedCursors = mutableListOf<Pair<String?, String>>()
-        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+        coEvery { repository.listDirectoryPage("", any(), any(), any(), any(), any()) } coAnswers {
             val cursor = arg<String?>(2)
             if (cursor == null) initial else {
                 requestedCursors += cursor to arg<String>(3)
@@ -179,7 +182,7 @@ class CloudBrowserViewModelTest {
         val refreshed = page(file("fresh"))
         val oldAppend = CompletableDeferred<CloudDirectoryPage>()
         var rootRequests = 0
-        coEvery { repository.listDirectoryPage("", any(), any(), any()) } coAnswers {
+        coEvery { repository.listDirectoryPage("", any(), any(), any(), any(), any()) } coAnswers {
             if (arg<String?>(2) != null) withContext(NonCancellable) { oldAppend.await() }
             else if (rootRequests++ == 0) initial else refreshed
         }
@@ -201,7 +204,7 @@ class CloudBrowserViewModelTest {
 
     @Test
     fun `cancelled initial request clears loading without a snackbar`() = runTest {
-        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } throws CancellationException("cancel")
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } throws CancellationException("cancel")
 
         val viewModel = viewModel()
         viewModel.start("")
@@ -213,7 +216,7 @@ class CloudBrowserViewModelTest {
 
     @Test
     fun `file actions pass the known file and folder`() = runTest {
-        coEvery { repository.listDirectoryPage(any(), any(), any(), any()) } returns page(file("entry", "file"))
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } returns page(file("entry", "file"))
         coEvery { repository.path(any()) } returns emptyList()
         coEvery { repository.deleteFileEntry(any(), any()) } returns Unit
         coEvery { repository.moveFileEntry(any(), any(), any()) } returns Unit
@@ -229,6 +232,49 @@ class CloudBrowserViewModelTest {
 
         coVerify(exactly = 2) { repository.deleteFileEntry("entry", "file") }
         coVerify(exactly = 1) { repository.moveFileEntry("entry", "target", "folder") }
+    }
+
+    @Test
+    fun `sort is saved for the folder and the next page follows its cursor`() = runTest {
+        val sort = CloudSort(CloudSortField.TAKEN)
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
+            page(file("by-name")).copy(view = FolderView(grid = true)),
+            page(file("newest")).copy(view = FolderView(true, sort), nextCursor = "next"),
+            page(file("oldest")),
+        )
+        coEvery { repository.setDirectoryView(any(), any()) } returns Unit
+        val viewModel = viewModel()
+        viewModel.start("folder")
+        runCurrent()
+
+        viewModel.setSort(sort)
+        runCurrent()
+        coVerify { repository.setDirectoryView("folder", FolderView(true, sort)) }
+        assertEquals(listOf("newest"), viewModel.state.value.files.map { it.id })
+        assertEquals(sort, viewModel.state.value.view?.sort)
+
+        viewModel.loadMore()
+        runCurrent()
+        coVerify { repository.listDirectoryPage("folder", any(), null, "", "next", false) }
+        assertEquals(listOf("newest", "oldest"), viewModel.state.value.files.map { it.id })
+        assertFalse(viewModel.state.value.canLoadMore)
+    }
+
+    @Test
+    fun `failed view change returns the previous view and keeps the list`() = runTest {
+        coEvery { repository.listDirectoryPage(any(), any(), any(), any(), any(), any()) } returns page(file("a")).copy(view = FolderView())
+        coEvery { repository.setDirectoryView(any(), any()) } throws IllegalStateException("offline")
+        val viewModel = viewModel()
+        viewModel.start("")
+        runCurrent()
+
+        viewModel.setGridView(true)
+        assertEquals(true, viewModel.state.value.view?.grid)
+        runCurrent()
+
+        assertEquals(FolderView(), viewModel.state.value.view)
+        assertFalse(viewModel.state.value.isSavingView)
+        assertEquals(listOf("a"), viewModel.state.value.files.map { it.id })
     }
 
     private fun viewModel(): CloudBrowserViewModel {

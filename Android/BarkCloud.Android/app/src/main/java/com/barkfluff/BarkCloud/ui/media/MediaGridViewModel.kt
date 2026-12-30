@@ -10,6 +10,8 @@ import com.barkfluff.BarkCloud.BarkCloudApplication
 import com.barkfluff.BarkCloud.data.cloud.CloudLibraryChanges
 import com.barkfluff.BarkCloud.data.cloud.CloudMediaKind
 import com.barkfluff.BarkCloud.data.cloud.CloudRepository
+import com.barkfluff.BarkCloud.data.cloud.CloudSort
+import com.barkfluff.BarkCloud.data.cloud.GallerySortStore
 import com.barkfluff.BarkCloud.data.cloud.MediaAsset
 import com.barkfluff.BarkCloud.data.upload.UploadScheduler
 import com.barkfluff.BarkCloud.data.vault.VaultItem
@@ -49,6 +51,7 @@ class MediaGridViewModel(
     private val appContext: Context,
     private val cloudRepository: CloudRepository,
     private val kind: CloudMediaKind,
+    private var sort: CloudSort = CloudSort.GALLERY_DEFAULT,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(MediaGridUiState())
@@ -56,6 +59,7 @@ class MediaGridViewModel(
 
     private var cursorCreatedAt: Long? = null
     private var cursorFileId: String = ""
+    private var cursor: String = ""
     private val observedCompleted = mutableSetOf<String>()
     private val mediaRequestMutex = Mutex()
 
@@ -80,6 +84,21 @@ class MediaGridViewModel(
         if (_state.value.items.isEmpty() && _state.value.isLoading) reload()
     }
 
+    /** Меняет порядок: прежние элементы и курсор к нему не подходят, список читается с начала. */
+    fun setSort(next: CloudSort) {
+        viewModelScope.launch {
+            mediaRequestMutex.withLock {
+                if (sort == next) return@launch
+                sort = next
+                cursorCreatedAt = null
+                cursorFileId = ""
+                cursor = ""
+                _state.update { it.copy(items = emptyList(), isLoading = true, canLoadMore = false, savedAtMillis = null) }
+            }
+            reloadAndWait()
+        }
+    }
+
     fun reload() {
         viewModelScope.launch {
             reloadAndWait()
@@ -89,9 +108,10 @@ class MediaGridViewModel(
     suspend fun reloadAndWait() = mediaRequestMutex.withLock {
         _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty(), listErrorRes = null, appendFailed = false) }
         try {
-            val page = cloudRepository.listUserMedia(kind, limit = 60)
+            val page = cloudRepository.listUserMedia(kind, limit = 60, sort = sort)
             cursorCreatedAt = page.nextCursorCreatedAtMillis
             cursorFileId = page.nextCursorFileId
+            cursor = page.nextCursor
             _state.update {
                 it.copy(
                     isLoading = false,
@@ -108,7 +128,7 @@ class MediaGridViewModel(
             throw e
         } catch (e: Exception) {
             val denied = e.isAccessDeniedOrMissing()
-            if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+            if (denied) { cursorCreatedAt = null; cursorFileId = ""; cursor = "" }
             _state.update {
                 it.copy(isLoading = false, isRefreshing = false, listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
                     items = if (denied) emptyList() else it.items, canLoadMore = if (denied) false else it.canLoadMore,
@@ -129,9 +149,12 @@ class MediaGridViewModel(
                         limit = 60,
                         cursorCreatedAtMillis = cursorCreatedAt,
                         cursorFileId = cursorFileId,
+                        sort = sort,
+                        cursor = cursor,
                     )
                     cursorCreatedAt = page.nextCursorCreatedAtMillis
                     cursorFileId = page.nextCursorFileId
+                    cursor = page.nextCursor
                     _state.update {
                         it.copy(
                             isLoadingMore = false,
@@ -148,7 +171,7 @@ class MediaGridViewModel(
                     throw e
                 } catch (e: Exception) {
                     val denied = e.isAccessDeniedOrMissing()
-                    if (denied) { cursorCreatedAt = null; cursorFileId = "" }
+                    if (denied) { cursorCreatedAt = null; cursorFileId = ""; cursor = "" }
                     _state.update {
                         it.copy(isLoadingMore = false, appendFailed = !denied,
                             listErrorRes = cloudErrorMessageRes(e, (appContext as BarkCloudApplication).networkStatus.hasNetwork),
@@ -242,7 +265,7 @@ class MediaGridViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BarkCloudApplication
-                return MediaGridViewModel(app, app.cloudRepository, kind) as T
+                return MediaGridViewModel(app, app.cloudRepository, kind, GallerySortStore.load(app)) as T
             }
         }
     }

@@ -57,6 +57,8 @@ data class MediaAsset(
     val jpegViewFileId: String? = null,
     val jpegViewUrl: String? = null,
     val origin: CloudMediaOrigin = CloudMediaOrigin.OWN,
+    /** Дата создания содержимого; приходит только в ленте, отсортированной по ней. */
+    val takenAtMillis: Long? = null,
 ) {
     val isVideo: Boolean get() = kind.isVideo
 
@@ -116,8 +118,10 @@ data class MediaPage(
     val nextCursorFileId: String,
     /** Время сохранения, если страница показана из кеша. */
     val savedAtMillis: Long? = null,
+    /** Курсор явной сортировки; при порядке по умолчанию пуст. */
+    val nextCursor: String = "",
 ) {
-    val hasMore: Boolean get() = nextCursorCreatedAtMillis != null
+    val hasMore: Boolean get() = nextCursorCreatedAtMillis != null || nextCursor.isNotEmpty()
 }
 
 /** Папка облака (зеркалит `DirectoryInfo`). */
@@ -165,8 +169,12 @@ data class CloudDirectoryPage(
     val nextCursorEntryId: String,
     /** Время сохранения, если страница показана из кеша. */
     val savedAtMillis: Long? = null,
+    /** Курсор сортировки, отличной от «по имени от А до Я». */
+    val nextCursor: String = "",
+    /** Вид папки; `null` — не запрошен или сервер его не хранит. */
+    val view: FolderView? = null,
 ) {
-    val hasMore: Boolean get() = nextCursorName != null && nextCursorEntryId.isNotEmpty()
+    val hasMore: Boolean get() = nextCursor.isNotEmpty() || (nextCursorName != null && nextCursorEntryId.isNotEmpty())
 }
 
 /** Сегмент хлебных крошек. */

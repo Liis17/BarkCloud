@@ -14,6 +14,6 @@ internal sealed interface PhotoTimelineItem {
 
     data class Cloud(val asset: MediaAsset) : PhotoTimelineItem {
         override val key: String get() = "cloud:${asset.id}"
-        override val dateMillis: Long get() = asset.createdAtMillis
+        override val dateMillis: Long get() = asset.takenAtMillis ?: asset.createdAtMillis
     }
 }
