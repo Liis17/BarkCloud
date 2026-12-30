@@ -76,6 +76,7 @@ public class DeleteDirectoryCommandHandler : IRequestHandler<DeleteDirectoryComm
         // публичная страница /f и доступ получателей должны прекратиться немедленно.
         var removedFolderShares = await _folderShares.RemoveByDirectories(ownerId, subtreeIds, cancellationToken);
         var removedDirGrants = await _dirGrants.RemoveByDirectories(ownerId, subtreeIds, cancellationToken);
+        await _storage.RemoveDirectoryViews(ownerId, subtreeIds, cancellationToken);
         await treeLock.CommitAsync(cancellationToken);
 
         _logger.LogInformation(

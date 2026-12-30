@@ -74,6 +74,8 @@ public class DeleteDirectoryCommandHandlerTests
         entries[0].DeletedAt.Should().NotBeNull();
         entries[0].PurgeAt.Should().NotBeNull();
         _storage.Verify(s => s.RemoveDirectories(subtree), Times.Once);
+        _storage.Verify(s => s.RemoveDirectoryViews(
+            OwnerId, It.Is<IReadOnlyCollection<Guid>>(ids => ids.SequenceEqual(subtree.Select(x => x.Id))), It.IsAny<CancellationToken>()), Times.Once);
         _storage.Verify(s => s.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
         _treeLock.Verify(l => l.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
     }

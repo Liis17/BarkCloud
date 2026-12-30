@@ -32,6 +32,8 @@ public class FilesContext : DbContext
 
     public DbSet<CloudFileEntry> CloudFileEntries { get; set; }
 
+    public DbSet<DirectoryViewSettings> DirectoryViewSettings { get; set; }
+
     public DbSet<FilePreview> FilePreviews { get; set; }
 
     public DbSet<VideoVariant> VideoVariants { get; set; }
@@ -78,8 +80,16 @@ public class FilesContext : DbContext
     public DbSet<UserTag> UserTags { get; set; }
     public DbSet<FileRating> FileRatings { get; set; }
 
+    /// <summary>PostgreSQL substring(value, pattern): первая группа регулярного выражения или null. Только в запросах.</summary>
+    public static string? RegexSubstring(string value, string pattern) =>
+        throw new NotSupportedException("Функция доступна только в запросах EF Core.");
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.HasDbFunction(() => RegexSubstring(default!, default!)).HasName("substring").IsBuiltIn();
+
+        modelBuilder.Entity<DirectoryViewSettings>().HasKey(x => new { x.OwnerId, x.DirectoryId });
+
         modelBuilder.AddInboxStateEntity();
         modelBuilder.AddOutboxMessageEntity();
         modelBuilder.AddOutboxStateEntity();

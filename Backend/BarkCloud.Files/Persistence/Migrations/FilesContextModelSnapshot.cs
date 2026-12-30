@@ -295,6 +295,28 @@ namespace BarkCloud.Files.Persistence.Migrations
                     b.ToTable("DirectoryGrants");
                 });
 
+            modelBuilder.Entity("BarkCloud.Files.Domain.DirectoryViewSettings", b =>
+                {
+                    b.Property<long>("OwnerId")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid>("DirectoryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Mode")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Sort")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("SortDescending")
+                        .HasColumnType("boolean");
+
+                    b.HasKey("OwnerId", "DirectoryId");
+
+                    b.ToTable("DirectoryViewSettings");
+                });
+
             modelBuilder.Entity("BarkCloud.Files.Domain.DynamicFolder", b =>
                 {
                     b.Property<Guid>("Id")

@@ -36,6 +36,16 @@ public interface ICloudHierarchyStorage
     Task<List<CloudFileEntry>> ListFilesInDirectoryPage(
         long ownerId, Guid directoryId, string? cursorName, Guid? cursorEntryId, int limit,
         CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Страница живых записей папки в выбранном порядке. TakenAt заполняется только для <see cref="FileSort.TakenAt"/>.
+    /// </summary>
+    Task<SortedPage<SortedFileEntry>> ListFilesInDirectorySorted(
+        long ownerId, Guid directoryId, FileSort sort, bool descending, FileSortCursor? cursor, int limit,
+        CancellationToken cancellationToken = default);
+    /// <summary>Настройки вида папки; для корня — <see cref="CloudHierarchyStorage.RootDirectoryId"/>. null — не настроены.</summary>
+    Task<DirectoryViewSettings?> GetDirectoryView(long ownerId, Guid directoryId, CancellationToken cancellationToken = default);
+    Task SaveDirectoryView(DirectoryViewSettings settings, CancellationToken cancellationToken = default);
+    Task RemoveDirectoryViews(long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default);
     Task<List<CloudFileEntry>> SearchFileEntriesPage(long ownerId, string query, DateTime? cursorCreatedAt, Guid? cursorEntryId, int limit, IReadOnlyCollection<MediaKind>? kinds = null, CancellationToken cancellationToken = default, bool excludeHiddenFromGallery = false);
     Task<List<CloudFileEntry>> GetFileEntriesInDirectories(long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default);
     Task<List<CloudFileEntry>> GetLiveEntriesForFile(long ownerId, Guid fileId, CancellationToken cancellationToken = default);
@@ -54,3 +64,6 @@ public interface ICloudHierarchyStorage
     Task<HashSet<Guid>> GetEffectivelyTrashedFileIds(long ownerId, IReadOnlyCollection<Guid> fileIds, CancellationToken cancellationToken = default);
     Task SaveChangesAsync(CancellationToken cancellationToken = default);
 }
+
+/// <summary>Запись папки и дата создания содержимого, если она известна.</summary>
+public sealed record SortedFileEntry(CloudFileEntry Entry, DateTime? TakenAt);

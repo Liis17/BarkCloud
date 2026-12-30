@@ -1,4 +1,5 @@
 using BarkCloud.Files.Domain;
+using BarkCloud.Shared.Exceptions.Files;
 
 using Microsoft.EntityFrameworkCore;
 
@@ -231,6 +232,56 @@ public class UploadedFilesStorage : IUploadedFilesStorage
             .ThenByDescending(f => f.Id)
             .Take(limit + 1)
             .ToListAsync(cancellationToken);
+    }
+
+    public async Task<SortedPage<SortedMediaItem>> ListUserMediaSorted(long ownerId, MediaKind kind, FileSort sort, bool descending, FileSortCursor? cursor, int limit, CancellationToken cancellationToken = default)
+    {
+        var files = UserMediaQuery(ownerId, kind);
+        var rows = sort switch
+        {
+            FileSort.UploadedAt => files.Select(file => new MediaRow { File = file, SortAt = file.CreatedAt }),
+            FileSort.TakenAt =>
+                from file in files
+                join metadata in _context.FileMetadata on file.Id equals metadata.FileId into found
+                from metadata in found.DefaultIfEmpty()
+                select new MediaRow
+                {
+                    File = file,
+                    TakenAt = metadata!.TakenAt,
+                    SortAt = metadata!.TakenAt ?? file.CreatedAt
+                },
+            _ => throw new FileSortInvalidException()
+        };
+
+        if (cursor is not null)
+        {
+            var at = cursor.DateKey();
+            var id = cursor.Id.ToString();
+            rows = descending
+                ? rows.Where(x => x.SortAt < at || (x.SortAt == at && x.File.Id.ToString().CompareTo(id) < 0))
+                : rows.Where(x => x.SortAt > at || (x.SortAt == at && x.File.Id.ToString().CompareTo(id) > 0));
+        }
+
+        rows = descending
+            ? rows.OrderByDescending(x => x.SortAt).ThenByDescending(x => x.File.Id)
+            : rows.OrderBy(x => x.SortAt).ThenBy(x => x.File.Id);
+
+        var page = await rows.Take(limit + 1).ToListAsync(cancellationToken);
+        FileSortCursor? next = null;
+        if (page.Count > limit)
+        {
+            page.RemoveAt(page.Count - 1);
+            next = FileSortCursor.ForDate(sort, descending, page[^1].SortAt, page[^1].File.Id);
+        }
+
+        return new SortedPage<SortedMediaItem>(page.Select(x => new SortedMediaItem(x.File, x.TakenAt)).ToList(), next);
+    }
+
+    private sealed class MediaRow
+    {
+        public required UploadFile File { get; init; }
+        public DateTime? TakenAt { get; init; }
+        public DateTime SortAt { get; init; }
     }
 
     /// <summary>

@@ -21,6 +21,10 @@ public interface IUploadedFilesStorage
     Task<bool> IsPreviewFile(Guid fileId, CancellationToken cancellationToken = default);
     Task<UserMediaStats> GetUserMediaStats(long ownerId, MediaKind kind, CancellationToken cancellationToken = default);
     Task<List<UploadFile>> ListUserMediaPage(long ownerId, MediaKind kind, DateTime? cursorCreatedAt, Guid? cursorFileId, int limit, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Страница медиа владельца по дате загрузки или создания в любом направлении; фильтры — как у <see cref="ListUserMediaPage"/>.
+    /// </summary>
+    Task<SortedPage<SortedMediaItem>> ListUserMediaSorted(long ownerId, MediaKind kind, FileSort sort, bool descending, FileSortCursor? cursor, int limit, CancellationToken cancellationToken = default);
     Task<List<UploadFile>> ListUserImagesPage(long ownerId, DateTime? cursorCreatedAt, Guid? cursorFileId, int limit, CancellationToken cancellationToken = default);
     Task RemovePreviewsForOriginal(Guid originalFileId, long ownerId, CancellationToken cancellationToken = default);
 
@@ -41,6 +45,9 @@ public sealed record UserMediaStats(long TotalCount, long TotalSizeBytes);
 
 /// <summary>Блоб + его дата съёмки (для группировки «Воспоминаний» по годам).</summary>
 public sealed record MemoryMediaItem(UploadFile File, DateTime TakenAt);
+
+/// <summary>Блоб + дата создания содержимого, если она известна (только для сортировки по ней).</summary>
+public sealed record SortedMediaItem(UploadFile File, DateTime? TakenAt);
 
 /// <summary>Блоб + его GPS-координаты и дата съёмки (для точек на карте).</summary>
 public sealed record LocatedMediaItem(UploadFile File, double Latitude, double Longitude, DateTime? TakenAt);

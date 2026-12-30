@@ -2,6 +2,8 @@ using BarkCloud.Proto.Files;
 
 using MediatR;
 
+using FileSort = BarkCloud.Files.Domain.FileSort;
+
 namespace BarkCloud.Files.Features.Cloud.ListDirectoryDetailed;
 
 public class ListDirectoryDetailedCommand : IRequest<DirectoryListingDetailed>
@@ -31,4 +33,14 @@ public class ListDirectoryDetailedCommand : IRequest<DirectoryListingDetailed>
     /// подпапки только на первой странице.
     /// </summary>
     public bool Compact { get; set; }
+
+    public FileSort Sort { get; set; }
+
+    public bool SortDescending { get; set; }
+
+    /// <summary>Взять сортировку из сохранённых настроек папки и вернуть их в ответе.</summary>
+    public bool UseSavedView { get; set; }
+
+    /// <summary>Курсор сортированного листинга. Хранит порядок, поэтому важнее остальных полей сортировки.</summary>
+    public string? Cursor { get; set; }
 }

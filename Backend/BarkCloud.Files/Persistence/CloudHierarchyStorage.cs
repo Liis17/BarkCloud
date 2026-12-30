@@ -1,3 +1,5 @@
+using System.Globalization;
+
 using BarkCloud.Files.Domain;
 using BarkCloud.Files.Helpers;
 using BarkCloud.Shared.Exceptions.Files;
@@ -505,6 +507,164 @@ public class CloudHierarchyStorage : ICloudHierarchyStorage
             .ThenBy(x => x.Id)
             .Take(limit + 1)
             .ToListAsync(cancellationToken);
+    }
+
+    public async Task<SortedPage<SortedFileEntry>> ListFilesInDirectorySorted(
+        long ownerId, Guid directoryId, FileSort sort, bool descending, FileSortCursor? cursor, int limit,
+        CancellationToken cancellationToken = default)
+    {
+        var entries = _context.CloudFileEntries
+            .AsNoTracking()
+            .Where(x => x.OwnerId == ownerId && x.DirectoryId == directoryId && !x.IsDeleted);
+
+        var rows = sort switch
+        {
+            FileSort.Name => ByName(entries, descending, cursor),
+            FileSort.UploadedAt => ByDate(
+                entries.Select(x => new EntryRow { Entry = x, SortAt = x.CreatedAt }), descending, cursor),
+            FileSort.TakenAt => ByDate(
+                from entry in entries
+                join metadata in _context.FileMetadata on entry.FileId equals metadata.FileId into found
+                from metadata in found.DefaultIfEmpty()
+                select new EntryRow
+                {
+                    Entry = entry,
+                    TakenAt = metadata!.TakenAt,
+                    SortAt = metadata!.TakenAt ?? entry.CreatedAt
+                }, descending, cursor),
+            FileSort.Type => ByType(entries, descending, cursor),
+            _ => throw new FileSortInvalidException()
+        };
+
+        var page = await rows.Take(limit + 1).ToListAsync(cancellationToken);
+        FileSortCursor? next = null;
+        if (page.Count > limit)
+        {
+            page.RemoveAt(page.Count - 1);
+            var last = page[^1];
+            next = sort switch
+            {
+                FileSort.Name => new FileSortCursor(sort, descending, [last.Entry.Name], last.Entry.Id),
+                FileSort.Type => new FileSortCursor(
+                    sort, descending, [last.TypeRank.ToString(CultureInfo.InvariantCulture), last.Extension, last.Entry.Name], last.Entry.Id),
+                _ => FileSortCursor.ForDate(sort, descending, last.SortAt, last.Entry.Id)
+            };
+        }
+
+        return new SortedPage<SortedFileEntry>(
+            page.Select(x => new SortedFileEntry(x.Entry, x.TakenAt)).ToList(), next);
+    }
+
+    private static IQueryable<EntryRow> ByName(IQueryable<CloudFileEntry> entries, bool descending, FileSortCursor? cursor)
+    {
+        var rows = entries.Select(x => new EntryRow { Entry = x });
+        if (cursor is not null)
+        {
+            var name = cursor.Keys[0];
+            var id = cursor.Id.ToString();
+            rows = descending
+                ? rows.Where(x => x.Entry.Name.CompareTo(name) < 0
+                    || (x.Entry.Name == name && x.Entry.Id.ToString().CompareTo(id) < 0))
+                : rows.Where(x => x.Entry.Name.CompareTo(name) > 0
+                    || (x.Entry.Name == name && x.Entry.Id.ToString().CompareTo(id) > 0));
+        }
+
+        return descending
+            ? rows.OrderByDescending(x => x.Entry.Name).ThenByDescending(x => x.Entry.Id)
+            : rows.OrderBy(x => x.Entry.Name).ThenBy(x => x.Entry.Id);
+    }
+
+    private static IQueryable<EntryRow> ByDate(IQueryable<EntryRow> rows, bool descending, FileSortCursor? cursor)
+    {
+        if (cursor is not null)
+        {
+            var at = cursor.DateKey();
+            var id = cursor.Id.ToString();
+            rows = descending
+                ? rows.Where(x => x.SortAt < at || (x.SortAt == at && x.Entry.Id.ToString().CompareTo(id) < 0))
+                : rows.Where(x => x.SortAt > at || (x.SortAt == at && x.Entry.Id.ToString().CompareTo(id) > 0));
+        }
+
+        return descending
+            ? rows.OrderByDescending(x => x.SortAt).ThenByDescending(x => x.Entry.Id)
+            : rows.OrderBy(x => x.SortAt).ThenBy(x => x.Entry.Id);
+    }
+
+    /// <summary>
+    /// Категория в алфавитном порядке подписей (аудио, видео, документ, файл, фото), затем расширение и имя.
+    /// </summary>
+    private IQueryable<EntryRow> ByType(IQueryable<CloudFileEntry> entries, bool descending, FileSortCursor? cursor)
+    {
+        var rows = entries.Join(_context.UploadedFiles, entry => entry.FileId, file => file.Id, (entry, file) => new EntryRow
+        {
+            Entry = entry,
+            TypeRank = file.MediaKind == MediaKind.Audio ? 0
+                : file.MediaKind == MediaKind.Video ? 1
+                : file.MediaKind == MediaKind.Document ? 2
+                : file.MediaKind == MediaKind.Photo ? 4
+                : 3,
+            Extension = (FilesContext.RegexSubstring(entry.Name, ExtensionPattern) ?? "").ToLower()
+        });
+        if (cursor is not null)
+        {
+            var rank = cursor.IntKey();
+            var extension = cursor.Keys[1];
+            var name = cursor.Keys[2];
+            var id = cursor.Id.ToString();
+            rows = descending
+                ? rows.Where(x => x.TypeRank < rank || (x.TypeRank == rank
+                    && (x.Extension.CompareTo(extension) < 0 || (x.Extension == extension
+                        && (x.Entry.Name.CompareTo(name) < 0
+                            || (x.Entry.Name == name && x.Entry.Id.ToString().CompareTo(id) < 0))))))
+                : rows.Where(x => x.TypeRank > rank || (x.TypeRank == rank
+                    && (x.Extension.CompareTo(extension) > 0 || (x.Extension == extension
+                        && (x.Entry.Name.CompareTo(name) > 0
+                            || (x.Entry.Name == name && x.Entry.Id.ToString().CompareTo(id) > 0))))));
+        }
+
+        return descending
+            ? rows.OrderByDescending(x => x.TypeRank).ThenByDescending(x => x.Extension)
+                .ThenByDescending(x => x.Entry.Name).ThenByDescending(x => x.Entry.Id)
+            : rows.OrderBy(x => x.TypeRank).ThenBy(x => x.Extension)
+                .ThenBy(x => x.Entry.Name).ThenBy(x => x.Entry.Id);
+    }
+
+    private const string ExtensionPattern = @"\.([^.]+)$";
+
+    private sealed class EntryRow
+    {
+        public required CloudFileEntry Entry { get; init; }
+        public DateTime? TakenAt { get; init; }
+        public DateTime SortAt { get; init; }
+        public int TypeRank { get; init; }
+        public string Extension { get; init; } = "";
+    }
+
+    public async Task<DirectoryViewSettings?> GetDirectoryView(
+        long ownerId, Guid directoryId, CancellationToken cancellationToken = default)
+    {
+        return await _context.DirectoryViewSettings
+            .AsNoTracking()
+            .FirstOrDefaultAsync(x => x.OwnerId == ownerId && x.DirectoryId == directoryId, cancellationToken);
+    }
+
+    /// <summary>Атомарная вставка или замена: первые сохранения из двух вкладок не конфликтуют по ключу.</summary>
+    public async Task SaveDirectoryView(DirectoryViewSettings settings, CancellationToken cancellationToken = default)
+    {
+        await _context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "DirectoryViewSettings" ("OwnerId", "DirectoryId", "Mode", "Sort", "SortDescending")
+            VALUES ({settings.OwnerId}, {settings.DirectoryId}, {(int)settings.Mode}, {(int)settings.Sort}, {settings.SortDescending})
+            ON CONFLICT ("OwnerId", "DirectoryId") DO UPDATE SET
+                "Mode" = excluded."Mode", "Sort" = excluded."Sort", "SortDescending" = excluded."SortDescending"
+            """, cancellationToken);
+    }
+
+    public async Task RemoveDirectoryViews(
+        long ownerId, IReadOnlyCollection<Guid> directoryIds, CancellationToken cancellationToken = default)
+    {
+        await _context.DirectoryViewSettings
+            .Where(x => x.OwnerId == ownerId && directoryIds.Contains(x.DirectoryId))
+            .ExecuteDeleteAsync(cancellationToken);
     }
 
     /// <summary>
