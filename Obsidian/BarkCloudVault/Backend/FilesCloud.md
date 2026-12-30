@@ -47,7 +47,7 @@ See also: [[Backend/OriginalLifetime]] · [[Backend/DynamicFolders]] · [[Api/Fi
 - `ListDirectoryRequest.sort`/`sort_descending` задают порядок полного `ListDirectoryDetailed`: имя, дата загрузки (`CloudFileEntry.CreatedAt`), дата создания (`FileMetadata.TakenAt`, без неё дата загрузки) или тип. Тип означает категорию в порядке подписей (аудио, видео, документ, файл, фото), затем расширение и имя. Подпапки всегда стоят перед файлами: для дат по `CreatedAt`, для типа по имени от А до Я.
 - Без новых полей ответ прежний: имя от А до Я и пара `next_cursor_name`/`next_cursor_entry_id`. Для остальных порядков страница отдаёт непрозрачный `next_cursor` (`Persistence/FileSortCursor.cs`): он сам хранит сортировку, поэтому следующему запросу она не нужна. Повреждённый курсор даёт `FileSortInvalidException`.
 - `DirectoryViewSettings` (ключ `OwnerId` + `DirectoryId`) хранит вид (список или сетка) и сортировку каждой папки владельца; корень записан как `Guid.Empty`, поэтому внешнего ключа нет. Пишет `SetDirectoryView`, читает `ListDirectoryDetailed` с `use_saved_view`: применяет сохранённый порядок и возвращает `view`. Строки удаляются вместе с папкой и при удалении пользователя.
-- `ListUserMedia` принимает только даты загрузки и создания, `ListMusicTracks` только дату загрузки и имя (показанное название трека). [[Backend/FilesRattle]] сортировку и `SetDirectoryView` не поддерживает.
+- `ListUserMedia` принимает только даты загрузки и создания, `MusicApi.ListTracks` только дату загрузки и имя (показанное название трека). [[Backend/FilesRattle]] сортировку и `SetDirectoryView` не поддерживает.
 
 ### Видимость папок
 

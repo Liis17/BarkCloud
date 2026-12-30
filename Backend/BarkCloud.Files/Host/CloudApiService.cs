@@ -188,7 +188,7 @@ public class CloudApiService : CloudApi.CloudApiBase
             Cursor = request.Cursor
         };
 
-        return _mediator.Send(command);
+        return _mediator.Send(command, context.CancellationToken);
     }
 
     public override Task<SearchFilesResponse> SearchFiles(SearchFilesRequest request, ServerCallContext context)
@@ -353,7 +353,7 @@ public class CloudApiService : CloudApi.CloudApiBase
             Cursor = request.Cursor
         };
 
-        return _mediator.Send(command);
+        return _mediator.Send(command, context.CancellationToken);
     }
 
     public override Task<GetUserMediaStatsResponse> GetUserMediaStats(GetUserMediaStatsRequest request, ServerCallContext context)

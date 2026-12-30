@@ -349,7 +349,28 @@ describe('useInfiniteMedia sorting', () => {
     await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,c'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Обновить начало' }));
-    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,b,c'));
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,b,c'), { timeout: 3000 });
     expect(screen.getByTestId('done').textContent).toBe('true');
+  });
+
+  it('обновляет список один раз после серии загрузок и продолжает с нового курсора', async () => {
+    const stalePage = deferred<Page<MediaItem>>();
+    mocks.apiGet
+      .mockResolvedValueOnce(sorted([item('a'), item('c')], 'old'))
+      .mockReturnValueOnce(stalePage.promise)
+      .mockResolvedValueOnce(sorted([item('a')], 'p2'))
+      .mockResolvedValueOnce(sorted([item('b'), item('c')], 'new'))
+      .mockResolvedValueOnce(sorted([item('d')]));
+    render(<Harness sort="taken-desc" />);
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,c'));
+
+    act(() => observers[observers.length - 1].trigger());
+    for (let i = 0; i < 3; i++) fireEvent.click(screen.getByRole('button', { name: 'Обновить начало' }));
+    await waitFor(() => expect(screen.getByTestId('ids').textContent).toBe('a,b,c,d'), { timeout: 3000 });
+    await act(async () => stalePage.resolve(sorted([item('stale')])));
+
+    expect(screen.getByTestId('ids').textContent).toBe('a,b,c,d');
+    expect(mocks.apiGet.mock.calls.map(([url]) => new URLSearchParams(url.split('?')[1]).get('cursor')))
+      .toEqual([null, 'old', null, 'p2', 'new']);
   });
 });

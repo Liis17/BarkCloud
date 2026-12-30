@@ -35,6 +35,9 @@ function mergeItems(first: MediaItem[], second: MediaItem[]): MediaItem[] {
   });
 }
 
+/** Пауза перед перечитыванием отсортированного списка: пачка загрузок обновляет его один раз. */
+const SORTED_REFRESH_DELAY = 1000;
+
 /** Бесконечная прокрутка галереи: cursor-пагинация /api/cloud/media + IntersectionObserver. */
 export function useInfiniteMedia(kind: 'photo' | 'video', sort: SortChoice = DEFAULT_SORT) {
   const key = `${kind}:${sort}`;
@@ -201,7 +204,10 @@ export function useInfiniteMedia(kind: 'photo' | 'video', sort: SortChoice = DEF
       || controller.signal.aborted || isCurrent?.() === false;
     try {
       if (sort !== DEFAULT_SORT) {
+        await new Promise((resolve) => setTimeout(resolve, SORTED_REFRESH_DELAY));
+        if (isStale()) return false;
         // Новый файл может встать в любое место списка: перечитываем столько же, сколько уже загружено.
+        const before = itemsRef.current;
         let items: MediaItem[] = [];
         let cursor = '';
         do {
@@ -210,6 +216,11 @@ export function useInfiniteMedia(kind: 'photo' | 'video', sort: SortChoice = DEF
           items = mergeItems(items, data.items || []);
           cursor = cursorQuery(data);
         } while (cursor && items.length < itemsRef.current.length);
+
+        // Удалённое из списка за время чтения не возвращаем.
+        const kept = new Set(itemsRef.current.map((item) => item.id));
+        const removed = new Set(before.filter((item) => !kept.has(item.id)).map((item) => item.id));
+        items = items.filter((item) => !removed.has(item.id));
 
         // Страница по прежнему курсору больше не подходит: продолжаем с нового.
         const resume = busyRef.current || doneRef.current;

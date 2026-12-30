@@ -688,7 +688,7 @@ describe('FilesPage saved folder view', () => {
     await screen.findByText('root-name.txt');
 
     fireEvent.click(screen.getByTitle('Сеткой'));
-    await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/dir/view', { id: '', mode: 'grid', sort: 'name', desc: false }));
+    await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledWith('/api/cloud/dir/view', { id: '', mode: 'grid', sort: null, desc: false }));
     expect(container.querySelector('.files-grid')).not.toBeNull();
     await waitFor(() => expect((screen.getByTitle('Сеткой') as HTMLButtonElement).disabled).toBe(false));
 
@@ -709,12 +709,12 @@ describe('FilesPage saved folder view', () => {
 
     pickSort('По дате создания');
     expect(await screen.findByText('root-taken.txt')).toBeTruthy();
-    expect(views['']).toEqual({ mode: 'list', sort: 'taken', desc: true });
+    expect(views['']).toEqual({ mode: null, sort: 'taken', desc: true });
     expect(screen.getByRole('columnheader', { name: 'Создан' })).toBeTruthy();
     expect(screen.getByText(/6 мая 2020/)).toBeTruthy();
 
     fireEvent.click(screen.getByTitle('По убыванию'));
-    await waitFor(() => expect(views['']).toEqual({ mode: 'list', sort: 'taken', desc: false }));
+    await waitFor(() => expect(views['']).toEqual({ mode: null, sort: 'taken', desc: false }));
   });
 
   it('листает по курсору сортировки и отбрасывает страницу прежнего порядка', async () => {

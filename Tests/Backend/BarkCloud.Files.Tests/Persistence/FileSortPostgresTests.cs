@@ -92,6 +92,8 @@ public sealed class FileSortPostgresTests
             AddFile(seed, "zz.mp3", MediaKind.Audio, Day, takenAt: null, audioTitle: "Alpha");
             AddFile(seed, "bravo.mp3", MediaKind.Audio, Day.AddDays(1), takenAt: null, audioTitle: "  ");
             AddFile(seed, "charlie.mp3", MediaKind.Audio, Day.AddDays(-1), takenAt: null);
+            AddFile(seed, "charlie 2.mp3", MediaKind.Audio, Day.AddDays(-2), takenAt: null);
+            AddFile(seed, "delta", MediaKind.Audio, Day.AddDays(-3), takenAt: null);
             await seed.SaveChangesAsync();
         }
 
@@ -115,10 +117,10 @@ public sealed class FileSortPostgresTests
             return titles;
         }
 
-        (await Walk(FileSort.Name, false)).Should().Equal("Alpha", "bravo", "charlie");
-        (await Walk(FileSort.Name, true)).Should().Equal("charlie", "bravo", "Alpha");
-        (await Walk(FileSort.UploadedAt, false)).Should().Equal("charlie", "Alpha", "bravo");
-        (await Walk(FileSort.UploadedAt, true)).Should().Equal("bravo", "Alpha", "charlie");
+        (await Walk(FileSort.Name, false)).Should().Equal("Alpha", "bravo", "charlie", "charlie 2", "delta");
+        (await Walk(FileSort.Name, true)).Should().Equal("delta", "charlie 2", "charlie", "bravo", "Alpha");
+        (await Walk(FileSort.UploadedAt, false)).Should().Equal("delta", "charlie 2", "charlie", "Alpha", "bravo");
+        (await Walk(FileSort.UploadedAt, true)).Should().Equal("bravo", "Alpha", "charlie", "charlie 2", "delta");
         var unsupported = () => Walk(FileSort.TakenAt, false);
         await unsupported.Should().ThrowAsync<FileSortInvalidException>();
     }

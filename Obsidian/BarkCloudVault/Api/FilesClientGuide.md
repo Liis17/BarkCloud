@@ -47,7 +47,7 @@ See also: [[Backend/ResumableUpload]] · [[Backend/FilesCloud]] · [[Backend/Dyn
 ### Галерея
 
 - Используйте `CloudApi.ListUserMedia` с `kind=PHOTO` или `VIDEO`; продолжайте выдачу парой `(next_cursor_created_at, next_cursor_file_id)`.
-- `sort` = `FILE_SORT_UPLOADED_AT` или `FILE_SORT_TAKEN_AT` с `sort_descending` меняет порядок; тогда продолжайте выдачу полем `cursor` из `next_cursor`. Без `sort` действует прежний порядок и пара курсора. `UserImageItem.taken_at` приходит при сортировке по дате создания: это местное время съёмки, помеченное как UTC, показывайте его без сдвига пояса.
+- `sort` = `FILE_SORT_UPLOADED_AT` или `FILE_SORT_TAKEN_AT` с `sort_descending` меняет порядок; тогда продолжайте выдачу полем `cursor` из `next_cursor`. Без `sort` действует прежний порядок и пара курсора. `UserImageItem.taken_at` приходит при сортировке по дате создания: для фото из EXIF это местное время съёмки, помеченное как UTC, поэтому показывайте его без сдвига пояса; у видео и документов это настоящий UTC, отличить их можно по типу файла.
 - `ListUserImages` помечен deprecated.
 - Действие удаления из галереи — `DeleteUserMedia(file_id)`; API принимает ID блоба, а не ID записи папки.
 - `placeholder.colors` и `placeholder.aspect_ratio` можно передать карточке до декодирования превью — [[Backend/ImagePlaceholders]].

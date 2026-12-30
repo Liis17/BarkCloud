@@ -403,7 +403,8 @@ export function FilesPage() {
   const currentDirRef = React.useRef(currentDir);
   currentDirRef.current = currentDir;
   const view = (!searchQuery && dirView?.mode) || commonView;
-  const sort: Sort = { field: dirView?.sort || 'name', desc: !!dirView?.sort && dirView.desc };
+  const savedSort = searchQuery ? null : dirView?.sort;
+  const sort: Sort = { field: savedSort || 'name', desc: !!savedSort && !!dirView?.desc };
   // До ответа сервера в dirView ещё вид прежней папки: сохранять его в новую нельзя.
   const viewLocked = !searchQuery && (savingView || listing === null);
   const byDate = sort.field === 'uploaded' || sort.field === 'taken';
@@ -476,7 +477,7 @@ export function FilesPage() {
   async function saveDirView(patch: Partial<DirView>) {
     const dir = currentDir;
     const previous = dirView;
-    const next: DirView = { mode: view, sort: sort.field, desc: sort.desc, ...patch };
+    const next: DirView = { mode: null, sort: null, desc: false, ...dirView, ...patch };
     if (patch.mode) setDirView(next);
     setSavingView(true);
     try {

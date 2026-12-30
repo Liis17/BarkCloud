@@ -107,6 +107,9 @@ public class MusicLibraryService
         return response;
     }
 
+    // Имя до последней точки; без точки шаблон не подходит, и берётся имя целиком.
+    private const string NameWithoutExtensionPattern = @"^(.*)\.[^.]*$";
+
     private async Task<ListMusicTracksResponse> ListTracksSorted(
         IQueryable<UploadFile> query,
         long ownerId,
@@ -122,7 +125,7 @@ public class MusicLibraryService
         if (cursor is not null)
             (sort, descending) = (cursor.Sort, cursor.Descending);
 
-        // Название — то же, что показывает BuildTracks: тег, иначе имя первой живой записи, иначе имя блоба.
+        // Название — то же, что показывает BuildTracks: тег, иначе имя первой живой записи или блоба без расширения.
         var rows = sort switch
         {
             FileSort.UploadedAt => query.Select(file => new TrackRow { File = file }),
@@ -130,16 +133,17 @@ public class MusicLibraryService
                 from file in query
                 join metadata in _context.FileMetadata on file.Id equals metadata.FileId into found
                 from metadata in found.DefaultIfEmpty()
+                let name = _context.CloudFileEntries
+                    .Where(entry => entry.OwnerId == ownerId && entry.FileId == file.Id && !entry.IsDeleted)
+                    .OrderBy(entry => entry.CreatedAt)
+                    .Select(entry => entry.Name)
+                    .FirstOrDefault() ?? file.Filename ?? ""
                 select new TrackRow
                 {
                     File = file,
                     Title = metadata!.AudioTitle != null && metadata!.AudioTitle.Trim() != ""
                         ? metadata!.AudioTitle
-                        : _context.CloudFileEntries
-                            .Where(entry => entry.OwnerId == ownerId && entry.FileId == file.Id && !entry.IsDeleted)
-                            .OrderBy(entry => entry.CreatedAt)
-                            .Select(entry => entry.Name)
-                            .FirstOrDefault() ?? file.Filename ?? ""
+                        : FilesContext.RegexSubstring(name, NameWithoutExtensionPattern) ?? name
                 },
             _ => throw new FileSortInvalidException()
         };
