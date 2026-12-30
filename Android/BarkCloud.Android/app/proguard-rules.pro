@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# CloudListingCache строит ключ дискового кеша из simpleName protobuf-запроса:
+# имена должны быть уникальными и не меняться между сборками.
+-keepnames class barkcloud.** extends com.google.protobuf.GeneratedMessageLite
+
+# protobuf-javalite находит поля сообщений по имени через рефлексию и не поставляет своих правил R8.
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
+    <fields>;
+}
