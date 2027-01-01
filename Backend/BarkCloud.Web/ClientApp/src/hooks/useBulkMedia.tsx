@@ -3,6 +3,7 @@ import { useSelection } from './useSelection';
 import { SelectionBar } from '../components/ui/SelectionBar';
 import { ConfirmModal } from '../components/ui/ConfirmModal';
 import { Modal } from '../components/ui/Modal';
+import { useContextMenu } from '../components/ui/ContextMenu';
 import { apiGet, apiPost, deleteMediaBatch, downloadArchive } from '../lib/api';
 import type { Album, CardFile } from '../lib/types';
 import type { ToastPush } from './useToast';
@@ -26,6 +27,7 @@ export function useBulkMedia({ items, albums, toast, onRemoved, onRemovedBatch, 
   const [confirmDel, setConfirmDel] = React.useState(false);
   const [pickAlbum, setPickAlbum] = React.useState(false);
   const [archiving, setArchiving] = React.useState(false);
+  const { menu, openAt } = useContextMenu();
 
   const chosen = React.useCallback(() => items.filter((m) => sel.has(m.id)), [items, sel]);
 
@@ -92,6 +94,24 @@ export function useBulkMedia({ items, albums, toast, onRemoved, onRemovedBatch, 
     }
   }
 
+  /** Меню элемента из выделения: действует на всё выделенное. false — элемент вне группы, нужно его обычное меню. */
+  function openMenu(e: React.MouseEvent, id: string): boolean {
+    if (sel.count < 2 || !sel.has(id)) return false;
+    openAt(e, [
+      { label: 'Скачать', icon: 'download', disabled: archiving, onClick: bulkArchive },
+      {
+        label: 'Добавить в альбом',
+        icon: 'plus',
+        submenu: albums.length
+          ? albums.map((a) => ({ label: a.name, onClick: () => bulkAddToAlbum(a.id) }))
+          : [{ label: 'Нет альбомов', disabled: true }],
+      },
+      { divider: true },
+      { label: 'Удалить', icon: 'trash', danger: true, onClick: () => setConfirmDel(true) },
+    ]);
+    return true;
+  }
+
   const bar = (
     <SelectionBar
       count={sel.count}
@@ -107,6 +127,7 @@ export function useBulkMedia({ items, albums, toast, onRemoved, onRemovedBatch, 
 
   const overlay = (
     <>
+      {menu}
       {confirmDel && (
         <ConfirmModal
           title="Удалить в корзину?"
@@ -131,5 +152,5 @@ export function useBulkMedia({ items, albums, toast, onRemoved, onRemovedBatch, 
     </>
   );
 
-  return { isSelected: sel.has, toggle: select, setAnchor: sel.setAnchor, active: sel.active, count: sel.count, clear: sel.clear, bar, overlay };
+  return { isSelected: sel.has, toggle: select, setAnchor: sel.setAnchor, active: sel.active, count: sel.count, clear: sel.clear, openMenu, bar, overlay };
 }

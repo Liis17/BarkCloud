@@ -744,3 +744,46 @@ describe('FilesPage saved folder view', () => {
     expect(container.querySelector('.files-grid')).toBeNull();
   });
 });
+
+describe('FilesPage: меню выделенного', () => {
+  const albums = [{ id: 'album-1', name: 'Лето' }];
+  const photo = (id: string) => ({ ...fileEntry(id, `${id}.jpg`), media: { id: `file-${id}`, name: `${id}.jpg`, kind: 'photo', previews: [] } });
+  const row = (name: string) => screen.getByText(name).closest('tr')!;
+
+  async function renderSelected() {
+    mockDirectoryListings({ '': { dirs: [], files: [photo('a'), photo('b'), photo('c')] } });
+    const base = mocks.apiGet.getMockImplementation()!;
+    mocks.apiGet.mockImplementation((url: string) => (url === '/api/albums' ? Promise.resolve({ albums }) : base(url)));
+    renderFilesHistory(['/files']);
+    await screen.findByText('a.jpg');
+    fireEvent.click(row('a.jpg'), { shiftKey: true });
+    fireEvent.click(row('b.jpg'), { shiftKey: true });
+  }
+  const menuLabels = () => Array.from(document.querySelectorAll('.ctx-menu > .ctx-item, .ctx-menu > * > .ctx-item'), (item) => item.textContent?.trim());
+
+  it('оставляет только групповые пункты и удаляет всё выделенное', async () => {
+    await renderSelected();
+    fireEvent.contextMenu(row('b.jpg'));
+    expect(menuLabels()).toEqual(['Скачать', 'Переместить', 'Добавить в альбом', 'Удалить']);
+
+    fireEvent.click(document.querySelector('.ctx-item.danger')!);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Выбранное (2) будет перемещено в корзину.')).toBeTruthy();
+  });
+
+  it('перемещает всё выделенное', async () => {
+    await renderSelected();
+    fireEvent.contextMenu(row('a.jpg'));
+    fireEvent.click(Array.from(document.querySelectorAll('.ctx-item')).find((item) => item.textContent?.trim() === 'Переместить')!);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('2');
+    expect(dialog.textContent).not.toContain('«a.jpg»');
+  });
+
+  it('у невыделенного файла показывает обычное меню', async () => {
+    await renderSelected();
+    fireEvent.contextMenu(row('c.jpg'));
+    expect(menuLabels()).toContain('Переименовать');
+    expect(menuLabels()).toContain('Свойства');
+  });
+});

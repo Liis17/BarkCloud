@@ -75,6 +75,11 @@ export function fmtFull(d: string | null | undefined): string {
   return isNaN(dt.getTime()) ? '—' : ruDateTime.format(dt);
 }
 
+/** Подпись пути папки: "/" — корень облака, "/A/B" — «A / B». */
+export function folderPathLabel(path: string): string {
+  return path === '/' ? 'Файлы' : path.slice(1).split('/').join(' / ');
+}
+
 export function kindRu(k: string | undefined): string {
   return ({ photo: 'Фото', video: 'Видео', document: 'Документ', audio: 'Аудио' } as Record<string, string>)[k || ''] || 'Файл';
 }

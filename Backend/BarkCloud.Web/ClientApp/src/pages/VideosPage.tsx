@@ -390,7 +390,7 @@ export function VideosPage() {
                       checked: bulk.isSelected(m.id),
                       onToggle: (shift: boolean) => bulk.toggle(m.id, shift),
                       onOpen: (mm: MediaItem) => { bulk.setAnchor(mm.id); setLightbox(videos.findIndex((v) => v.id === mm.id)); },
-                      onMenu: actionsCtx.openMenu,
+                      onMenu: (e: React.MouseEvent, mm: MediaItem) => { if (!bulk.openMenu(e, mm.id)) actionsCtx.openMenu(e, mm); },
                     };
                     return layout === 'grid'
                       ? <PhotoTile key={m.id} {...props} />

@@ -130,7 +130,6 @@ export function SearchMetadataEditor({ fileId, initialAlias, initialTags, initia
       </div>}
       <TextField label="Имя для поиска" value={alias} maxLength={120} disabled={saving || !loaded}
         onChange={(event) => { setAlias(event.target.value); setMessage(''); }} placeholder="Например, важный документ" />
-      <div className="prop-search-help">Помогает найти файл, сохраняя его настоящее имя.</div>
       <div className="prop-section">Теги</div>
       <div className="prop-tag-list" aria-label="Теги файла">
         {tags.map((name) => {
@@ -175,10 +174,10 @@ export function SearchMetadataEditor({ fileId, initialAlias, initialTags, initia
               if (event.key === 'End') { event.preventDefault(); setRatingAndFocus(5); }
             }}>{rating >= value ? '★' : '☆'}</button>)}
         </div>
-        <button type="button" className="btn text" disabled={saving || !loaded || rating === 0}
-          onClick={() => { setRating(0); setMessage(''); }}>Сбросить рейтинг</button>
+        {rating > 0 && <button type="button" className="btn text" disabled={saving || !loaded}
+          onClick={() => setRatingAndFocus(0)}>Сбросить рейтинг</button>}
       </div>
-      <div className="prop-search-actions"><button className="btn outlined" disabled={saving || !loaded || !dirty}>
+      <div className="prop-search-actions"><button className="btn primary" disabled={saving || !loaded || !dirty}>
         {saving ? 'Сохраняем…' : 'Сохранить'}
       </button>
         {message && <span role="status" className={message === 'Сохранено' ? 'prop-search-ok' : 'prop-err'}>{message}</span>}

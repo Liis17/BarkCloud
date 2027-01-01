@@ -152,4 +152,32 @@ describe('PropertiesModal', () => {
     await screen.findByText('Сохранено');
     expect(apiPut).toHaveBeenCalledWith('/api/files/file-1/search-metadata', { alias: 'сохранённый', tags: ['личное'], rating: 0 });
   });
+
+  it('показывает в истории, откуда и куда переместили файл, и текущую папку', async () => {
+    const event = (id: string, kind: string, summary: string, details: unknown) =>
+      ({ id, kind, summary, detailsJson: JSON.stringify(details), createdAt: '2027-01-01T10:00:00Z' });
+    vi.mocked(apiGet).mockImplementation(async (path) => {
+      if (path === '/api/settings/tags') return { items: [] };
+      if (path.startsWith('/api/files/info')) return info;
+      return { items: [
+        event('1', 'moved', 'Перемещён в другую папку', { oldDirectoryPath: null, newDirectoryPath: '/Поездки/Сочи' }),
+        event('2', 'moved', 'Перемещён в другую папку', { oldDirectoryPath: '/Фото', newDirectoryPath: null }),
+        event('3', 'attached', 'Добавлен в папку как «a.jpg»', { directoryPath: '/' }),
+        // Сервер без путей: остаётся прежний текст события.
+        event('4', 'moved', 'Перемещён в другую папку', { oldDirectoryId: 'a', newDirectoryId: 'b' }),
+      ] };
+    });
+    render(<PropertiesModal fileId="file-1" />);
+
+    const rows = (await screen.findAllByRole('listitem')).map((item) =>
+      [item.querySelector('b')?.textContent, ...Array.from(item.querySelectorAll('dt, dd'), (cell) => cell.textContent)]);
+    expect(rows).toEqual([
+      ['Перемещён', 'Откуда', 'Удалённая папка', 'Куда', 'Поездки / Сочи'],
+      ['Перемещён', 'Откуда', 'Фото', 'Куда', 'Удалённая папка'],
+      ['Добавлен в папку', 'Куда', 'Файлы'],
+      ['Перемещён в другую папку'],
+    ]);
+    expect(screen.getByText('Папка').nextElementSibling?.textContent).toBe('Поездки / Сочи');
+    await screen.findByLabelText('Имя для поиска');
+  });
 });
