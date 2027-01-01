@@ -172,6 +172,12 @@ export function AlbumDetail({ album, candidates, albums, gridSizes = GRID_SIZES,
     }
   }
   function itemMenu(m: CardFile): ContextItem[] {
+    // Элемент из выделения: действия относятся ко всему выделенному.
+    if (sel.count > 1 && sel.has(m.id)) return [
+      { label: 'Скачать', icon: 'download', disabled: archiving, onClick: bulkArchive },
+      { divider: true },
+      { label: 'Убрать из альбома', icon: 'x', danger: true, onClick: bulkRemoveFromAlbum },
+    ];
     return [
       { label: 'Скачать', icon: 'download', onClick: () => downloadFile(m.id).catch((e: Error) => toast(e.message || 'Не удалось скачать', 'err')) },
       { label: 'Сделать обложкой', icon: 'photo', onClick: () => setCover(m.id) },

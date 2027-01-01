@@ -228,7 +228,7 @@ export function PhotosPage() {
                       checked={bulk.isSelected(m.id)}
                       onToggle={(shift) => bulk.toggle(m.id, shift)}
                       onOpen={(mm) => { bulk.setAnchor(mm.id); setLightbox(photos.findIndex((p) => p.id === mm.id)); }}
-                      onMenu={actionsCtx.openMenu}
+                      onMenu={(e, mm) => bulk.openMenu(e, mm.id) || actionsCtx.openMenu(e, mm)}
                     />
                   ))}
                 </div>

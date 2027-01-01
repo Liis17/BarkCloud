@@ -696,6 +696,17 @@ export function FilesPage() {
       toast((e as Error).message, 'err');
     }
   }
+  async function bulkAddToAlbum(fileIds: string[], albumId: string) {
+    try {
+      await apiPost('/api/albums/items/add', { album: albumId, fileIds });
+      fileIds.forEach((id) => membership.addLocal(id, albumId));
+      fsel.clear();
+      loadAlbums();
+      toast(`Добавлено в альбом: ${fileIds.length}`);
+    } catch (e) {
+      toast((e as Error).message, 'err');
+    }
+  }
   async function removeFromAlbum(fileId: string, albumId: string) {
     try {
       await apiPost('/api/albums/items/remove', { album: albumId, fileIds: [fileId] });
@@ -708,6 +719,7 @@ export function FilesPage() {
   }
 
   function fileMenu(entry: Entry, opener: HTMLElement): ContextItem[] {
+    if (inGroup(entry.entryId)) return selectionMenu();
     const m = entry.media;
     const isMedia = m?.kind === 'photo' || m?.kind === 'video';
     const inAlbums = membership.of(entry.fileId);
@@ -740,7 +752,26 @@ export function FilesPage() {
     out.push({ label: 'Удалить', icon: 'trash', danger: true, onClick: () => requestDelete(entry, false) });
     return out;
   }
+  /** Меню элемента из выделения: действует на всё выделенное, пунктов для одного файла в нём нет. */
+  function selectionMenu(): ContextItem[] {
+    const media = files.filter((e) => fsel.has(e.entryId) && (e.media?.kind === 'photo' || e.media?.kind === 'video'));
+    return [
+      { label: 'Скачать', icon: 'download', disabled: archiving || !canArchive, onClick: downloadSelected },
+      { label: 'Переместить', icon: 'folder', onClick: moveSelected },
+      ...(media.length ? [{
+        label: 'Добавить в альбом',
+        icon: 'plus' as const,
+        submenu: albums.length
+          ? albums.map((a) => ({ label: a.name, onClick: () => bulkAddToAlbum(media.map((e) => e.fileId), a.id) }))
+          : [{ label: 'Нет альбомов', disabled: true }],
+      }] : []),
+      { divider: true },
+      { label: 'Удалить', icon: 'trash', danger: true, onClick: () => setBulkConfirm(true) },
+    ];
+  }
+  const inGroup = (key: string) => fsel.count > 1 && fsel.has(key);
   function dirMenu(dir: DirInfo): ContextItem[] {
+    if (inGroup(dirKey(dir.id))) return selectionMenu();
     return [
       { label: 'Скачать папку', icon: 'download', onClick: () => archiveFolder(dir) },
       { label: 'Сделать папку публичной', icon: 'share', onClick: () => createFolderShare(dir.id, dir.name, toast) },
@@ -957,6 +988,8 @@ export function FilesPage() {
   // Сервер архивирует либо набор файлов, либо одну папку целиком; смешанный выбор не поддерживается.
   const archiveDir = selectedDirs.length === 1 && !selectedFileCount ? selectedDirs[0] : null;
   const canArchive = !selectedDirs.length || !!archiveDir;
+  const moveSelected = () => setMoveKeys(orderedKeys.filter((k) => fsel.has(k)));
+  const downloadSelected = () => (archiveDir ? archiveFolder(archiveDir).then(fsel.clear) : bulkArchive());
   const dropDirectoryName = dropTarget?.label || (stack.length ? stack[stack.length - 1].name : 'корень облака');
 
   const navKey = focusKey && orderedKeys.includes(focusKey) ? focusKey : orderedKeys[0];
@@ -1119,12 +1152,12 @@ export function FilesPage() {
         count={fsel.count}
         onClear={fsel.clear}
         actions={[
-          { label: 'Переместить', icon: 'folder', onClick: () => setMoveKeys(orderedKeys.filter((k) => fsel.has(k))) },
+          { label: 'Переместить', icon: 'folder', onClick: moveSelected },
           {
             label: archiving ? 'Архивирую…' : 'Скачать архивом',
             icon: 'download',
             disabled: archiving || !canArchive,
-            onClick: () => (archiveDir ? archiveFolder(archiveDir).then(fsel.clear) : bulkArchive()),
+            onClick: downloadSelected,
           },
           { label: 'Копировать ссылки', icon: 'link', disabled: !selectedFileCount, onClick: bulkCopyLinks },
           { label: 'Удалить', icon: 'trash', danger: true, onClick: () => setBulkConfirm(true) },
