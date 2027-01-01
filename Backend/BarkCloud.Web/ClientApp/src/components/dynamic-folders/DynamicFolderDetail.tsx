@@ -13,7 +13,7 @@ import { useConfirm } from '../../hooks/useDialog';
 import { useTextFileViewer } from '../../hooks/useTextFileViewer';
 import { textContentUrl } from '../../lib/textFiles';
 import { apiGet, apiPost, deleteEntriesBatch, deleteMediaBatch, downloadFile } from '../../lib/api';
-import { GRID_SIZES, kindRu, fmtFull, plural } from '../../lib/format';
+import { GRID_SIZES, kindRu, fmtFull, plural, folderPathLabel } from '../../lib/format';
 import { useDocumentHead } from '../../hooks/useDocumentHead';
 import type { Album, DynamicFolder, MediaItem, Page } from '../../lib/types';
 import type { ToastPush } from '../../hooks/useToast';
@@ -326,12 +326,11 @@ export function DynamicFolderDetail({ folder, onBack, onChanged, toast, albums, 
 
 /** Папка, где лежит копия файла; при нескольких записях — первая и счётчик остальных. */
 function EntryLocation({ paths, className = '' }: { paths: string[]; className?: string }) {
-  const label = (path: string) => (path === '/' ? 'Файлы' : path.slice(1).split('/').join(' / '));
   const more = paths.length - 1;
   return (
-    <div className={'df-entry-path ' + className} title={paths.map(label).join('\n')}>
+    <div className={'df-entry-path ' + className} title={paths.map(folderPathLabel).join('\n')}>
       <Icon.folder size={12} />
-      <span>{label(paths[0])}</span>
+      <span>{folderPathLabel(paths[0])}</span>
       {more > 0 && <span className="more">+{more}</span>}
     </div>
   );

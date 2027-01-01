@@ -1063,16 +1063,6 @@ body:has(.mini-player) .toast-stack { bottom: 128px; }
 .folder-visibility-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; color: var(--md-on-surface); font-size: 14px; }
 .folder-visibility-row .toggle:disabled { opacity: .5; cursor: default; }
 .prop-empty { font-size: 14px; color: var(--md-on-surface-variant); padding: 4px 0 8px; }
-.prop-activity { display: grid; gap: 10px; padding: 4px 0 8px; }
-.prop-activity-row { display: grid; grid-template-columns: 14px 1fr; gap: 10px; align-items: start; }
-.pa-dot {
-  width: 8px; height: 8px; margin: 6px 0 0 3px;
-  border-radius: var(--r-full);
-  background: var(--md-primary);
-}
-.pa-main { min-width: 0; }
-.pa-text { font-size: 14px; color: var(--md-on-surface); overflow-wrap: anywhere; }
-.pa-time { margin-top: 2px; font-size: 12px; color: var(--md-on-surface-variant); }
 
 /* Сентинел бесконечной прокрутки */
 .infinite-sentinel { min-height: 1px; padding: 8px 0 28px; display: flex; justify-content: center; }
